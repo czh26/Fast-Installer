@@ -23,7 +23,11 @@ pub fn launch_uninstaller(app: &InstalledApp) -> Result<(), String> {
             None,
             w!("open"),
             &file_h,
-            if params.is_empty() { PCWSTR::null() } else { PCWSTR(params_h.as_ptr()) },
+            if params.is_empty() {
+                PCWSTR::null()
+            } else {
+                PCWSTR(params_h.as_ptr())
+            },
             PCWSTR::null(),
             SW_SHOWNORMAL,
         )
@@ -34,7 +38,9 @@ pub fn launch_uninstaller(app: &InstalledApp) -> Result<(), String> {
     if code > 32 {
         Ok(())
     } else {
-        Err(format!("启动卸载程序失败（错误码 {code}）：{file} {params}"))
+        Err(format!(
+            "启动卸载程序失败（错误码 {code}）：{file} {params}"
+        ))
     }
 }
 
@@ -75,15 +81,22 @@ pub fn split_command(cmd: &str) -> (String, String) {
         return (rest.to_owned(), String::new());
     }
 
-    // 2) 没引号：找第一个后面跟空白或结尾的 ".exe"
+    // 2) 没引号：在 ".exe" / ".bat" / ".cmd" 中取最早出现的合法可执行边界（后跟空白或结尾）
     let lower = cmd.to_ascii_lowercase();
-    let mut search_from = 0;
-    while let Some(pos) = lower[search_from..].find(".exe") {
-        let end = search_from + pos + 4;
-        if end == cmd.len() || cmd[end..].starts_with(char::is_whitespace) {
-            return (cmd[..end].to_owned(), cmd[end..].trim().to_owned());
+    let mut best_end: Option<usize> = None;
+    for ext in [".exe", ".bat", ".cmd"] {
+        let mut search_from = 0;
+        while let Some(pos) = lower[search_from..].find(ext) {
+            let end = search_from + pos + ext.len();
+            if end == cmd.len() || cmd[end..].starts_with(char::is_whitespace) {
+                best_end = Some(best_end.map_or(end, |prev| prev.min(end)));
+                break;
+            }
+            search_from = end;
         }
-        search_from = end;
+    }
+    if let Some(end) = best_end {
+        return (cmd[..end].to_owned(), cmd[end..].trim().to_owned());
     }
 
     // 3) 兜底：按第一个空白拆分
@@ -98,7 +111,7 @@ fn is_guid(s: &str) -> bool {
 }
 
 /// 展开 `%SystemRoot%` 之类的环境变量。
-fn expand_env(s: &str) -> String {
+pub fn expand_env(s: &str) -> String {
     if !s.contains('%') {
         return s.to_owned();
     }
@@ -151,6 +164,21 @@ mod tests {
         assert_eq!(
             split_command(r"C:\App\uninstall.exe"),
             (r"C:\App\uninstall.exe".into(), String::new())
+        );
+    }
+
+    #[test]
+    fn split_unquoted_script_extensions() {
+        assert_eq!(
+            split_command(r"C:\Program Files\My App\uninst.bat /quiet"),
+            (
+                r"C:\Program Files\My App\uninst.bat".into(),
+                "/quiet".into()
+            )
+        );
+        assert_eq!(
+            split_command(r#"C:\Tools\run.cmd "C:\App\a.exe""#),
+            (r"C:\Tools\run.cmd".into(), r#""C:\App\a.exe""#.into())
         );
     }
 

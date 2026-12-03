@@ -9,4 +9,5 @@ pub mod model;
 pub mod registry;
 pub mod uninstall;
 
-pub use model::{InstalledApp, Scope};
+pub use model::{AppCategory, AppFlags, InstalledApp, Scope};
+pub use registry::{RegistryError, ScanResult};
