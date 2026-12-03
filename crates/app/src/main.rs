@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::time::Instant;
 
 use slint::{ModelRc, SharedString, StandardListViewItem, VecModel};
-use uninstaller_core::{InstalledApp, registry, uninstall};
+use uninstaller_core::{AppCategory, InstalledApp, registry, uninstall};
 
 slint::include_modules!();
 
@@ -91,7 +91,11 @@ impl State {
 
     fn status(&self) -> String {
         if self.visible.len() == self.apps.len() {
-            format!("共 {} 个程序 · 注册表扫描 {:.1} ms", self.apps.len(), self.scan_ms)
+            format!(
+                "共 {} 个程序 · 注册表扫描 {:.1} ms",
+                self.apps.len(),
+                self.scan_ms
+            )
         } else {
             format!(
                 "显示 {} / {} 个程序 · 注册表扫描 {:.1} ms",
@@ -123,7 +127,11 @@ fn start_scan(ui: &AppWindow) {
     std::thread::spawn(move || {
         let result = registry::scan_installed_apps();
         let scan_ms = result.elapsed.as_secs_f64() * 1000.0;
-        let apps = result.apps;
+        let apps = result
+            .apps
+            .into_iter()
+            .filter(|a| a.category() == AppCategory::Apps)
+            .collect();
 
         let _ = weak.upgrade_in_event_loop(move |ui| {
             with_state(|st| {
