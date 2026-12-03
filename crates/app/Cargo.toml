@@ -1,0 +1,13 @@
+[package]
+name = "uninstaller"
+description = "桌面 UI（Slint）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+slint = "1.19.1"
+uninstaller-core = { version = "0.1.0", path = "../core" }
+
+[build-dependencies]
+slint-build = "1.19.1"

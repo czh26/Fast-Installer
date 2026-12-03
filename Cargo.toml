@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# 发布版：极致优化体积与速度
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# 开发版：依赖用优化编译（Slint 在 debug 下很慢），自身代码保持快速增量编译
+[profile.dev.package."*"]
+opt-level = 2

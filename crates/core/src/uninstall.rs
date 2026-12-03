@@ -1,0 +1,162 @@
+//! 启动程序自带的卸载器。
+//!
+//! 使用 `ShellExecuteW` 而不是 `CreateProcess`：当卸载器的清单要求管理员权限时，
+//! ShellExecute 会自动弹出 UAC，而 CreateProcess 会直接失败（ERROR_ELEVATION_REQUIRED）。
+
+use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::{HSTRING, PCWSTR, w};
+
+use crate::model::InstalledApp;
+
+/// 启动指定程序的卸载器（不等待其结束）。
+pub fn launch_uninstaller(app: &InstalledApp) -> Result<(), String> {
+    let (file, params) = uninstall_command(app)?;
+
+    let file_h = HSTRING::from(file.as_str());
+    let params_h = HSTRING::from(params.as_str());
+
+    // SAFETY: 所有字符串参数在调用期间都有效。
+    let ret = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &file_h,
+            if params.is_empty() { PCWSTR::null() } else { PCWSTR(params_h.as_ptr()) },
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+
+    // ShellExecute 返回值 > 32 表示成功
+    let code = ret.0 as isize;
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(format!("启动卸载程序失败（错误码 {code}）：{file} {params}"))
+    }
+}
+
+/// 计算最终要执行的 (可执行文件, 参数)。
+pub fn uninstall_command(app: &InstalledApp) -> Result<(String, String), String> {
+    // MSI 程序：直接用 msiexec /x {GUID}，比注册表里的 UninstallString（常常是 /I 修改模式）更可靠
+    if app.is_msi && is_guid(&app.key_name) {
+        return Ok(("msiexec.exe".into(), format!("/x {}", app.key_name)));
+    }
+
+    let raw = if !app.uninstall_string.is_empty() {
+        &app.uninstall_string
+    } else {
+        &app.quiet_uninstall_string
+    };
+    if raw.is_empty() {
+        return Err("该程序没有提供卸载命令".into());
+    }
+
+    let (file, params) = split_command(&expand_env(raw));
+    Ok((file, params))
+}
+
+/// 把命令行拆成 (可执行文件, 参数)。
+///
+/// 注册表里的 UninstallString 格式五花八门：
+/// - `"C:\Program Files\App\uninst.exe" /S`
+/// - `C:\Program Files\App\uninst.exe /S`   ← 没加引号但路径有空格
+/// - `MsiExec.exe /I{GUID}`
+pub fn split_command(cmd: &str) -> (String, String) {
+    let cmd = cmd.trim();
+
+    // 1) 带引号
+    if let Some(rest) = cmd.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return (rest[..end].to_owned(), rest[end + 1..].trim().to_owned());
+        }
+        return (rest.to_owned(), String::new());
+    }
+
+    // 2) 没引号：找第一个后面跟空白或结尾的 ".exe"
+    let lower = cmd.to_ascii_lowercase();
+    let mut search_from = 0;
+    while let Some(pos) = lower[search_from..].find(".exe") {
+        let end = search_from + pos + 4;
+        if end == cmd.len() || cmd[end..].starts_with(char::is_whitespace) {
+            return (cmd[..end].to_owned(), cmd[end..].trim().to_owned());
+        }
+        search_from = end;
+    }
+
+    // 3) 兜底：按第一个空白拆分
+    match cmd.split_once(char::is_whitespace) {
+        Some((f, p)) => (f.to_owned(), p.trim().to_owned()),
+        None => (cmd.to_owned(), String::new()),
+    }
+}
+
+fn is_guid(s: &str) -> bool {
+    s.len() == 38 && s.starts_with('{') && s.ends_with('}')
+}
+
+/// 展开 `%SystemRoot%` 之类的环境变量。
+fn expand_env(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_owned();
+    }
+    let src = HSTRING::from(s);
+    // SAFETY: 先询问所需长度，再分配缓冲区。
+    unsafe {
+        let needed = ExpandEnvironmentStringsW(&src, None);
+        if needed == 0 {
+            return s.to_owned();
+        }
+        let mut buf = vec![0u16; needed as usize];
+        let written = ExpandEnvironmentStringsW(&src, Some(&mut buf));
+        if written == 0 || written > needed {
+            return s.to_owned();
+        }
+        String::from_utf16_lossy(&buf[..written as usize - 1]) // 去掉末尾的 \0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_quoted() {
+        assert_eq!(
+            split_command(r#""C:\Program Files\App\uninst.exe" /S"#),
+            (r"C:\Program Files\App\uninst.exe".into(), "/S".into())
+        );
+    }
+
+    #[test]
+    fn split_unquoted_with_spaces() {
+        assert_eq!(
+            split_command(r"C:\Program Files\App\uninst.exe /S /x"),
+            (r"C:\Program Files\App\uninst.exe".into(), "/S /x".into())
+        );
+    }
+
+    #[test]
+    fn split_msiexec() {
+        assert_eq!(
+            split_command("MsiExec.exe /I{1234}"),
+            ("MsiExec.exe".into(), "/I{1234}".into())
+        );
+    }
+
+    #[test]
+    fn split_no_args() {
+        assert_eq!(
+            split_command(r"C:\App\uninstall.exe"),
+            (r"C:\App\uninstall.exe".into(), String::new())
+        );
+    }
+
+    #[test]
+    fn expand_env_vars() {
+        let out = expand_env(r"%SystemRoot%\system32\cmd.exe");
+        assert!(!out.contains('%'), "{out}");
+    }
+}
