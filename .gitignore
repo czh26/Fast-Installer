@@ -2,3 +2,4 @@
 **/*.rs.bk
 /data
 portable.flag
+/.worktrees
