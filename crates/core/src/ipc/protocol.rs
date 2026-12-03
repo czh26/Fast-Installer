@@ -1,0 +1,471 @@
+//! IPC 线协议与消息帧编解码。
+//!
+//! 采用「4 字节小端 `u32` 长度前缀 + `postcard` 二进制负载」帧格式，
+//! 所有帧均受 [`MAX_FRAME_SIZE`] 上限约束，防止异常或恶意超长长度前缀导致内存溢出。
+
+use std::io::{ErrorKind, Read, Write};
+use std::mem::size_of;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::UI::Shell::{
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_LocalAppData, FOLDERID_LocalAppDataLow,
+    FOLDERID_Profile, FOLDERID_RoamingAppData, FOLDERID_StartMenu, KF_FLAG_DEFAULT,
+    SHGetKnownFolderPath,
+};
+use windows::core::{GUID, PWSTR};
+
+use super::{IpcError, OwnedHandle};
+
+/// IPC 线协议版本号。
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// 单帧最大负载长度（16 MiB）。
+pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+
+/// 普通权限主进程采集到的当前桌面用户上下文。
+///
+/// # 为什么严禁提权 Worker 使用自身 `HKCU` 或环境变量推断用户目录
+///
+/// 在 Split-Account UAC（标准用户通过输入管理员账号凭据提权）场景下，提权工作进程
+/// 持有的是管理员账户令牌，其 `HKCU` 注册表视图以及 `%AppData%`、`%LocalAppData%`、
+/// `%UserProfile%` 等环境变量都会指向**管理员账户**而非当前桌面用户。
+/// 若 Worker 自行读取自身 `HKCU` 或环境变量，将导致用户级应用目录与注册表残留定位错误
+/// 甚至误删管理员数据。因此必须由普通权限主进程在启动阶段/调用前采集并显式传入 [`UserContext`]。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UserContext {
+    /// 当前登录用户的字符串 SID（例如 `S-1-5-21-...`）
+    pub user_sid: String,
+    /// `%AppData%`（Roaming）展开路径
+    pub appdata: String,
+    /// `%LocalAppData%` 展开路径
+    pub local_appdata: String,
+    /// `%LocalAppData%Low` 展开路径
+    pub local_appdata_low: String,
+    /// `%UserProfile%` 用户主目录路径
+    pub user_profile: String,
+    /// 当前用户「文档」目录路径
+    pub documents: String,
+    /// 当前用户「桌面」目录路径
+    pub desktop: String,
+    /// 当前用户「开始菜单」目录路径
+    pub start_menu: String,
+}
+
+impl UserContext {
+    /// 在当前进程上下文中采集真实用户 SID 与 Known Folders 路径。
+    ///
+    /// 应当仅在普通权限的 UI 主进程（或单元测试）中调用，再通过 IPC 传递给提权 Worker。
+    pub fn capture_current() -> Result<Self, IpcError> {
+        let user_sid = capture_current_user_sid()?;
+        Ok(Self {
+            user_sid,
+            appdata: known_folder_path(&FOLDERID_RoamingAppData, "RoamingAppData")?,
+            local_appdata: known_folder_path(&FOLDERID_LocalAppData, "LocalAppData")?,
+            local_appdata_low: known_folder_path(&FOLDERID_LocalAppDataLow, "LocalAppDataLow")?,
+            user_profile: known_folder_path(&FOLDERID_Profile, "Profile")?,
+            documents: known_folder_path(&FOLDERID_Documents, "Documents")?,
+            desktop: known_folder_path(&FOLDERID_Desktop, "Desktop")?,
+            start_menu: known_folder_path(&FOLDERID_StartMenu, "StartMenu")?,
+        })
+    }
+}
+
+/// 注册表根键。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RegistryHive {
+    /// `HKEY_LOCAL_MACHINE`
+    Hklm,
+    /// 对应当前桌面用户的 `HKEY_CURRENT_USER`（在 Worker 中映射到 `HKEY_USERS\<user_sid>`）
+    Hkcu,
+}
+
+/// 注册表视图（64 位 / 32 位重定向视图 / 默认视图）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RegistryView {
+    /// 强制 64 位原生视图（`KEY_WOW64_64KEY`）
+    Native64,
+    /// 强制 32 位视图（`KEY_WOW64_32KEY`，即 `WOW6432Node`）
+    Wow6432,
+    /// 系统默认视图
+    Default,
+}
+
+/// IPC 请求信封（带协议版本、请求 ID 与发起方用户上下文）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestEnvelope {
+    pub version: u32,
+    pub id: u64,
+    pub user_ctx: UserContext,
+    pub payload: Request,
+}
+
+/// 主进程发往提权 Worker（或握手阶段反向发送）的请求负载。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Request {
+    /// 连接建立后的首条身份校验消息，携带一次性 CSPRNG 随机令牌
+    Handshake { token: String },
+    /// 存活探针
+    Ping,
+    /// 删除指定注册表键（支持 `dry_run` 演练模式）
+    DeleteRegistryKey {
+        hive: RegistryHive,
+        view: RegistryView,
+        path: String,
+        dry_run: bool,
+    },
+    /// 运行进程并等待进程树退出（由 P1-2 实现 Job Object 等待逻辑）
+    RunProcessAndWait {
+        file: String,
+        params: String,
+        working_dir: Option<String>,
+        timeout_ms: Option<u64>,
+    },
+    /// 通知 Worker 优雅退出
+    Shutdown,
+}
+
+/// IPC 响应信封。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponseEnvelope {
+    pub version: u32,
+    pub id: u64,
+    pub payload: Response,
+}
+
+/// 提权 Worker 返回的响应负载（支持流式进度与最终结果）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Response {
+    /// 流式进度回报
+    Progress {
+        done: u64,
+        total: u64,
+        message: String,
+    },
+    /// 对 [`Request::Ping`] 的响应
+    Pong,
+    /// 对 [`Request::DeleteRegistryKey`] 的执行结果
+    DeleteRegistryKeyResult {
+        deleted: bool,
+        dry_run: bool,
+        message: String,
+    },
+    /// 对 [`Request::RunProcessAndWait`] 的执行结果
+    ProcessWaitResult {
+        exit_code: u32,
+        timed_out: bool,
+        note: String,
+    },
+    /// 通用确认响应（用于 `Handshake`、`Shutdown` 等）
+    Ack,
+    /// 远端执行或校验错误
+    Error { code: u32, message: String },
+}
+
+/// 将任意可序列化消息编码为「4 字节小端长度 + postcard 负载」并写入 `writer`。
+pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> Result<(), IpcError> {
+    let payload = postcard::to_stdvec(msg).map_err(|e| IpcError::Serialize(e.to_string()))?;
+    if payload.len() > MAX_FRAME_SIZE {
+        return Err(IpcError::FrameTooLarge {
+            size: payload.len(),
+            max: MAX_FRAME_SIZE,
+        });
+    }
+    let len = u32::try_from(payload.len()).map_err(|_| IpcError::FrameTooLarge {
+        size: payload.len(),
+        max: MAX_FRAME_SIZE,
+    })?;
+
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&len.to_le_bytes());
+    frame.extend_from_slice(&payload);
+    writer.write_all(&frame)?;
+    Ok(())
+}
+
+/// 从 `reader` 读取一帧「4 字节小端长度 + postcard 负载」并反序列化。
+///
+/// 在分配负载缓冲区前会先校验长度 `<= MAX_FRAME_SIZE`，超限直接拒绝并返回
+/// [`IpcError::FrameTooLarge`]。
+pub fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> Result<T, IpcError> {
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf).map_err(map_read_error)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_FRAME_SIZE {
+        return Err(IpcError::FrameTooLarge {
+            size: len,
+            max: MAX_FRAME_SIZE,
+        });
+    }
+    if len == 0 {
+        return Err(IpcError::Deserialize("收到长度为 0 的空消息帧".to_owned()));
+    }
+
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload).map_err(map_read_error)?;
+    postcard::from_bytes(&payload).map_err(|e| IpcError::Deserialize(e.to_string()))
+}
+
+fn map_read_error(err: std::io::Error) -> IpcError {
+    match err.kind() {
+        ErrorKind::TimedOut => IpcError::IdleTimeout,
+        ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe => IpcError::Disconnected,
+        _ => IpcError::Io(err),
+    }
+}
+
+/// RAII 包装 `LocalAlloc` 分配的 `PWSTR`，离开作用域时自动 `LocalFree`。
+struct LocalStringGuard(PWSTR);
+
+impl Drop for LocalStringGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` 由 `ConvertSidToStringSidW` 通过 `LocalAlloc` 分配且尚未释放。
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(self.0.0.cast())));
+            }
+        }
+    }
+}
+
+/// RAII 包装 `CoTaskMemAlloc` 分配的 `PWSTR`，离开作用域时自动 `CoTaskMemFree`。
+struct CoTaskStringGuard(PWSTR);
+
+impl Drop for CoTaskStringGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` 由 `SHGetKnownFolderPath` 分配，必须使用 `CoTaskMemFree` 释放。
+            unsafe {
+                CoTaskMemFree(Some(self.0.0.cast()));
+            }
+        }
+    }
+}
+
+fn capture_current_user_sid() -> Result<String, IpcError> {
+    let mut raw_token = HANDLE::default();
+    // SAFETY: `GetCurrentProcess()` 返回伪句柄，无需关闭；`raw_token` 随后立即交由 `OwnedHandle` 管理。
+    unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token)
+            .map_err(|e| IpcError::UserContextCapture(format!("打开进程令牌失败：{e}")))?;
+    }
+    let token = OwnedHandle::from_raw(raw_token)
+        .ok_or_else(|| IpcError::UserContextCapture("进程令牌句柄无效".to_owned()))?;
+
+    let mut needed = 0u32;
+    // SAFETY: 首次调用仅查询所需缓冲区字节数。
+    let first = unsafe { GetTokenInformation(token.raw(), TokenUser, None, 0, &mut needed) };
+    if let Err(err) = first
+        && err.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult()
+    {
+        return Err(IpcError::UserContextCapture(format!(
+            "查询 TokenUser 大小失败：{err}"
+        )));
+    }
+    if (needed as usize) < size_of::<TOKEN_USER>() {
+        return Err(IpcError::UserContextCapture(format!(
+            "TokenUser 缓冲区长度异常：{needed}"
+        )));
+    }
+
+    // 使用 usize 切片确保满足 TOKEN_USER 指针的对齐要求。
+    let word_len = (needed as usize).div_ceil(size_of::<usize>());
+    let mut buf = vec![0usize; word_len];
+    // SAFETY: `buf` 字节容量至少为 `needed` 且满足 `TOKEN_USER` 对齐要求。
+    unsafe {
+        GetTokenInformation(
+            token.raw(),
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+        .map_err(|e| IpcError::UserContextCapture(format!("读取 TokenUser 失败：{e}")))?;
+    }
+
+    // SAFETY: `GetTokenInformation(TokenUser)` 成功返回后，缓冲区头部即为有效的 `TOKEN_USER`。
+    let token_user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+
+    let mut raw_sid_str = PWSTR::null();
+    // SAFETY: `token_user.User.Sid` 指向 `buf` 内有效 SID；返回的缓冲区交由 `LocalStringGuard` 释放。
+    unsafe {
+        ConvertSidToStringSidW(token_user.User.Sid, &mut raw_sid_str)
+            .map_err(|e| IpcError::UserContextCapture(format!("转换用户 SID 字符串失败：{e}")))?;
+    }
+    let sid_guard = LocalStringGuard(raw_sid_str);
+
+    // SAFETY: `ConvertSidToStringSidW` 成功返回非空以 `\0` 结尾的 UTF-16 字符串，且在 `sid_guard` 存活期内有效。
+    let sid = unsafe { sid_guard.0.to_string() }
+        .map_err(|e| IpcError::UserContextCapture(format!("SID 字符串 UTF-16 解码失败：{e}")))?;
+    Ok(sid)
+}
+
+fn known_folder_path(folder_id: &GUID, label: &str) -> Result<String, IpcError> {
+    // SAFETY: `folder_id` 为静态有效 `GUID`，`SHGetKnownFolderPath` 返回的指针由 `CoTaskStringGuard` 释放。
+    let raw_path =
+        unsafe { SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None) }.map_err(|e| {
+            IpcError::UserContextCapture(format!("获取 KnownFolder({label}) 失败：{e}"))
+        })?;
+    let guard = CoTaskStringGuard(raw_path);
+    // SAFETY: `SHGetKnownFolderPath` 成功返回以 `\0` 结尾的 UTF-16 字符串，且在 `guard` 存活期内有效。
+    let path = unsafe { guard.0.to_string() }.map_err(|e| {
+        IpcError::UserContextCapture(format!("KnownFolder({label}) UTF-16 解码失败：{e}"))
+    })?;
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    fn sample_user_ctx() -> UserContext {
+        UserContext {
+            user_sid: "S-1-5-21-1000-2000-3000-1001".to_owned(),
+            appdata: r"C:\Users\Test\AppData\Roaming".to_owned(),
+            local_appdata: r"C:\Users\Test\AppData\Local".to_owned(),
+            local_appdata_low: r"C:\Users\Test\AppData\LocalLow".to_owned(),
+            user_profile: r"C:\Users\Test".to_owned(),
+            documents: r"C:\Users\Test\Documents".to_owned(),
+            desktop: r"C:\Users\Test\Desktop".to_owned(),
+            start_menu: r"C:\Users\Test\AppData\Roaming\Microsoft\Windows\Start Menu".to_owned(),
+        }
+    }
+
+    #[test]
+    fn postcard_request_roundtrip_all_variants() {
+        let user_ctx = sample_user_ctx();
+        let requests = [
+            Request::Handshake {
+                token: "0123456789abcdef0123456789abcdef".to_owned(),
+            },
+            Request::Ping,
+            Request::DeleteRegistryKey {
+                hive: RegistryHive::Hklm,
+                view: RegistryView::Wow6432,
+                path: r"SOFTWARE\Example\SubKey".to_owned(),
+                dry_run: true,
+            },
+            Request::RunProcessAndWait {
+                file: r"C:\Program Files\Example\uninst.exe".to_owned(),
+                params: "/S".to_owned(),
+                working_dir: Some(r"C:\Program Files\Example".to_owned()),
+                timeout_ms: Some(30_000),
+            },
+            Request::Shutdown,
+        ];
+
+        let mut buf = Vec::new();
+        for (idx, payload) in requests.iter().enumerate() {
+            let env = RequestEnvelope {
+                version: PROTOCOL_VERSION,
+                id: idx as u64 + 1,
+                user_ctx: user_ctx.clone(),
+                payload: payload.clone(),
+            };
+            write_frame(&mut buf, &env).expect("写入请求帧失败");
+        }
+
+        let mut cursor = Cursor::new(buf);
+        for (idx, payload) in requests.iter().enumerate() {
+            let decoded: RequestEnvelope = read_frame(&mut cursor).expect("读取请求帧失败");
+            assert_eq!(decoded.version, PROTOCOL_VERSION);
+            assert_eq!(decoded.id, idx as u64 + 1);
+            assert_eq!(decoded.user_ctx, user_ctx);
+            assert_eq!(&decoded.payload, payload);
+        }
+    }
+
+    #[test]
+    fn postcard_response_roundtrip_all_variants() {
+        let responses = [
+            Response::Progress {
+                done: 3,
+                total: 10,
+                message: "正在清理残留注册表".to_owned(),
+            },
+            Response::Pong,
+            Response::DeleteRegistryKeyResult {
+                deleted: true,
+                dry_run: false,
+                message: "已删除注册表键".to_owned(),
+            },
+            Response::ProcessWaitResult {
+                exit_code: 0,
+                timed_out: false,
+                note: "正常退出".to_owned(),
+            },
+            Response::Ack,
+            Response::Error {
+                code: 403,
+                message: "禁止删除受保护键".to_owned(),
+            },
+        ];
+
+        let mut buf = Vec::new();
+        for (idx, payload) in responses.iter().enumerate() {
+            let env = ResponseEnvelope {
+                version: PROTOCOL_VERSION,
+                id: idx as u64 + 100,
+                payload: payload.clone(),
+            };
+            write_frame(&mut buf, &env).expect("写入响应帧失败");
+        }
+
+        let mut cursor = Cursor::new(buf);
+        for (idx, payload) in responses.iter().enumerate() {
+            let decoded: ResponseEnvelope = read_frame(&mut cursor).expect("读取响应帧失败");
+            assert_eq!(decoded.version, PROTOCOL_VERSION);
+            assert_eq!(decoded.id, idx as u64 + 100);
+            assert_eq!(&decoded.payload, payload);
+        }
+    }
+
+    #[test]
+    fn reject_oversized_and_zero_frames() {
+        let over_limit = (MAX_FRAME_SIZE as u32 + 1).to_le_bytes();
+        let mut cursor = Cursor::new(over_limit);
+        let err = read_frame::<_, RequestEnvelope>(&mut cursor).expect_err("应拒绝超限帧");
+        assert!(matches!(
+            err,
+            IpcError::FrameTooLarge {
+                size,
+                max: MAX_FRAME_SIZE
+            } if size == MAX_FRAME_SIZE + 1
+        ));
+
+        let u32_max = u32::MAX.to_le_bytes();
+        let mut cursor_max = Cursor::new(u32_max);
+        let err_max =
+            read_frame::<_, ResponseEnvelope>(&mut cursor_max).expect_err("应拒绝 u32::MAX 帧");
+        assert!(matches!(
+            err_max,
+            IpcError::FrameTooLarge {
+                size,
+                max: MAX_FRAME_SIZE
+            } if size == u32::MAX as usize
+        ));
+
+        let zero_len = 0u32.to_le_bytes();
+        let mut cursor_zero = Cursor::new(zero_len);
+        let err_zero = read_frame::<_, RequestEnvelope>(&mut cursor_zero).expect_err("应拒绝空帧");
+        assert!(matches!(err_zero, IpcError::Deserialize(_)));
+    }
+
+    #[test]
+    fn capture_current_user_context_succeeds() {
+        let ctx = UserContext::capture_current().expect("采集当前用户上下文失败");
+        assert!(ctx.user_sid.starts_with("S-1-"), "{}", ctx.user_sid);
+        assert!(!ctx.appdata.is_empty());
+        assert!(!ctx.local_appdata.is_empty());
+        assert!(!ctx.user_profile.is_empty());
+        assert!(!ctx.desktop.is_empty());
+        assert!(!ctx.start_menu.is_empty());
+    }
+}

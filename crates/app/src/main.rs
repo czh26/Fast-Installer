@@ -1,6 +1,8 @@
 // release 下不弹出控制台窗口；debug 下保留控制台方便看日志
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod worker;
+
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::time::Instant;
@@ -136,6 +138,14 @@ fn start_scan(ui: &AppWindow) {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    if let Some(worker_res) = worker::maybe_run_from_args(std::env::args().skip(1)) {
+        if let Err(err) = worker_res {
+            eprintln!("[elevated-worker] 退出：{err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     let t0 = Instant::now();
     let ui = AppWindow::new()?;
 

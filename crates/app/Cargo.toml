@@ -10,4 +10,5 @@ slint = "1.19.1"
 uninstaller-core = { version = "0.1.0", path = "../core" }
 
 [build-dependencies]
+embed-resource = "3"
 slint-build = "1.19.1"
