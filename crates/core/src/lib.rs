@@ -5,6 +5,7 @@
 //!
 //! 以后可以继续加：`leftovers`（残留扫描）、`uwp`（商店应用）、`tracker`（安装监控）…
 
+pub mod ipc;
 pub mod model;
 pub mod registry;
 pub mod uninstall;

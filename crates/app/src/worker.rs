@@ -1,0 +1,307 @@
+//! 提权后台工作守护进程（`--elevated-worker`）。
+//!
+//! 本模块仅在命令行命中 `--elevated-worker` 时运行，不初始化 Slint、不创建任何窗口。
+//! 生命周期受双重保底约束：
+//! 1. 后台监视线程通过 `OpenProcess(SYNCHRONIZE, ...)` 监听父进程退出，父进程结束即刻退出；
+//! 2. 管道读取循环设置 600 秒（10 分钟）空闲超时，超时自动销毁，下次需要时由主进程透明重建。
+
+use std::time::Duration;
+
+use uninstaller_core::ipc::pipe::PipeStream;
+use uninstaller_core::ipc::protocol::{read_frame, write_frame};
+use uninstaller_core::ipc::{
+    IpcError, PROTOCOL_VERSION, Request, RequestEnvelope, Response, ResponseEnvelope, UserContext,
+    enable_worker_privileges, execute_delete_registry_key, spawn_parent_watchdog,
+};
+
+const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 解析后的 `--elevated-worker` 启动参数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerArgs {
+    pub pipe_name: String,
+    pub parent_pid: u32,
+    pub token: String,
+}
+
+/// 若命令行包含 `--elevated-worker`，则解析参数并运行 Worker；
+/// 若不包含 `--elevated-worker`，返回 `None` 以继续正常启动 GUI 主窗口。
+pub fn maybe_run_from_args<I, S>(args: I) -> Option<Result<(), String>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let raw_args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    let parsed = parse_worker_args(&raw_args)?;
+    Some(match parsed {
+        Ok(worker_args) => run_elevated_worker(worker_args).map_err(|e| e.to_string()),
+        Err(err) => Err(err),
+    })
+}
+
+/// 解析 Worker 参数；仅当参数列表中出现 `--elevated-worker` 时返回 `Some(...)`。
+pub fn parse_worker_args(args: &[String]) -> Option<Result<WorkerArgs, String>> {
+    if !args.iter().any(|a| a == "--elevated-worker") {
+        return None;
+    }
+
+    let mut pipe_name: Option<String> = None;
+    let mut parent_pid: Option<u32> = None;
+    let mut token: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--elevated-worker" {
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--pipe=") {
+            pipe_name = Some(strip_quotes(val));
+        } else if arg == "--pipe" {
+            i += 1;
+            let Some(val) = args.get(i) else {
+                return Some(Err("参数 --pipe 缺少管道名称".to_owned()));
+            };
+            pipe_name = Some(strip_quotes(val));
+        } else if let Some(val) = arg.strip_prefix("--parent-pid=") {
+            match strip_quotes(val).parse::<u32>() {
+                Ok(pid) if pid > 0 => parent_pid = Some(pid),
+                _ => return Some(Err(format!("非法的 --parent-pid 参数：{val}"))),
+            }
+        } else if arg == "--parent-pid" {
+            i += 1;
+            let Some(val) = args.get(i) else {
+                return Some(Err("参数 --parent-pid 缺少进程 ID".to_owned()));
+            };
+            match strip_quotes(val).parse::<u32>() {
+                Ok(pid) if pid > 0 => parent_pid = Some(pid),
+                _ => return Some(Err(format!("非法的 --parent-pid 参数：{val}"))),
+            }
+        } else if let Some(val) = arg.strip_prefix("--token=") {
+            token = Some(strip_quotes(val));
+        } else if arg == "--token" {
+            i += 1;
+            let Some(val) = args.get(i) else {
+                return Some(Err("参数 --token 缺少校验令牌".to_owned()));
+            };
+            token = Some(strip_quotes(val));
+        } else {
+            return Some(Err(format!("未知的 --elevated-worker 参数：{arg}")));
+        }
+        i += 1;
+    }
+
+    let Some(pipe_name) = pipe_name.filter(|s| s.starts_with(r"\\.\pipe\")) else {
+        return Some(Err("缺少有效的 --pipe=\\\\.\\pipe\\... 参数".to_owned()));
+    };
+    let Some(parent_pid) = parent_pid else {
+        return Some(Err("缺少有效的 --parent-pid=<pid> 参数".to_owned()));
+    };
+    let Some(token) = token.filter(|s| !s.is_empty()) else {
+        return Some(Err("缺少有效的 --token=<token> 参数".to_owned()));
+    };
+
+    Some(Ok(WorkerArgs {
+        pipe_name,
+        parent_pid,
+        token,
+    }))
+}
+
+fn strip_quotes(s: &str) -> String {
+    s.trim().trim_matches('"').to_owned()
+}
+
+/// 运行提权工作守护进程主循环（无窗口模式）。
+pub fn run_elevated_worker(args: WorkerArgs) -> Result<(), IpcError> {
+    for (name, res) in enable_worker_privileges() {
+        if let Err(err) = res {
+            eprintln!("[elevated-worker] 启用特权 {name} 失败（忽略继续）：{err}");
+        }
+    }
+
+    let parent_pid = args.parent_pid;
+    let _watchdog = spawn_parent_watchdog(parent_pid, move || {
+        eprintln!("[elevated-worker] 父进程（PID={parent_pid}）已退出，工作进程立即结束");
+        std::process::exit(0);
+    })?;
+
+    let mut pipe = PipeStream::connect(&args.pipe_name, CONNECT_TIMEOUT)?;
+
+    let handshake_id = 1u64;
+    let handshake_req = RequestEnvelope {
+        version: PROTOCOL_VERSION,
+        id: handshake_id,
+        // Worker 不采集/不使用自身 UserContext，后续请求由主进程随信封传入。
+        user_ctx: UserContext::default(),
+        payload: Request::Handshake { token: args.token },
+    };
+    write_frame(&mut pipe, &handshake_req)?;
+
+    let ack_env: ResponseEnvelope = read_frame(&mut pipe)?;
+    if ack_env.version != PROTOCOL_VERSION {
+        return Err(IpcError::ProtocolVersionMismatch {
+            expected: PROTOCOL_VERSION,
+            actual: ack_env.version,
+        });
+    }
+    if ack_env.id != handshake_id {
+        return Err(IpcError::RequestIdMismatch {
+            expected: handshake_id,
+            actual: ack_env.id,
+        });
+    }
+    match ack_env.payload {
+        Response::Ack => {}
+        Response::Error { code, message } => {
+            return Err(IpcError::AuthenticationFailed(format!(
+                "错误码 {code}：{message}"
+            )));
+        }
+        other => {
+            return Err(IpcError::AuthenticationFailed(format!(
+                "握手阶段收到非预期响应：{other:?}"
+            )));
+        }
+    }
+
+    loop {
+        let req_env: RequestEnvelope = match pipe.read_frame_with_timeout(WORKER_IDLE_TIMEOUT) {
+            Ok(env) => env,
+            Err(IpcError::IdleTimeout) => {
+                eprintln!(
+                    "[elevated-worker] 空闲超过 {} 秒，自动退出",
+                    WORKER_IDLE_TIMEOUT.as_secs()
+                );
+                break;
+            }
+            Err(IpcError::Disconnected) => {
+                eprintln!("[elevated-worker] 控制端连接已断开，工作进程退出");
+                break;
+            }
+            Err(err) => return Err(err),
+        };
+
+        if req_env.version != PROTOCOL_VERSION {
+            let err_env = ResponseEnvelope {
+                version: PROTOCOL_VERSION,
+                id: req_env.id,
+                payload: Response::Error {
+                    code: 4000,
+                    message: format!(
+                        "协议版本不匹配：Worker 仅支持 v{PROTOCOL_VERSION}，收到 v{}",
+                        req_env.version
+                    ),
+                },
+            };
+            write_frame(&mut pipe, &err_env)?;
+            continue;
+        }
+
+        let is_shutdown = matches!(req_env.payload, Request::Shutdown);
+        let resp_payload = dispatch_request(req_env.user_ctx, req_env.payload);
+        let resp_env = ResponseEnvelope {
+            version: PROTOCOL_VERSION,
+            id: req_env.id,
+            payload: resp_payload,
+        };
+        write_frame(&mut pipe, &resp_env)?;
+
+        if is_shutdown {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+fn dispatch_request(user_ctx: UserContext, payload: Request) -> Response {
+    match payload {
+        Request::Ping => Response::Pong,
+        Request::Shutdown => Response::Ack,
+        Request::DeleteRegistryKey {
+            hive,
+            view,
+            path,
+            dry_run,
+        } => match execute_delete_registry_key(&user_ctx, hive, view, &path, dry_run) {
+            Ok(resp) => resp,
+            Err(err) => Response::Error {
+                code: ipc_error_code(&err),
+                message: err.to_string(),
+            },
+        },
+        Request::RunProcessAndWait {
+            file,
+            params,
+            working_dir,
+            timeout_ms,
+        } => Response::ProcessWaitResult {
+            exit_code: 0,
+            timed_out: false,
+            note: format!(
+                "占位返回（Job Object 进程树等待将由 P1-2 完善）：file={file}, params={params}, working_dir={working_dir:?}, timeout_ms={timeout_ms:?}"
+            ),
+        },
+        Request::Handshake { .. } => Response::Error {
+            code: 4002,
+            message: "连接已完成握手，禁止重复发送 Handshake".to_owned(),
+        },
+    }
+}
+
+fn ipc_error_code(err: &IpcError) -> u32 {
+    match err {
+        IpcError::Win32 { code, .. } => *code,
+        IpcError::ProtectedTarget(_) => 403,
+        IpcError::InvalidArgument(_) => 400,
+        _ => 500,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normal_mode_returns_none() {
+        let args = vec!["--some-unrelated-flag".to_owned()];
+        assert!(parse_worker_args(&args).is_none());
+        assert!(parse_worker_args(&[]).is_none());
+    }
+
+    #[test]
+    fn parses_valid_worker_args() {
+        let args = vec![
+            "--elevated-worker".to_owned(),
+            r"--pipe=\\.\pipe\FastUninstaller_1_0123456789abcdef0123456789abcdef".to_owned(),
+            "--parent-pid=4242".to_owned(),
+            "--token=deadbeef".to_owned(),
+        ];
+        let parsed = parse_worker_args(&args)
+            .expect("应识别 worker 模式")
+            .expect("参数应当合法");
+        assert_eq!(
+            parsed,
+            WorkerArgs {
+                pipe_name: r"\\.\pipe\FastUninstaller_1_0123456789abcdef0123456789abcdef"
+                    .to_owned(),
+                parent_pid: 4242,
+                token: "deadbeef".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_worker_args() {
+        let args = vec![
+            "--elevated-worker".to_owned(),
+            "--pipe=invalid".to_owned(),
+            "--parent-pid=4242".to_owned(),
+            "--token=abc".to_owned(),
+        ];
+        assert!(parse_worker_args(&args).unwrap().is_err());
+    }
+}
