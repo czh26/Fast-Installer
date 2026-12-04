@@ -157,6 +157,10 @@ pub struct PeFingerprint {
     pub internal_name: Option<String>,
     /// VersionInfo 中的 `OriginalFilename`。
     pub original_filename: Option<String>,
+    /// VersionInfo 中的 `FileVersion`。
+    pub file_version: Option<String>,
+    /// VersionInfo 中的 `ProductVersion`。
+    pub product_version: Option<String>,
     /// PE Overlay 起始区域是否命中 NSIS 魔数 `0xDEADBEEF + NullsoftInst`。
     pub has_nsis_overlay_magic: bool,
 }
@@ -1422,6 +1426,23 @@ fn parse_version_info_bytes(raw: &[u8], fp: &mut PeFingerprint) {
     };
     let mut visitor = PeVersionVisitor { fp };
     vi.visit(&mut visitor);
+
+    if fp.file_version.is_none()
+        && let Some(fixed) = vi.fixed()
+    {
+        let v = fixed.dwFileVersion;
+        if (v.Major | v.Minor | v.Patch | v.Build) != 0 {
+            fp.file_version = Some(format!("{}.{}.{}.{}", v.Major, v.Minor, v.Patch, v.Build));
+        }
+    }
+    if fp.product_version.is_none()
+        && let Some(fixed) = vi.fixed()
+    {
+        let v = fixed.dwProductVersion;
+        if (v.Major | v.Minor | v.Patch | v.Build) != 0 {
+            fp.product_version = Some(format!("{}.{}.{}.{}", v.Major, v.Minor, v.Patch, v.Build));
+        }
+    }
 }
 
 struct PeVersionVisitor<'a> {
@@ -1450,6 +1471,10 @@ impl<'a> Visit<'_> for PeVersionVisitor<'a> {
             }
             "OriginalFilename" if self.fp.original_filename.is_none() => {
                 self.fp.original_filename = Some(val_str)
+            }
+            "FileVersion" if self.fp.file_version.is_none() => self.fp.file_version = Some(val_str),
+            "ProductVersion" if self.fp.product_version.is_none() => {
+                self.fp.product_version = Some(val_str)
             }
             _ => {}
         }

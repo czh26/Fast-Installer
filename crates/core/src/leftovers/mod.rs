@@ -27,6 +27,7 @@ pub use debug_fixtures::{
 pub use env_path::EnvPathTarget;
 pub use registry::{packed_guid_to_standard, standard_guid_to_packed};
 pub use services::{ParsedServiceImage, parse_service_image_path};
+pub use shortcuts::{ResolvedShortcutInfo, resolve_lnk_info, resolve_lnk_target};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1158,7 +1159,7 @@ pub(crate) fn to_find_pattern(dir: &Path) -> HSTRING {
     HSTRING::from(joined.as_str())
 }
 
-fn clean_display_name(raw: &str) -> String {
+pub(crate) fn clean_display_name(raw: &str) -> String {
     let mut s = remove_metadata_parens(raw.trim());
 
     loop {
@@ -1301,7 +1302,7 @@ fn is_version_or_arch_or_lang_token(token: &str) -> bool {
     looks_like_version_token(&t)
 }
 
-fn looks_like_version_token(token: &str) -> bool {
+pub(crate) fn looks_like_version_token(token: &str) -> bool {
     let s = token.strip_prefix('v').unwrap_or(token);
     if s.is_empty() {
         return false;
@@ -1672,7 +1673,7 @@ pub(crate) fn is_generic_exe_name(name_lower: &str) -> bool {
     false
 }
 
-fn push_unique_valid_term(list: &mut Vec<String>, candidate: &str) {
+pub(crate) fn push_unique_valid_term(list: &mut Vec<String>, candidate: &str) {
     let cleaned = collapse_whitespace(candidate.trim());
     if !is_valid_match_term(&cleaned) {
         return;
@@ -1739,7 +1740,7 @@ fn strip_separators(s: &str) -> String {
         .collect()
 }
 
-fn collapse_whitespace(s: &str) -> String {
+pub(crate) fn collapse_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
