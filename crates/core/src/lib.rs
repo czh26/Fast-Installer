@@ -7,6 +7,7 @@
 //! - [`registry`]：从注册表并行枚举已安装程序
 //! - [`sources`]：多来源枚举与归并（注册表 + UWP/MSIX + Scoop + Winget + Chocolatey）
 //! - [`broken_entry`]：失效卸载条目的安全校验、备份导出、注册表定位与清理
+//! - [`force_clean`]：按文件夹 / `.exe` 强制清理、PE VersionInfo 虚拟锚点构造与路径最长前缀反查
 //! - [`uninstall`]：解析、启动并基于 Job Object 等待卸载进程树
 //! - [`unlock`]：基于 Restart Manager 探测与安全解除文件占用
 //! - [`leftovers`]：只读残留扫描引擎（文件、快捷方式与注册表）
@@ -20,6 +21,7 @@
 pub mod broken_entry;
 pub mod cache;
 pub mod enrich;
+pub mod force_clean;
 pub mod ipc;
 pub mod leftovers;
 pub mod logger;
@@ -58,6 +60,14 @@ pub use enrich::{
     resolve_msix_logo_path, resolve_signature_target_exe, rot13_decode, verify_app_signature,
     verify_file_signature,
 };
+pub use force_clean::{
+    FORCE_CLEAN_KEY_PREFIX, ForceCleanBlockKind, ForceCleanBlockedReason, ForceCleanError,
+    ForceCleanInspectResult, LocateMatch, LocateMatchSource, PeVersionInfo,
+    build_virtual_app_for_target, extract_pe_version_info, extract_pe_version_info_from_bytes,
+    infer_app_name_from_dir_name, inspect_force_clean_preview, is_force_clean_anchor,
+    locate_installed_app_by_path, locate_installed_app_by_path_with_blacklist, prepare_force_clean,
+    select_primary_exe_in_dir, validate_force_clean_target,
+};
 
 #[cfg(debug_assertions)]
 pub use leftovers::{
@@ -66,8 +76,9 @@ pub use leftovers::{
 };
 pub use leftovers::{
     EnvPathTarget, ExtendedRegistryOverride, LeftoverError, MatchTerms, ParsedServiceImage,
-    RegistryRootOverride, ScanContext, ScanReport, ShortcutSearchDir, match_terms,
-    packed_guid_to_standard, parse_service_image_path, scan_leftovers, standard_guid_to_packed,
+    RegistryRootOverride, ResolvedShortcutInfo, ScanContext, ScanReport, ShortcutSearchDir,
+    match_terms, packed_guid_to_standard, parse_service_image_path, resolve_lnk_info,
+    resolve_lnk_target, scan_leftovers, standard_guid_to_packed,
 };
 pub use logger::{
     DEFAULT_MAX_LOG_BACKUPS, DEFAULT_MAX_LOG_FILE_BYTES, LOGS_DIR_NAME, LogEntry, LogOutcome,

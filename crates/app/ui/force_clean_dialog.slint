@@ -1,0 +1,663 @@
+import { Button, CheckBox, HorizontalBox, LineEdit, Palette, ScrollView, VerticalBox } from "std-widgets.slint";
+import { LeftoverRowUi } from "./leftover_dialog.slint";
+
+// 强制清理目标元数据预览模型（由 PE VersionInfo 与目录名推断共同构造）
+export struct ForceCleanPreviewUi {
+    has-preview: bool,
+    app-name: string,
+    publisher: string,
+    version: string,
+    file-description: string,
+    main-exe: string,
+    target-dir: string,
+    resolved-target: string,
+    shortcut-path: string,
+    inferred-terms: string,
+    pe-source-note: string,
+}
+
+component ForceCleanGroupBadge inherits Rectangle {
+    in property <string> label;
+    in property <int> count;
+    in property <color> accent-bg;
+    in property <color> accent-fg;
+
+    height: 24px;
+    border-radius: 12px;
+    background: root.accent-bg;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            text: root.label + ": " + root.count;
+            font-size: 11px;
+            font-weight: 700;
+            color: root.accent-fg;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component ForceCleanDialog inherits Rectangle {
+    in-out property <bool> dialog-open: false;
+    in-out property <string> target-path-input: "";
+    in-out property <bool> from-drop-not-found: false;
+    in-out property <string> drop-guidance-text: "未在已安装列表中找到，是否按此路径强制清理？";
+    in property <string> browse-hint: "可粘贴、拖放或点击右侧按钮选择待清理的软件目录、主程序 (.exe) 或快捷方式 (.lnk)。";
+
+    in property <bool> is-analyzing: false;
+    in property <bool> is-cleaning: false;
+    in property <string> status-text: "请选择或输入待清理的文件夹或 .exe 路径。";
+
+    // 前置安全校验拦截状态
+    in property <bool> precheck-blocked: false;
+    in property <string> blocked-kind-label: "";
+    in property <string> blocked-reason: "";
+    in property <string> conflicting-apps-text: "";
+
+    // 若经最长前缀匹配命中了已安装列表软件，则提示用户优先在主列表定位
+    in property <bool> has-located-match: false;
+    in property <string> located-app-name: "";
+    in property <string> located-app-detail: "";
+
+    // 目标 PE VersionInfo 与虚拟锚点元数据预览
+    in property <ForceCleanPreviewUi> preview: {
+        has-preview: false,
+        app-name: "",
+        publisher: "",
+        version: "",
+        file-description: "",
+        main-exe: "",
+        target-dir: "",
+        resolved-target: "",
+        shortcut-path: "",
+        inferred-terms: "",
+        pe-source-note: "",
+    };
+
+    // 残留扫描结果（五分组复用 LeftoverRowUi）
+    in property <bool> has-scan-result: false;
+    in property <[LeftoverRowUi]> leftover-rows: [];
+    in property <int> high-count: 0;
+    in property <int> personal-count: 0;
+    in property <int> medium-count: 0;
+    in property <int> low-count: 0;
+    in property <int> blocked-count: 0;
+    in property <int> selected-count: 0;
+    in property <string> selected-size-text: "0 B";
+    in-out property <bool> use-recycle-bin: false;
+    in-out property <bool> show-low-confidence: false;
+
+    // 清理执行结果
+    in property <bool> has-cleanup-result: false;
+    in property <string> cleanup-summary-text: "";
+    in property <string> tx-id: "";
+
+    callback target-path-changed(string);
+    callback browse-folder-requested();
+    callback browse-exe-requested();
+    callback preview-only-requested(string);
+    callback start-scan-requested(string);
+    callback locate-existing-app-requested();
+    callback toggle-item-requested(string);
+    callback select-group-requested(int, bool);
+    callback delete-mode-changed(bool);
+    callback confirm-cleanup-requested();
+    callback open-undo-center-requested();
+    callback close-requested();
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    if root.dialog-open : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #00000070;
+
+        // 阻止点击穿透到下层窗口控件
+        TouchArea { }
+
+        Rectangle {
+            width: min(860px, root.width - 48px);
+            height: min(680px, root.height - 48px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Palette.border;
+            background: root.dark ? #1B1D24 : #FFFFFF;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000040;
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+
+            // 标题栏
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text {
+                        text: "强制清理指定软件目录 / 可执行文件";
+                        font-size: 16px;
+                        font-weight: 700;
+                        color: Palette.foreground;
+                    }
+                    Text {
+                        text: "先经过安全红名单与跨软件冲突校验，再通过 PE VersionInfo 构造锚点执行全链路残留扫描与可撤销隔离清理";
+                        font-size: 11.5px;
+                        color: root.dark ? #9CA3AF : #6B7280;
+                        overflow: elide;
+                    }
+                }
+                Button {
+                    text: "关闭";
+                    enabled: !root.is-analyzing && !root.is-cleaning;
+                    clicked => {
+                        root.close-requested();
+                    }
+                }
+            }
+
+            // 拖放 / --locate 未命中已安装列表的引导提示横幅
+            if root.from-drop-not-found : Rectangle {
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: root.dark ? #B45309 : #F59E0B;
+                background: root.dark ? #451A03 : #FFFBEB;
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+                    spacing: 8px;
+                    Text {
+                        text: "!";
+                        font-size: 13px;
+                        font-weight: 800;
+                        color: root.dark ? #FCD34D : #B45309;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.drop-guidance-text;
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: root.dark ? #FDE68A : #92400E;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // 路径选择与操作区
+            Rectangle {
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Palette.border;
+                background: root.dark ? #232630 : #F9FAFB;
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            text <=> root.target-path-input;
+                            placeholder-text: "输入或拖入待清理的文件夹路径、.exe 或 .lnk 文件路径...";
+                            enabled: !root.is-analyzing && !root.is-cleaning;
+                            edited(val) => {
+                                root.target-path-changed(val);
+                            }
+                            accepted(val) => {
+                                root.start-scan-requested(val);
+                            }
+                        }
+                        Button {
+                            text: "选择文件夹";
+                            enabled: !root.is-analyzing && !root.is-cleaning;
+                            clicked => {
+                                root.browse-folder-requested();
+                            }
+                        }
+                        Button {
+                            text: "选择 .exe";
+                            enabled: !root.is-analyzing && !root.is-cleaning;
+                            clicked => {
+                                root.browse-exe-requested();
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.browse-hint;
+                            font-size: 11px;
+                            color: root.dark ? #9CA3AF : #6B7280;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+                        Button {
+                            text: "预检路径";
+                            enabled: !root.is-analyzing && !root.is-cleaning && root.target-path-input != "";
+                            clicked => {
+                                root.preview-only-requested(root.target-path-input);
+                            }
+                        }
+                        Button {
+                            text: root.is-analyzing ? "正在扫描..." : "扫描关联残留";
+                            primary: true;
+                            enabled: !root.is-analyzing && !root.is-cleaning && root.target-path-input != "";
+                            clicked => {
+                                root.start-scan-requested(root.target-path-input);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 已命中主列表软件时的定位建议卡片
+            if root.has-located-match : Rectangle {
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: root.dark ? #1D4ED8 : #93C5FD;
+                background: root.dark ? #1E3A8A30 : #EFF6FF;
+
+                HorizontalLayout {
+                    padding: 10px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text {
+                            text: "已命中已安装列表软件：" + root.located-app-name;
+                            font-size: 12px;
+                            font-weight: 700;
+                            color: root.dark ? #BFDBFE : #1E40AF;
+                        }
+                        Text {
+                            text: root.located-app-detail;
+                            font-size: 11px;
+                            color: root.dark ? #93C5FD : #1D4ED8;
+                            wrap: word-wrap;
+                        }
+                    }
+                    Button {
+                        text: "定位到该软件";
+                        clicked => {
+                            root.locate-existing-app-requested();
+                        }
+                    }
+                }
+            }
+
+            // 前置安全校验拦截红字警告
+            if root.precheck-blocked : Rectangle {
+                border-radius: 6px;
+                border-width: 1.5px;
+                border-color: root.dark ? #DC2626 : #EF4444;
+                background: root.dark ? #450A0A : #FEF2F2;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 5px;
+                    Text {
+                        text: "⛔ 安全前置校验已拦截（" + root.blocked-kind-label + "）";
+                        font-size: 12.5px;
+                        font-weight: 700;
+                        color: root.dark ? #FCA5A5 : #B91C1C;
+                    }
+                    Text {
+                        text: root.blocked-reason;
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: root.dark ? #FECACA : #991B1B;
+                        wrap: word-wrap;
+                    }
+                    if root.conflicting-apps-text != "" : Text {
+                        text: "关联/受保护软件：" + root.conflicting-apps-text;
+                        font-size: 11px;
+                        color: root.dark ? #FCA5A5 : #B91C1C;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            // 目标元数据预览卡片（PE VersionInfo + 文件夹推断）
+            if root.preview.has-preview : Rectangle {
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Palette.border;
+                background: root.dark ? #20232C : #F8FAFC;
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 4px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "目标元数据预览：" + root.preview.app-name;
+                            font-size: 12.5px;
+                            font-weight: 700;
+                            color: Palette.foreground;
+                        }
+                        if root.preview.version != "" : Text {
+                            text: "v" + root.preview.version;
+                            font-size: 11.5px;
+                            color: root.dark ? #9CA3AF : #4B5563;
+                            vertical-alignment: center;
+                        }
+                        if root.preview.publisher != "" : Text {
+                            text: "· " + root.preview.publisher;
+                            font-size: 11.5px;
+                            color: root.dark ? #9CA3AF : #4B5563;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    Text {
+                        text: "锚点目录：" + root.preview.target-dir + (root.preview.main-exe != "" ? "    主程序：" + root.preview.main-exe : "");
+                        font-size: 11px;
+                        color: root.dark ? #CBD5E1 : #334155;
+                        wrap: word-wrap;
+                    }
+
+                    if root.preview.file-description != "" || root.preview.inferred-terms != "" : Text {
+                        text: (root.preview.file-description != "" ? "描述：" + root.preview.file-description + "    " : "") + (root.preview.inferred-terms != "" ? "匹配词：" + root.preview.inferred-terms : "");
+                        font-size: 11px;
+                        color: root.dark ? #94A3B8 : #475569;
+                        wrap: word-wrap;
+                    }
+
+                    if root.preview.pe-source-note != "" : Text {
+                        text: root.preview.pe-source-note;
+                        font-size: 10.5px;
+                        color: root.dark ? #9CA3AF : #6B7280;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            // 清理完成结果卡
+            if root.has-cleanup-result : Rectangle {
+                vertical-stretch: 1;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: root.dark ? #16A34A : #86EFAC;
+                background: root.dark ? #14532D30 : #F0FDF4;
+
+                VerticalLayout {
+                    alignment: center;
+                    padding: 18px;
+                    spacing: 10px;
+                    Text {
+                        text: "强制清理执行完成";
+                        font-size: 14px;
+                        font-weight: 700;
+                        color: root.dark ? #BBF7D0 : #166534;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: root.cleanup-summary-text;
+                        font-size: 12px;
+                        color: root.dark ? #DCFCE7 : #14532D;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    if root.tx-id != "" : Text {
+                        text: "事务编号：" + root.tx-id + "（可在「撤销中心」一键还原）";
+                        font-size: 11px;
+                        color: root.dark ? #86EFAC : #15803D;
+                        horizontal-alignment: center;
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        Button {
+                            text: "打开撤销中心";
+                            clicked => {
+                                root.open-undo-center-requested();
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 残留项五分组审阅区（仅在已扫描、未被安全拦截且未进入结果页时展示）
+            if root.has-scan-result && !root.precheck-blocked && !root.has-cleanup-result : VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    ForceCleanGroupBadge {
+                        label: "🟢 程序残留";
+                        count: root.high-count;
+                        accent-bg: root.dark ? #14532D : #DCFCE7;
+                        accent-fg: root.dark ? #86EFAC : #166534;
+                    }
+                    ForceCleanGroupBadge {
+                        label: "🛡️ 个人数据";
+                        count: root.personal-count;
+                        accent-bg: root.dark ? #1E3A8A : #DBEAFE;
+                        accent-fg: root.dark ? #93C5FD : #1D4ED8;
+                    }
+                    ForceCleanGroupBadge {
+                        label: "🟡 疑似关联";
+                        count: root.medium-count;
+                        accent-bg: root.dark ? #78350F : #FEF3C7;
+                        accent-fg: root.dark ? #FCD34D : #B45309;
+                    }
+                    ForceCleanGroupBadge {
+                        label: "🔴 低置信度";
+                        count: root.low-count;
+                        accent-bg: root.dark ? #3F3F46 : #E5E7EB;
+                        accent-fg: root.dark ? #D4D4D8 : #4B5563;
+                    }
+                    ForceCleanGroupBadge {
+                        label: "⛔ 已阻止";
+                        count: root.blocked-count;
+                        accent-bg: root.dark ? #7F1D1D : #FEE2E2;
+                        accent-fg: root.dark ? #FCA5A5 : #B91C1C;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    if root.low-count > 0 : Button {
+                        text: root.show-low-confidence ? "隐藏低置信度" : "显示低置信度";
+                        clicked => {
+                            root.show-low-confidence = !root.show-low-confidence;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: "已勾选 " + root.selected-count + " 项，预计释放 " + root.selected-size-text;
+                        font-size: 11.5px;
+                        font-weight: 700;
+                        color: Palette.foreground;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button {
+                        text: "全选高置信度";
+                        enabled: root.high-count > 0;
+                        clicked => {
+                            root.select-group-requested(0, true);
+                        }
+                    }
+                    Button {
+                        text: "取消个人数据勾选";
+                        enabled: root.personal-count > 0;
+                        clicked => {
+                            root.select-group-requested(1, false);
+                        }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Palette.border;
+                    clip: true;
+
+                    ScrollView {
+                        VerticalLayout {
+                            alignment: start;
+                            padding: 8px;
+                            spacing: 6px;
+
+                            for row[idx] in root.leftover-rows : VerticalLayout {
+                                padding: 0px;
+                                spacing: 0px;
+
+                                if row.group != 3 || root.show-low-confidence : Rectangle {
+                                    border-radius: 4px;
+                                    border-width: 1px;
+                                    border-color: row.blocked
+                                        ? (root.dark ? #7F1D1D : #FECACA)
+                                        : (row.group == 1 ? (root.dark ? #1D4ED8 : #BFDBFE) : Palette.border);
+                                    background: row.blocked
+                                        ? (root.dark ? #7F1D1D24 : #FEF2F2)
+                                        : (mod(idx, 2) == 0 ? transparent : (root.dark ? #FFFFFF06 : #00000004));
+
+                                    HorizontalLayout {
+                                        padding: 8px;
+                                        spacing: 8px;
+                                        CheckBox {
+                                            checked: row.checked;
+                                            enabled: !row.blocked && !root.is-cleaning;
+                                            toggled => {
+                                                root.toggle-item-requested(row.id);
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 2px;
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                Text {
+                                                    text: "[" + row.kind-label + "]";
+                                                    font-size: 11px;
+                                                    font-weight: 700;
+                                                    color: row.blocked
+                                                        ? (root.dark ? #FCA5A5 : #B91C1C)
+                                                        : Palette.foreground;
+                                                }
+                                                Text {
+                                                    horizontal-stretch: 1;
+                                                    text: row.location;
+                                                    font-size: 11.5px;
+                                                    font-weight: 600;
+                                                    color: Palette.foreground;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: row.size-text;
+                                                    font-size: 11px;
+                                                    color: root.dark ? #9CA3AF : #6B7280;
+                                                }
+                                            }
+                                            Text {
+                                                text: row.evidence-summary;
+                                                font-size: 10.5px;
+                                                color: root.dark ? #9CA3AF : #6B7280;
+                                                overflow: elide;
+                                            }
+                                            if row.reason != "" : Text {
+                                                text: (row.blocked ? "拦截原因：" : "提示：") + row.reason;
+                                                font-size: 10.5px;
+                                                color: row.blocked
+                                                    ? (root.dark ? #FCA5A5 : #B91C1C)
+                                                    : (root.dark ? #93C5FD : #1D4ED8);
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                CheckBox {
+                    checked <=> root.use-recycle-bin;
+                    enabled: !root.is-cleaning;
+                    text: "改用系统回收站（默认使用自管事务隔离区，支持 100% 一键还原文件与注册表项）";
+                    toggled => {
+                        root.delete-mode-changed(self.checked);
+                    }
+                }
+            }
+
+            // 占位空白（尚未扫描且未进入结果页时）
+            if !root.has-scan-result && !root.has-cleanup-result && !root.precheck-blocked : Rectangle {
+                vertical-stretch: 1;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Palette.border;
+                background: root.dark ? #16181E : #FAFAFA;
+
+                VerticalLayout {
+                    alignment: center;
+                    padding: 20px;
+                    spacing: 6px;
+                    Text {
+                        text: "等待选择目标并启动强制清理扫描";
+                        font-size: 13px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        color: Palette.foreground;
+                    }
+                    Text {
+                        text: "支持直接拖入软件安装目录、便携版绿色目录、主程序 .exe 或快捷方式 .lnk；系统将自动读取 PE VersionInfo 并隔离全部关联残留。";
+                        font-size: 11.5px;
+                        horizontal-alignment: center;
+                        color: root.dark ? #9CA3AF : #6B7280;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            // 底部状态栏与主确认按钮
+            HorizontalLayout {
+                spacing: 10px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.status-text;
+                    font-size: 11.5px;
+                    color: root.precheck-blocked
+                        ? (root.dark ? #FCA5A5 : #B91C1C)
+                        : (root.dark ? #CBD5E1 : #374151);
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Button {
+                    text: root.is-cleaning
+                        ? "正在清理..."
+                        : ("确认清理已勾选项 (" + root.selected-count + ")");
+                    primary: true;
+                    enabled: root.has-scan-result
+                        && !root.precheck-blocked
+                        && !root.has-cleanup-result
+                        && !root.is-analyzing
+                        && !root.is-cleaning
+                        && root.selected-count > 0;
+                    clicked => {
+                        root.confirm-cleanup-requested();
+                    }
+                }
+            }
+        }
+        }
+    }
+}

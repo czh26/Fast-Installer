@@ -413,7 +413,7 @@ impl SafetyContext {
     }
 
     /// 判断目录是否仅为“厂商名目录”（未命中软件名）且同厂商另有其他安装项或非本软件子目录。
-    fn is_shared_publisher_dir(&self, norm: &NormalizedPath) -> bool {
+    pub(crate) fn is_shared_publisher_dir(&self, norm: &NormalizedPath) -> bool {
         let Some(leaf) = norm.leaf_name() else {
             return false;
         };

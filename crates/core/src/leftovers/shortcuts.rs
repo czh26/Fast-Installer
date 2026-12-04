@@ -27,9 +27,9 @@ use crate::uninstall::expand_env;
 use super::com_util::ComApartmentGuard;
 use super::files::enumerate_dir;
 use super::{
-    MatchTerms, ScanContext, ShortcutSearchDir, is_path_equal_or_under, is_unsafe_substring_anchor,
-    make_leftover_item, match_name_against_terms, normalize_path, normalize_path_buf,
-    text_references_dir,
+    LeftoverError, MatchTerms, ScanContext, ShortcutSearchDir, is_path_equal_or_under,
+    is_unsafe_substring_anchor, make_leftover_item, match_name_against_terms, normalize_path,
+    normalize_path_buf, text_references_dir,
 };
 
 /// 单次快捷方式文件上限，防止异常目录结构导致无限扫描。
@@ -37,6 +37,72 @@ const MAX_SHORTCUT_FILES: usize = 5_000;
 
 /// 读取 `.url` 文本的最大字节数（64 KiB）。
 const MAX_URL_FILE_BYTES: u64 = 64 * 1024;
+
+/// 解析单个 `.lnk` 快捷方式文件后暴露给外部模块的只读信息。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedShortcutInfo {
+    /// 快捷方式指向的目标路径（已展开环境变量并规范化）。
+    pub target: Option<PathBuf>,
+    /// 快捷方式工作目录（已展开环境变量并规范化）。
+    pub working_dir: Option<PathBuf>,
+    /// 快捷方式图标路径（已展开环境变量并规范化）。
+    pub icon_path: Option<PathBuf>,
+    /// 快捷方式启动参数（已展开环境变量）。
+    pub arguments: String,
+}
+
+/// 解析单个 `.lnk` 快捷方式文件的目标路径及工作目录等字段（严格只读，使用独立 STA 线程）。
+///
+/// 若文件不存在或无法作为有效 `.lnk` 加载，返回 `Ok(None)`。
+pub fn resolve_lnk_info(lnk_path: &Path) -> Result<Option<ResolvedShortcutInfo>, LeftoverError> {
+    if !lnk_path.is_file() {
+        return Ok(None);
+    }
+    let path_owned = lnk_path.to_path_buf();
+    let handle = std::thread::Builder::new()
+        .name("shortcut-com-single".to_owned())
+        .spawn(move || -> Result<Option<ResolvedShortcutInfo>, String> {
+            let _com = ComApartmentGuard::init_sta()?;
+            // SAFETY: 当前线程已初始化 STA COM，`ShellLink` CLSID 为系统内置组件，由智能指针自动 `Release`。
+            let shell_link: IShellLinkW =
+                unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }
+                    .map_err(|e| format!("创建 ShellLink COM 对象失败：{e}"))?;
+            let persist: IPersistFile = shell_link
+                .cast()
+                .map_err(|e| format!("查询 IPersistFile 接口失败：{e}"))?;
+            let mut bufs = LnkScratchBuffers::new();
+            Ok(
+                load_lnk_fields(&shell_link, &persist, &path_owned, &mut bufs).map(|parsed| {
+                    ResolvedShortcutInfo {
+                        target: parsed.target,
+                        working_dir: parsed.working_dir,
+                        icon_path: parsed.icon_path,
+                        arguments: parsed.arguments,
+                    }
+                }),
+            )
+        })
+        .map_err(|e| LeftoverError::Win32 {
+            context: "spawn(shortcut-com-single)",
+            message: e.to_string(),
+        })?;
+
+    handle
+        .join()
+        .map_err(|_| LeftoverError::Win32 {
+            context: "join(shortcut-com-single)",
+            message: "快捷方式 COM 解析线程异常中止".to_owned(),
+        })?
+        .map_err(|msg| LeftoverError::Win32 {
+            context: "IShellLinkW",
+            message: msg,
+        })
+}
+
+/// 解析单个 `.lnk` 快捷方式的目标路径（若目标路径为空则按工作目录兜底）。
+pub fn resolve_lnk_target(lnk_path: &Path) -> Result<Option<PathBuf>, LeftoverError> {
+    Ok(resolve_lnk_info(lnk_path)?.and_then(|info| info.target.or(info.working_dir)))
+}
 
 /// 单次快捷方式扫描输出。
 #[derive(Debug, Default)]
@@ -155,6 +221,78 @@ fn resolve_lnk_batch(
         .map_err(|_| "快捷方式 COM 解析线程异常中止".to_owned())?
 }
 
+struct LnkScratchBuffers {
+    path_buf: Vec<u16>,
+    wd_buf: Vec<u16>,
+    icon_buf: Vec<u16>,
+    args_buf: Vec<u16>,
+}
+
+impl LnkScratchBuffers {
+    fn new() -> Self {
+        Self {
+            path_buf: vec![0u16; 1024],
+            wd_buf: vec![0u16; 1024],
+            icon_buf: vec![0u16; 1024],
+            args_buf: vec![0u16; 1024],
+        }
+    }
+}
+
+fn load_lnk_fields(
+    shell_link: &IShellLinkW,
+    persist: &IPersistFile,
+    lnk_path: &Path,
+    bufs: &mut LnkScratchBuffers,
+) -> Option<ParsedShortcut> {
+    let wide_file = HSTRING::from(lnk_path.as_os_str());
+    // SAFETY: `wide_file` 为以 `\0` 结尾的路径字符串，以只读模式加载快捷方式。
+    if unsafe { persist.Load(&wide_file, STGM_READ) }.is_err() {
+        return None;
+    }
+
+    bufs.path_buf.fill(0);
+    // SAFETY: 传入可写 UTF-16 缓冲区与空 `WIN32_FIND_DATAW` 指针读取原始目标路径。
+    let _ = unsafe {
+        shell_link.GetPath(
+            &mut bufs.path_buf,
+            std::ptr::null_mut(),
+            SLGP_RAWPATH.0 as u32,
+        )
+    };
+    let mut raw_target = utf16_cstr_to_string(&bufs.path_buf);
+    if raw_target.is_empty() {
+        bufs.path_buf.fill(0);
+        // SAFETY: 当原始路径为空时，尝试默认标志读取目标路径。
+        let _ = unsafe { shell_link.GetPath(&mut bufs.path_buf, std::ptr::null_mut(), 0) };
+        raw_target = utf16_cstr_to_string(&bufs.path_buf);
+    }
+
+    bufs.wd_buf.fill(0);
+    // SAFETY: 传入有效可写缓冲区读取工作目录。
+    let _ = unsafe { shell_link.GetWorkingDirectory(&mut bufs.wd_buf) };
+    let raw_wd = utf16_cstr_to_string(&bufs.wd_buf);
+
+    bufs.icon_buf.fill(0);
+    let mut icon_idx = 0i32;
+    // SAFETY: 传入有效可写缓冲区与栈整数指针读取图标位置。
+    let _ = unsafe { shell_link.GetIconLocation(&mut bufs.icon_buf, &mut icon_idx) };
+    let raw_icon = utf16_cstr_to_string(&bufs.icon_buf);
+
+    bufs.args_buf.fill(0);
+    // SAFETY: 传入有效可写缓冲区读取启动参数。
+    let _ = unsafe { shell_link.GetArguments(&mut bufs.args_buf) };
+    let raw_args = utf16_cstr_to_string(&bufs.args_buf);
+
+    Some(ParsedShortcut {
+        target: normalize_path(&raw_target),
+        working_dir: normalize_path(&raw_wd),
+        icon_path: normalize_path(&raw_icon),
+        arguments: expand_env(&raw_args),
+        local_url_target: None,
+    })
+}
+
 fn resolve_lnk_on_sta_thread(
     lnk_paths: &[PathBuf],
     terms: &MatchTerms,
@@ -171,53 +309,11 @@ fn resolve_lnk_on_sta_thread(
         .map_err(|e| format!("查询 IPersistFile 接口失败：{e}"))?;
 
     let mut out = Vec::new();
-    let mut path_buf = vec![0u16; 1024];
-    let mut wd_buf = vec![0u16; 1024];
-    let mut icon_buf = vec![0u16; 1024];
-    let mut args_buf = vec![0u16; 1024];
+    let mut bufs = LnkScratchBuffers::new();
 
     for lnk_path in lnk_paths {
-        let wide_file = HSTRING::from(lnk_path.as_os_str());
-        // SAFETY: `wide_file` 为以 `\0` 结尾的路径字符串，以只读模式加载快捷方式。
-        if unsafe { persist.Load(&wide_file, STGM_READ) }.is_err() {
+        let Some(parsed) = load_lnk_fields(&shell_link, &persist, lnk_path, &mut bufs) else {
             continue;
-        }
-
-        path_buf.fill(0);
-        // SAFETY: 传入可写 UTF-16 缓冲区与空 `WIN32_FIND_DATAW` 指针读取原始目标路径。
-        let _ = unsafe {
-            shell_link.GetPath(&mut path_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
-        };
-        let mut raw_target = utf16_cstr_to_string(&path_buf);
-        if raw_target.is_empty() {
-            path_buf.fill(0);
-            // SAFETY: 当原始路径为空时，尝试默认标志读取目标路径。
-            let _ = unsafe { shell_link.GetPath(&mut path_buf, std::ptr::null_mut(), 0) };
-            raw_target = utf16_cstr_to_string(&path_buf);
-        }
-
-        wd_buf.fill(0);
-        // SAFETY: 传入有效可写缓冲区读取工作目录。
-        let _ = unsafe { shell_link.GetWorkingDirectory(&mut wd_buf) };
-        let raw_wd = utf16_cstr_to_string(&wd_buf);
-
-        icon_buf.fill(0);
-        let mut icon_idx = 0i32;
-        // SAFETY: 传入有效可写缓冲区与栈整数指针读取图标位置。
-        let _ = unsafe { shell_link.GetIconLocation(&mut icon_buf, &mut icon_idx) };
-        let raw_icon = utf16_cstr_to_string(&icon_buf);
-
-        args_buf.fill(0);
-        // SAFETY: 传入有效可写缓冲区读取启动参数。
-        let _ = unsafe { shell_link.GetArguments(&mut args_buf) };
-        let raw_args = utf16_cstr_to_string(&args_buf);
-
-        let parsed = ParsedShortcut {
-            target: normalize_path(&raw_target),
-            working_dir: normalize_path(&raw_wd),
-            icon_path: normalize_path(&raw_icon),
-            arguments: expand_env(&raw_args),
-            local_url_target: None,
         };
 
         if let Some(item) = evaluate_shortcut(lnk_path, &parsed, terms) {
