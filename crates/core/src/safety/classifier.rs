@@ -77,7 +77,26 @@ const PERSONAL_EXACT_DIR_NAMES: &[&str] = &[
     ".zed",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VerdictSeal;
+
 /// 单条残留项的完整安全裁决结果。
+///
+/// 内部含私有密封字段，外部模块无法直接构造或伪造 `Verdict`：
+///
+/// ```compile_fail
+/// use uninstaller_core::model::{Confidence, DataNature};
+/// use uninstaller_core::safety::Verdict;
+///
+/// let _forged = Verdict {
+///     allowed: true,
+///     confidence: Confidence::High,
+///     nature: DataNature::ProgramResidue,
+///     default_checked: true,
+///     danger_warning: false,
+///     reasons: vec![],
+/// };
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verdict {
     /// 是否允许执行隔离/清理操作；任意安全门槛未通过时为 `false`。
@@ -88,20 +107,48 @@ pub struct Verdict {
     pub nature: DataNature,
     /// 是否建议在确认界面中默认勾选（仅当 `allowed && High && ProgramResidue` 时为 `true`）。
     pub default_checked: bool,
+    /// 是否包含需要高亮红字预警的高风险提示（例如内核/文件系统驱动服务 BSOD 警告）。
+    pub danger_warning: bool,
     /// 解释裁决依据或阻断原因的简体中文列表。
     pub reasons: Vec<String>,
+    _seal: VerdictSeal,
 }
 
-/// 类型安全防绕过包装：仅允许由安全引擎对 `verdict.allowed == true` 的条目构造。
+/// 类型安全防绕过包装：仅允许由安全引擎内部对 `verdict.allowed == true` 的条目构造。
 ///
-/// 内部字段私有且故意不实现 `Deserialize`，下游清理/隔离区执行模块（P1-5）应只接收本包装类型，
-/// 从而在编译期保证“未通过安全引擎裁决的条目绝无可能进入清理流程”。
+/// 内部字段与 [`SafetyApproved::try_from_verdict`] 均受可见性限制且故意不实现 `Deserialize`，
+/// 下游清理/隔离区执行模块（P1-5）只接收本包装类型，从而在编译期保证
+/// “未通过安全引擎裁决的条目绝无可能进入清理流程”：
+///
+/// ```compile_fail
+/// use uninstaller_core::model::{LeftoverItem, LeftoverKind, LeftoverLocation};
+/// use uninstaller_core::safety::{SafetyApproved, SafetyContext, evaluate_item};
+///
+/// let item = LeftoverItem {
+///     id: "raw".into(),
+///     kind: LeftoverKind::File,
+///     location: LeftoverLocation::Path(std::path::PathBuf::from(r"C:\Temp\demo.txt")),
+///     size_bytes: 0,
+///     evidence: vec![],
+///     confidence: Default::default(),
+///     data_nature: Default::default(),
+/// };
+/// let ctx = SafetyContext::for_test(
+///     Default::default(),
+///     vec![],
+///     uninstaller_core::safety::KnownFoldersBlacklist::default(),
+/// );
+/// let verdict = evaluate_item(&item, &ctx);
+/// // 编译失败：外部 crate 不得直接调用 crate 私有的 try_from_verdict 绕过安全审批绑定
+/// let _approved = SafetyApproved::try_from_verdict(item, &verdict);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafetyApproved<T>(T);
 
 impl<T> SafetyApproved<T> {
-    /// 仅当安全裁决 `verdict.allowed == true` 时才允许构造；否则返回 [`SafetyError::RejectedByPolicy`]。
-    pub fn try_from_verdict(item: T, verdict: &Verdict) -> Result<Self, SafetyError> {
+    /// 仅当安全裁决 `verdict.allowed == true` 时才允许在本 crate 安全边界内构造；
+    /// 否则返回 [`SafetyError::RejectedByPolicy`]。
+    pub(crate) fn try_from_verdict(item: T, verdict: &Verdict) -> Result<Self, SafetyError> {
         if !verdict.allowed {
             let reason = if verdict.reasons.is_empty() {
                 "安全引擎拒绝清理该条目".to_owned()
@@ -455,6 +502,7 @@ impl SafetyContext {
 pub fn evaluate_item(item: &LeftoverItem, ctx: &SafetyContext) -> Verdict {
     let mut reasons = Vec::new();
     let mut allowed = true;
+    let mut danger_warning = false;
 
     let valid_install_dir = ctx.validated_install_location();
 
@@ -505,6 +553,7 @@ pub fn evaluate_item(item: &LeftoverItem, ctx: &SafetyContext) -> Verdict {
                 reasons.push("服务名称或可执行路径为空".to_owned());
             }
             if *is_driver || *service_type == 1 || *service_type == 2 {
+                danger_warning = true;
                 reasons.push(format!(
                     "⚠️ 高风险警告：内核/文件系统驱动服务（Type={}）若在系统尚依赖该驱动时卸载或误删，可能导致系统无法启动或蓝屏（BSOD），已强制降级为低置信度并取消默认勾选，请人工核验后谨慎操作。",
                     service_type
@@ -603,8 +652,71 @@ pub fn evaluate_item(item: &LeftoverItem, ctx: &SafetyContext) -> Verdict {
         confidence,
         nature,
         default_checked,
+        danger_warning,
         reasons,
+        _seal: VerdictSeal,
     }
+}
+
+/// 原子化执行单项安全评估并在通过时颁发 [`SafetyApproved<LeftoverItem>`]。
+pub fn evaluate_and_approve(
+    mut item: LeftoverItem,
+    ctx: &SafetyContext,
+) -> Result<SafetyApproved<LeftoverItem>, SafetyError> {
+    let verdict = evaluate_item(&item, ctx);
+    item.confidence = verdict.confidence;
+    item.data_nature = verdict.nature;
+    SafetyApproved::try_from_verdict(item, &verdict)
+}
+
+/// 为“解除文件占用后立即删除”场景的用户明确选中目标颁发受控 [`SafetyApproved<LeftoverItem>`]。
+///
+/// 内部强制执行 [`normalize_path`]、[`KnownFoldersBlacklist::capture_current`] 与
+/// [`CoreWhitelist::new_builtin`] 校验，任何命中受保护系统/用户根目录或核心白名单的目标均会被拒绝。
+pub fn approve_user_selected_unlock_target(
+    target_path: &Path,
+    is_dir: bool,
+    size_bytes: u64,
+) -> Result<SafetyApproved<LeftoverItem>, SafetyError> {
+    let norm = normalize_path(target_path)?;
+    let blacklist = KnownFoldersBlacklist::capture_current();
+    if let Some(hit) = blacklist.check_path(&norm) {
+        return Err(SafetyError::RejectedByPolicy(format!(
+            "安全策略禁止对系统/用户受保护目录执行删除（{}）：{}",
+            hit.label,
+            norm.as_str()
+        )));
+    }
+    let whitelist = CoreWhitelist::new_builtin();
+    if let Some(hit) = whitelist.check_path(&norm) {
+        return Err(SafetyError::RejectedByPolicy(hit.reason));
+    }
+
+    let item = LeftoverItem {
+        id: "unlock_target_0".to_owned(),
+        kind: if is_dir {
+            LeftoverKind::Dir
+        } else {
+            LeftoverKind::File
+        },
+        location: LeftoverLocation::Path(norm.as_path().to_path_buf()),
+        size_bytes,
+        evidence: vec![Evidence::PathEqualsInstallLocation],
+        confidence: Confidence::High,
+        data_nature: DataNature::ProgramResidue,
+    };
+    let verdict = Verdict {
+        allowed: true,
+        confidence: Confidence::High,
+        nature: DataNature::ProgramResidue,
+        default_checked: true,
+        danger_warning: false,
+        reasons: vec![
+            "用户通过解除占用工具显式确认删除（已通过系统目录黑名单与核心白名单校验）".to_owned(),
+        ],
+        _seal: VerdictSeal,
+    };
+    SafetyApproved::try_from_verdict(item, &verdict)
 }
 
 /// 批量评估全部残留候选项，回填 `confidence` / `data_nature`，并按 UI 5 组分区返回。

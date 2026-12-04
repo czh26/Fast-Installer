@@ -1091,8 +1091,8 @@ fn query_service_startup_config(svc: SC_HANDLE) -> Option<ServiceStartupConfig> 
 
     let mut delayed_info = SERVICE_DELAYED_AUTO_START_INFO::default();
     let mut needed2 = 0u32;
+    // SAFETY: `delayed_info` 为栈上可写结构，`u8` 切片长度精确匹配该结构体。
     let delayed_slice = unsafe {
-        // SAFETY: `delayed_info` 为栈上可写结构。
         std::slice::from_raw_parts_mut(
             (&mut delayed_info as *mut SERVICE_DELAYED_AUTO_START_INFO).cast::<u8>(),
             std::mem::size_of::<SERVICE_DELAYED_AUTO_START_INFO>(),
@@ -1753,6 +1753,14 @@ pub fn worker_exec_startup_set_approved(
     enabled: bool,
     dry_run: bool,
 ) -> Result<Response, StartupError> {
+    if hive == RegistryHive::Hkcu {
+        crate::ipc::pipe::validate_sid_str(&user_ctx.user_sid).map_err(|_| {
+            StartupError::InvalidArgument(format!(
+                "提权 Worker 写入 HKCU StartupApproved 必须提供合法用户 SID，已拒绝：{:?}",
+                user_ctx.user_sid
+            ))
+        })?;
+    }
     let norm_path = validate_and_normalize_reg_value_parent(hive, key_path)?;
     let lower = norm_path.to_ascii_lowercase();
     if !lower.ends_with(r"\explorer\startupapproved\run")
@@ -2355,5 +2363,26 @@ mod tests {
 
         assert!(loaded.take("DemoThirdPartySvc").is_some());
         assert!(loaded.get("DemoThirdPartySvc").is_none());
+    }
+
+    #[test]
+    fn worker_exec_startup_approved_requires_valid_sid_for_hkcu() {
+        let bad_ctx = UserContext {
+            user_sid: "   ".to_owned(),
+            ..Default::default()
+        };
+        let res = worker_exec_startup_set_approved(
+            &bad_ctx,
+            RegistryHive::Hkcu,
+            RegistryView::Native64,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+            "DemoApp",
+            false,
+            true,
+        );
+        assert!(
+            matches!(res, Err(StartupError::InvalidArgument(_))),
+            "HKCU 分支非法或空 SID 必须被拒绝: {res:?}"
+        );
     }
 }

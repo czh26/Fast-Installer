@@ -408,6 +408,8 @@ struct OwnedPipeIo {
 
 impl OwnedPipeIo {
     fn new(raw: HANDLE) -> Self {
+        // SAFETY: 调用 `CreateEventW(None, true, false, None)` 创建命名管道异步重叠 I/O 使用的匿名手动重置事件，
+        // 若创建成功则立即移交至 RAII `OwnedHandle` 自动管理生命周期。
         let event = unsafe { CreateEventW(None, true, false, None) }
             .ok()
             .and_then(OwnedHandle::from_raw);

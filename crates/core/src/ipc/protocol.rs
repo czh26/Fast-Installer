@@ -468,6 +468,7 @@ pub enum Request {
     /// 提权写入或移除静态右键菜单项的 `LegacyDisable` 标记
     ContextMenuSetLegacyDisable {
         hive: RegistryHive,
+        view: RegistryView,
         key_path: String,
         disabled: bool,
         dry_run: bool,
@@ -1028,6 +1029,7 @@ mod tests {
             },
             Request::ContextMenuSetLegacyDisable {
                 hive: RegistryHive::Hklm,
+                view: RegistryView::Native64,
                 key_path: r"SOFTWARE\Classes\*\shell\DemoVerb".to_owned(),
                 disabled: true,
                 dry_run: true,

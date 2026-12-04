@@ -980,7 +980,7 @@ fn test_6_safety_approved_type_constraint_rejects_unapproved_items() {
     let verdict = evaluate_item(&bad_item, &ctx);
     assert!(!verdict.allowed, "黑名单路径必须被安全引擎阻断");
 
-    let approved_res = SafetyApproved::try_from_verdict(bad_item, &verdict);
+    let approved_res = uninstaller_core::safety::evaluate_and_approve(bad_item, &ctx);
     assert!(
         matches!(approved_res, Err(SafetyError::RejectedByPolicy(_))),
         "未通过安全引擎裁决的项目绝不允许构造 SafetyApproved"

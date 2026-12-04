@@ -146,14 +146,17 @@ fn scan_firewall_com(install_dir: &Path) -> Result<Vec<LeftoverItem>, String> {
             continue;
         }
 
+        // SAFETY: 读取防火墙规则显示名称。
         let name = unsafe { rule.Name() }
             .map(|b| bstr_to_string(&b))
             .unwrap_or_default();
         if name.trim().is_empty() {
             continue;
         }
-        let dir_label = direction_label(unsafe { rule.Direction() }.unwrap_or(NET_FW_RULE_DIR_IN));
-        let act_label = action_label(unsafe { rule.Action() }.unwrap_or(NET_FW_ACTION_ALLOW));
+        // SAFETY: 读取防火墙规则方向与动作枚举值。
+        let (dir_raw, act_raw) = unsafe { (rule.Direction(), rule.Action()) };
+        let dir_label = direction_label(dir_raw.unwrap_or(NET_FW_RULE_DIR_IN));
+        let act_label = action_label(act_raw.unwrap_or(NET_FW_ACTION_ALLOW));
 
         items.push(make_leftover_item(
             LeftoverKind::FirewallRule,
@@ -336,6 +339,7 @@ fn find_matching_rule_snapshot(
     direction: &str,
 ) -> Result<Option<FirewallRuleSnapshot>, QuarantineError> {
     // 优先通过枚举精确匹配 Name + ApplicationName + Direction（避免重名规则取错快照）
+    // SAFETY: 读取 `INetFwRules` COM 集合的只读枚举器接口。
     if let Ok(unk) = unsafe { rules._NewEnum() }
         && let Ok(enum_var) = unk.cast::<IEnumVARIANT>()
     {
@@ -353,17 +357,17 @@ fn find_matching_rule_snapshot(
             let Some(rule) = slot[0].cast_interface::<INetFwRule>() else {
                 continue;
             };
+            // SAFETY: 读取防火墙规则的只读 `Name` 属性。
             let cur_name = unsafe { rule.Name() }
                 .map(|b| bstr_to_string(&b))
                 .unwrap_or_default();
             if cur_name != rule_name {
                 continue;
             }
-            let cur_app = unsafe { rule.ApplicationName() }
-                .map(|b| bstr_to_string(&b))
-                .unwrap_or_default();
-            let cur_dir =
-                direction_label(unsafe { rule.Direction() }.unwrap_or(NET_FW_RULE_DIR_IN));
+            // SAFETY: 读取防火墙规则的只读 `ApplicationName` 与 `Direction` 属性。
+            let (app_res, dir_res) = unsafe { (rule.ApplicationName(), rule.Direction()) };
+            let cur_app = app_res.map(|b| bstr_to_string(&b)).unwrap_or_default();
+            let cur_dir = direction_label(dir_res.unwrap_or(NET_FW_RULE_DIR_IN));
             if (application_name.is_empty() || cur_app.eq_ignore_ascii_case(application_name))
                 && (direction.is_empty() || cur_dir == direction)
             {

@@ -877,6 +877,7 @@ fn set_legacy_disable_local_or_worker(
             if let Some(c) = client {
                 let resp = c.call(Request::ContextMenuSetLegacyDisable {
                     hive,
+                    view,
                     key_path: key_path.to_owned(),
                     disabled: !enabled,
                     dry_run: false,
@@ -1061,10 +1062,19 @@ fn try_set_extension_blocked_local(
 pub fn worker_exec_context_menu_set_legacy_disable(
     user_ctx: &UserContext,
     hive: RegistryHive,
+    view: RegistryView,
     key_path: &str,
     disabled: bool,
     dry_run: bool,
 ) -> Result<Response, StartupError> {
+    if hive == RegistryHive::Hkcu {
+        crate::ipc::pipe::validate_sid_str(&user_ctx.user_sid).map_err(|_| {
+            StartupError::InvalidArgument(format!(
+                "提权 Worker 修改 HKCU 右键菜单必须提供合法用户 SID，已拒绝：{:?}",
+                user_ctx.user_sid
+            ))
+        })?;
+    }
     let norm = validate_and_normalize_reg_path(hive, key_path)?;
     if !is_allowed_context_menu_item_key(&norm) {
         return Err(StartupError::InvalidArgument(format!(
@@ -1073,7 +1083,7 @@ pub fn worker_exec_context_menu_set_legacy_disable(
     }
     let enabled = !disabled;
     if !dry_run {
-        try_set_legacy_disable_local(user_ctx, hive, RegistryView::Native64, &norm, enabled)?;
+        try_set_legacy_disable_local(user_ctx, hive, view, &norm, enabled)?;
         notify_shell_context_menu_changed();
     }
     Ok(Response::StartupOpResult {
@@ -1457,5 +1467,25 @@ mod tests {
         .expect("restore broken context menu");
         assert_eq!(restore_rep.restored_count, 1);
         assert_eq!(scan_context_menu_items_at(&scan_cfg).len(), 3);
+    }
+
+    #[test]
+    fn worker_exec_context_menu_legacy_disable_requires_valid_sid_for_hkcu() {
+        let bad_ctx = UserContext {
+            user_sid: String::new(),
+            ..Default::default()
+        };
+        let res = worker_exec_context_menu_set_legacy_disable(
+            &bad_ctx,
+            RegistryHive::Hkcu,
+            RegistryView::Native64,
+            r"SOFTWARE\Classes\*\shell\DemoVerb",
+            true,
+            true,
+        );
+        assert!(
+            matches!(res, Err(StartupError::InvalidArgument(_))),
+            "HKCU 分支空 SID 必须被拒绝: {res:?}"
+        );
     }
 }

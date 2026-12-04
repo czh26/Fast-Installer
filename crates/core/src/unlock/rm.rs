@@ -789,6 +789,8 @@ struct EnumWindowsState {
     posted: bool,
 }
 
+/// # Safety
+/// 由 Win32 `EnumWindows` 同步枚举回调触发，调用方必须确保 `lparam` 指向仍存活且独占的 [`EnumWindowsState`]。
 unsafe extern "system" fn enum_window_post_close(hwnd: HWND, lparam: LPARAM) -> BOOL {
     // SAFETY: `lparam` 由 `send_wm_close_to_pid` 传入并指向有效的栈上 `EnumWindowsState`。
     let state = unsafe { &mut *(lparam.0 as *mut EnumWindowsState) };

@@ -76,6 +76,8 @@ pub const CLSID_UNLOCK_SUBCOMMAND_STR: &str = "9F4C6A2E-7D1B-4E92-A8C3-5B4A91E0F
 /// 子命令 2 CLSID 字符串（无花括号格式，适用于 `AppxManifest.xml`）。
 pub const CLSID_LOCATE_SUBCOMMAND_STR: &str = "9F4C6A2E-7D1B-4E92-A8C3-5B4A91E0F403";
 
+// SAFETY: 声明静态链接 `ntdll.dll` 的内核版本只读查询 API `RtlGetVersion`，
+// 调用方必须保证传入已将 `dwOSVersionInfoSize` 初始化为 `size_of::<OSVERSIONINFOW>()` 的有效可写指针。
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn RtlGetVersion(version_info: *mut OSVERSIONINFOW) -> i32;

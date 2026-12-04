@@ -485,6 +485,7 @@ pub fn inspect_window_hwnd(hit_hwnd: HWND) -> Option<WindowInspectInfo> {
 
     // SAFETY: `hit_hwnd` 已校验为有效窗口句柄；`GetAncestor(..., GA_ROOT)` 返回其顶层根窗口或空句柄。
     let root_cand = unsafe { GetAncestor(hit_hwnd, GA_ROOT) };
+    // SAFETY: 仅当 `root_cand` 非空时调用 `IsWindow` 验证根窗口有效性。
     let root_is_valid = !root_cand.0.is_null() && unsafe { IsWindow(Some(root_cand)).as_bool() };
     let root_hwnd = if root_is_valid { root_cand } else { hit_hwnd };
     let root_class_name = read_window_class_name(root_hwnd);
@@ -1269,9 +1270,13 @@ fn read_window_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
 
 fn has_taskbar_tray_ancestor(mut hwnd: HWND) -> bool {
     for _ in 0..16 {
-        // SAFETY: `hwnd` 合法，`GetAncestor(..., GA_PARENT)` 返回父窗口或空句柄。
+        // SAFETY: `hwnd` 合法，`GetAncestor(..., GA_PARENT)` 返回父窗口或空句柄；非空时再验证 `IsWindow`。
         let parent = unsafe { GetAncestor(hwnd, GA_PARENT) };
-        if parent.0.is_null() || parent == hwnd || !unsafe { IsWindow(Some(parent)).as_bool() } {
+        if parent.0.is_null()
+            || parent == hwnd
+            // SAFETY: 已排除空句柄，检查父窗口句柄有效性。
+            || !unsafe { IsWindow(Some(parent)).as_bool() }
+        {
             break;
         }
         let cls = read_window_class_name(parent);
@@ -1410,6 +1415,8 @@ fn resolve_uwp_hosted_process(
         found_pid: Option<u32>,
     }
 
+    /// # Safety
+    /// 由 `EnumChildWindows` 同步枚举回调调用，`lparam` 须指向仍存活的 [`ChildSearch`]。
     unsafe extern "system" fn enum_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if lparam.0 == 0 {
             return BOOL(0);
@@ -1552,6 +1559,8 @@ struct WindowClassGuard {
 }
 
 impl WindowClassGuard {
+    /// # Safety
+    /// 调用方须确保传入的 `wndproc` 签名与生命周期在整个窗口类存在期间有效且不会跨 FFI panic。
     fn register(
         class_name: &str,
         wndproc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
@@ -1606,6 +1615,8 @@ struct HookGuard {
 }
 
 impl HookGuard {
+    /// # Safety
+    /// `proc_fn` 必须为合法的低级钩子过程函数且在钩子卸载前有效（内部捕获 panic 避免跨越 FFI 边界）。
     fn install(
         hook_id: windows::Win32::UI::WindowsAndMessaging::WINDOWS_HOOK_ID,
         proc_fn: unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT,
@@ -2077,6 +2088,8 @@ fn complete_pick(state: &mut OverlaySessionState<'_>, point: POINT) {
     });
 }
 
+/// # Safety
+/// 由 Windows 低级键盘钩子机制回调；参数 `ncode`/`wparam`/`lparam` 遵循 `WH_KEYBOARD_LL` ABI 约定。
 unsafe extern "system" fn low_level_keyboard_hook(
     ncode: i32,
     wparam: WPARAM,
@@ -2106,6 +2119,8 @@ unsafe extern "system" fn low_level_keyboard_hook(
     })
 }
 
+/// # Safety
+/// 由 Windows 低级鼠标钩子机制回调；参数 `ncode`/`wparam`/`lparam` 遵循 `WH_MOUSE_LL` ABI 约定。
 unsafe extern "system" fn low_level_mouse_hook(
     ncode: i32,
     wparam: WPARAM,
@@ -2159,6 +2174,8 @@ unsafe extern "system" fn low_level_mouse_hook(
     })
 }
 
+/// # Safety
+/// 由 Win32 窗口消息循环回调，遵守标准 `WNDPROC` ABI 与 `GWLP_USERDATA` 状态约定。
 unsafe extern "system" fn capture_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -2244,6 +2261,8 @@ unsafe extern "system" fn capture_wndproc(
     }
 }
 
+/// # Safety
+/// 由 Win32 窗口消息循环回调，遵守标准 `WNDPROC` ABI 与 `GWLP_USERDATA` 状态约定。
 unsafe extern "system" fn highlight_wndproc(
     hwnd: HWND,
     msg: u32,

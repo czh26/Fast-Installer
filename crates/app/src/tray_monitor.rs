@@ -578,6 +578,7 @@ fn handle_menu_command(hwnd: HWND, cmd_id: u16) {
                         }
                     }
                     let target = HWND(hwnd_val as *mut core::ffi::c_void);
+                    // SAFETY: 若后台操作期间托盘隐藏窗口正在销毁，Win32 `Shell_NotifyIconW(NIM_MODIFY)` 将安全返回失败并在此忽略。
                     let mut nid = base_notify_icon_data(target, None);
                     nid.uFlags = NIF_INFO;
                     nid.dwInfoFlags = NIIF_INFO;
@@ -591,7 +592,7 @@ fn handle_menu_command(hwnd: HWND, cmd_id: u16) {
                             write_utf16_fixed(&mut nid.szInfo, &err.to_string());
                         }
                     }
-                    // SAFETY: 推送禁用结果系统气球提示。
+                    // SAFETY: `nid` 在栈上有效填充，推送禁用结果系统气球提示并忽略失效窗口导致的错误。
                     let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
                 });
         }

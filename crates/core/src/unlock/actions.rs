@@ -41,16 +41,14 @@ use windows::core::{HSTRING, PCWSTR};
 use crate::ipc::client::ElevatedClient;
 use crate::ipc::protocol::{Request, Response};
 use crate::ipc::{IpcError, OwnedHandle};
-use crate::model::{
-    Confidence, DataNature, Evidence, InstalledApp, LeftoverItem, LeftoverKind, LeftoverLocation,
-};
+use crate::model::InstalledApp;
 use crate::quarantine::tx::{capture_fs_metadata, copy_verify_and_delete_source};
 use crate::quarantine::{
     CleanupOptions, CleanupPlan, DeleteMode, QuarantineError, RebootDeleteOutcome, TxReport,
     execute_cleanup, schedule_delete_on_reboot_with_options,
 };
 use crate::safety::{
-    CoreWhitelist, KnownFoldersBlacklist, SafetyApproved, Verdict, normalize_path,
+    CoreWhitelist, KnownFoldersBlacklist, approve_user_selected_unlock_target, normalize_path,
 };
 
 use super::rm::{
@@ -1246,32 +1244,8 @@ fn execute_post_unlock_delete(
         fs::metadata(target_path).map(|m| m.len()).unwrap_or(0)
     };
 
-    let item = LeftoverItem {
-        id: "unlock_target_0".to_owned(),
-        kind: if is_dir {
-            LeftoverKind::Dir
-        } else {
-            LeftoverKind::File
-        },
-        location: LeftoverLocation::Path(target_path.to_path_buf()),
-        size_bytes,
-        evidence: vec![Evidence::PathEqualsInstallLocation],
-        confidence: Confidence::High,
-        data_nature: DataNature::ProgramResidue,
-    };
-
-    // 前面已执行过 KnownFoldersBlacklist 与 CoreWhitelist 校验；
-    // 为明确用户主动选择解除占用的文件/目录颁发受控 SafetyApproved 进入 P1-5 事务隔离区。
-    let verdict = Verdict {
-        allowed: true,
-        confidence: Confidence::High,
-        nature: DataNature::ProgramResidue,
-        default_checked: true,
-        reasons: vec![
-            "用户通过解除占用工具显式确认删除（已通过系统目录黑名单与核心白名单校验）".to_owned(),
-        ],
-    };
-    let approved = SafetyApproved::try_from_verdict(item, &verdict)?;
+    // 由安全引擎内部受控函数强制执行路径规范化、KnownFoldersBlacklist 与 CoreWhitelist 校验后再颁发许可。
+    let approved = approve_user_selected_unlock_target(target_path, is_dir, size_bytes)?;
     let app_name = target_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1857,5 +1831,26 @@ mod tests {
 
         let exp_dry = restart_explorer(true).unwrap();
         assert!(exp_dry.dry_run && !exp_dry.restarted);
+    }
+
+    #[test]
+    fn approve_user_selected_unlock_target_enforces_safety_and_blocks_system_paths() {
+        let dir = TempDirGuard::new("fu_unlock_safety_gate");
+        let benign = dir.0.join("removable_lock.txt");
+        fs::write(&benign, b"safe").unwrap();
+
+        let ok = approve_user_selected_unlock_target(&benign, false, 4)
+            .expect("普通临时文件应通过安全边界校验并取得 SafetyApproved");
+        assert_eq!(
+            ok.inner().location,
+            crate::model::LeftoverLocation::Path(benign)
+        );
+
+        let sys_dir = PathBuf::from(r"C:\Windows\System32");
+        let denied = approve_user_selected_unlock_target(&sys_dir, true, 0);
+        assert!(
+            matches!(denied, Err(crate::safety::SafetyError::RejectedByPolicy(_))),
+            "系统核心目录必须被 approve_user_selected_unlock_target 拒绝: {denied:?}"
+        );
     }
 }

@@ -126,9 +126,10 @@ pub use safety::{
     BlacklistHit, ConflictInfo, CoreWhitelist, EvaluatedItem, EvaluatedLeftovers,
     KnownFoldersBlacklist, MIXED_UNRELATED_EXES_THRESHOLD, MIXED_UNRELATED_SUBDIRS_THRESHOLD,
     MixedDirReason, NormalizedPath, PathPrefixTrie, SafetyApproved, SafetyContext, SafetyError,
-    SafetyGroup, Verdict, WhitelistMatch, WhitelistRuleKind, detect_mixed_install_dir,
-    evaluate_and_partition, evaluate_item, evaluate_leftovers, normalize_for_compare,
-    normalize_path, ordinal_eq, ordinal_starts_with_components,
+    SafetyGroup, Verdict, WhitelistMatch, WhitelistRuleKind, approve_user_selected_unlock_target,
+    detect_mixed_install_dir, evaluate_and_approve, evaluate_and_partition, evaluate_item,
+    evaluate_leftovers, normalize_for_compare, normalize_path, ordinal_eq,
+    ordinal_starts_with_components,
 };
 pub use search::{
     SCORE_EXACT_PREFIX, SCORE_EXE_OR_KEY_MATCH, SCORE_NAME_FUZZY, SCORE_PINYIN_FULL,

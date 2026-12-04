@@ -95,6 +95,8 @@ struct SystemHandleInformationEx {
     handles: [SystemHandleTableEntryInfoEx; 1],
 }
 
+// SAFETY: 声明静态链接 `ntdll.dll` 的只读系统句柄快照 API `NtQuerySystemInformation`，
+// 调用方必须传入与 `system_information_length` 字节数匹配的可写缓冲区及有效 `return_length` 指针。
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn NtQuerySystemInformation(

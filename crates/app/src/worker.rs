@@ -611,11 +611,12 @@ fn dispatch_request(
         )),
         Request::ContextMenuSetLegacyDisable {
             hive,
+            view,
             key_path,
             disabled,
             dry_run,
         } => map_startup_worker_res(worker_exec_context_menu_set_legacy_disable(
-            &user_ctx, hive, &key_path, disabled, dry_run,
+            &user_ctx, hive, view, &key_path, disabled, dry_run,
         )),
         Request::ContextMenuSetExtensionBlocked {
             clsid,

@@ -616,8 +616,8 @@ fn watch_root_loop(
                     shared.truncated.store(true, Ordering::Relaxed);
                     continue;
                 }
+                // SAFETY: `buf_words` 总字节长度为 `byte_len`，`valid_bytes <= byte_len`。
                 let raw_slice = unsafe {
-                    // SAFETY: `buf_words` 总字节长度为 `byte_len`，`bytes_transferred <= byte_len`。
                     let valid_bytes = (bytes_transferred as usize).min(byte_len as usize);
                     std::slice::from_raw_parts(buf_words.as_ptr().cast::<u8>(), valid_bytes)
                 };

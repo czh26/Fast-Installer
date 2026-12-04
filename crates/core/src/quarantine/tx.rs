@@ -20,20 +20,23 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{FILETIME, MAX_PATH};
+use windows::Win32::Foundation::{FILETIME, HANDLE, MAX_PATH};
 use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, DeleteFileW, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
-    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
-    FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
-    GetFileAttributesExW, GetFileExInfoStandard, GetVolumePathNameW, MOVE_FILE_FLAGS,
-    MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    OPEN_EXISTING, RemoveDirectoryW, SetFileAttributesW, SetFileTime, WIN32_FILE_ATTRIBUTE_DATA,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, DeleteFileW, FILE_ATTRIBUTE_ARCHIVE,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, GetFileAttributesExW, GetFileExInfoStandard,
+    GetFileInformationByHandle, GetVolumePathNameW, MOVE_FILE_FLAGS, MOVEFILE_DELAY_UNTIL_REBOOT,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING,
+    RemoveDirectoryW, SetFileAttributesW, SetFileTime, WIN32_FILE_ATTRIBUTE_DATA,
 };
 use windows::Win32::UI::Shell::{
     FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
@@ -534,6 +537,24 @@ pub(crate) fn schedule_delete_on_reboot_local(path: &Path) -> Result<(), Quarant
     Ok(())
 }
 
+/// 在句柄已通过 `FILE_FLAG_OPEN_REPARSE_POINT` 打开后二次核对真实句柄属性，
+/// 消除 `capture_fs_metadata` 与 `CreateFileW`/`OpenOptions::open` 之间的极窄重解析点 TOCTOU 窗口。
+fn ensure_handle_not_reparse_point(raw_handle: HANDLE, path: &Path) -> Result<(), QuarantineError> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `raw_handle` 为刚打开且仍存活的文件/目录句柄，`info` 为栈上可写结构体。
+    unsafe { GetFileInformationByHandle(raw_handle, &mut info) }
+        .map_err(|e| classify_win32_path_err("GetFileInformationByHandle", path, e))?;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err(QuarantineError::Safety(
+            crate::safety::SafetyError::RejectedByPolicy(format!(
+                "检测到路径打开阶段出现重解析点（符号链接/联接点），已拒绝穿透访问：{}",
+                path.display()
+            )),
+        ));
+    }
+    Ok(())
+}
+
 /// 采集文件或目录的 Windows 原始属性与三重 `FILETIME`。
 pub fn capture_fs_metadata(path: &Path) -> Result<FileMetadataSnapshot, QuarantineError> {
     let long = to_win32_long_path(path);
@@ -596,9 +617,9 @@ pub fn apply_fs_metadata(
 
     if !snap.is_reparse_point {
         let flags = if is_dir {
-            FILE_FLAG_BACKUP_SEMANTICS
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
         } else {
-            FILE_FLAGS_AND_ATTRIBUTES(0)
+            FILE_FLAG_OPEN_REPARSE_POINT
         };
         // SAFETY: `wide` 为有效以 `\0` 结尾路径，请求 `FILE_WRITE_ATTRIBUTES` 用于修改时间，返回句柄交由 `OwnedHandle` 释放。
         let raw_handle = unsafe {
@@ -619,6 +640,7 @@ pub fn apply_fs_metadata(
             code: 0,
             message: "返回无效文件句柄".to_owned(),
         })?;
+        ensure_handle_not_reparse_point(handle.raw(), path)?;
 
         let creation = FILETIME {
             dwLowDateTime: snap.creation_time.0,
@@ -1182,7 +1204,12 @@ fn copy_single_file_verified(
     let src_long = to_win32_long_path(src);
     let dst_long = to_win32_long_path(dst);
 
-    let mut reader = File::open(&src_long).map_err(|e| classify_io_err(&e, src))?;
+    let mut reader = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(&src_long)
+        .map_err(|e| classify_io_err(&e, src))?;
+    ensure_handle_not_reparse_point(HANDLE(reader.as_raw_handle()), src)?;
     let expected_len = reader.metadata()?.len();
 
     // 若目标已有只读旧文件残留，先移除以免写入失败
@@ -1562,8 +1589,10 @@ fn shred_single_file(path: &Path, meta: &FileMetadataSnapshot) -> Result<(), Qua
     let overwrite_res = (|| -> Result<(), QuarantineError> {
         let mut f = OpenOptions::new()
             .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
             .open(&long)
             .map_err(|e| classify_io_err(&e, path))?;
+        ensure_handle_not_reparse_point(HANDLE(f.as_raw_handle()), path)?;
         let len = f.metadata()?.len();
         if len > 0 {
             let mut buf = vec![0u8; STREAM_COPY_BUF_SIZE];

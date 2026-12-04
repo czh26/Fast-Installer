@@ -1599,6 +1599,7 @@ fn open_url_in_browser(ui: &AppWindow, url: String, action_label: String) {
 fn open_dir_in_explorer(ui: &AppWindow, path: PathBuf) {
     let weak = ui.as_weak();
     std::thread::spawn(move || {
+        let _ = std::fs::create_dir_all(&path);
         let res = if path.is_file() {
             let select_arg = format!("/select,{}", path.display());
             Command::new("explorer.exe").arg(select_arg).spawn()
@@ -1644,24 +1645,28 @@ fn start_broken_removal_confirm(ui: &AppWindow, app_id: i32) {
         return;
     }
 
-    let preview = match remove_broken_entry(&app, None, true, None) {
-        Ok(report) => report,
-        Err(err) => {
-            ui.set_status_text(format!("无法准备失效条目清理：{err}").into());
-            return;
-        }
-    };
-
-    let app_name = app.display_name().to_owned();
-    let needs_elevation = matches!(app.scope, Some(Scope::MachineX64 | Scope::MachineX86));
-    with_state(|st| {
-        st.pending_broken_removal = Some(app);
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let preview_res = remove_broken_entry(&app, None, true, None);
+        let _ = weak.upgrade_in_event_loop(move |ui| match preview_res {
+            Ok(preview) => {
+                let app_name = app.display_name().to_owned();
+                let needs_elevation =
+                    matches!(app.scope, Some(Scope::MachineX64 | Scope::MachineX86));
+                with_state(|st| {
+                    st.pending_broken_removal = Some(app);
+                });
+                ui.set_broken_dialog_app_name(app_name.into());
+                ui.set_broken_dialog_registry_path(preview.registry_path.into());
+                ui.set_broken_dialog_backup_path(preview.backup_file.display().to_string().into());
+                ui.set_broken_dialog_needs_elevation(needs_elevation);
+                ui.set_broken_dialog_visible(true);
+            }
+            Err(err) => {
+                ui.set_status_text(format!("无法准备失效条目清理：{err}").into());
+            }
+        });
     });
-    ui.set_broken_dialog_app_name(app_name.into());
-    ui.set_broken_dialog_registry_path(preview.registry_path.into());
-    ui.set_broken_dialog_backup_path(preview.backup_file.display().to_string().into());
-    ui.set_broken_dialog_needs_elevation(needs_elevation);
-    ui.set_broken_dialog_visible(true);
 }
 
 fn spawn_broken_removal_execute(ui: &AppWindow) {
@@ -1769,15 +1774,24 @@ fn to_leftover_row_ui_checked(
         .first()
         .cloned()
         .unwrap_or_else(|| "候选残留".to_owned());
-    let evidence_full = if evidence_list.is_empty() {
+    let mut evidence_full = if evidence_list.is_empty() {
         "无附加证据".to_owned()
     } else {
         evidence_list.join("；")
     };
     let blocked = !entry.verdict.allowed;
-    let reason = if blocked || !entry.verdict.reasons.is_empty() {
+    let show_alert_reason = blocked || entry.verdict.danger_warning;
+    let reason = if show_alert_reason {
         entry.verdict.reasons.join("；")
     } else {
+        if !entry.verdict.reasons.is_empty() {
+            let notes = entry.verdict.reasons.join("；");
+            if evidence_list.is_empty() {
+                evidence_full = notes;
+            } else {
+                evidence_full = format!("{evidence_full}\n裁决说明：{notes}");
+            }
+        }
         String::new()
     };
 
@@ -2378,24 +2392,14 @@ fn open_leftover_location(ui: &AppWindow, loc: &str) {
         || trimmed.starts_with("计划任务:")
         || trimmed.starts_with("防火墙规则")
     {
-        if let Some((_, rhs)) = trimmed.split_once(" -> ") {
-            let candidate = rhs.trim();
-            let p = PathBuf::from(candidate);
-            if p.exists() {
-                open_dir_in_explorer(ui, p);
-                return;
-            }
-            if let Some(parent) = p.parent()
-                && parent.exists()
-            {
-                open_dir_in_explorer(ui, parent.to_path_buf());
-                return;
-            }
-        }
-        if trimmed.starts_with("服务")
+        let owned_trimmed = trimmed.to_owned();
+        let rhs_candidate = trimmed
+            .split_once(" -> ")
+            .map(|(_, rhs)| rhs.trim().to_owned());
+        let svc_name = if trimmed.starts_with("服务")
             && let Some((_, rest)) = trimmed.split_once(':')
         {
-            let svc_name = rest
+            let clean = rest
                 .trim()
                 .split(" -> ")
                 .next()
@@ -2403,31 +2407,63 @@ fn open_leftover_location(ui: &AppWindow, loc: &str) {
                 .split(" [")
                 .next()
                 .unwrap_or("")
-                .trim();
-            if !svc_name.is_empty() {
-                let dummy_app = InstalledApp {
-                    registry_path: format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{svc_name}"),
-                    ..Default::default()
-                };
-                spawn_open_regedit(ui, dummy_app);
-                return;
-            }
-        }
-        ui.set_status_text(format!("系统级对象暂不支持直接定位文件：{trimmed}").into());
+                .trim()
+                .to_owned();
+            (!clean.is_empty()).then_some(clean)
+        } else {
+            None
+        };
+        let weak = ui.as_weak();
+        std::thread::spawn(move || {
+            let resolved_path = rhs_candidate.and_then(|cand| {
+                let p = PathBuf::from(&cand);
+                if p.exists() {
+                    Some(p)
+                } else {
+                    p.parent()
+                        .filter(|parent| parent.exists())
+                        .map(Path::to_path_buf)
+                }
+            });
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                if let Some(p) = resolved_path {
+                    open_dir_in_explorer(&ui, p);
+                } else if let Some(svc) = svc_name {
+                    let dummy_app = InstalledApp {
+                        registry_path: format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{svc}"),
+                        ..Default::default()
+                    };
+                    spawn_open_regedit(&ui, dummy_app);
+                } else {
+                    ui.set_status_text(
+                        format!("系统级对象暂不支持直接定位文件：{owned_trimmed}").into(),
+                    );
+                }
+            });
+        });
         return;
     }
 
-    let p = PathBuf::from(trimmed);
-    if p.exists() {
-        open_dir_in_explorer(ui, p);
-    } else if let Some(parent) = p.parent()
-        && parent.exists()
-    {
-        open_dir_in_explorer(ui, parent.to_path_buf());
-    } else {
-        let _ = LeftoverLocation::Path(p);
-        ui.set_status_text(format!("目标路径已不存在：{trimmed}").into());
-    }
+    let owned_trimmed = trimmed.to_owned();
+    let p = PathBuf::from(&owned_trimmed);
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let resolved = if p.exists() {
+            Some(p)
+        } else {
+            p.parent()
+                .filter(|parent| parent.exists())
+                .map(Path::to_path_buf)
+        };
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            if let Some(target) = resolved {
+                open_dir_in_explorer(&ui, target);
+            } else {
+                let _ = LeftoverLocation::Path(PathBuf::from(&owned_trimmed));
+                ui.set_status_text(format!("目标路径已不存在：{owned_trimmed}").into());
+            }
+        });
+    });
 }
 
 fn select_app_for_detail(ui: &AppWindow, app_id: Option<usize>) {
@@ -3671,19 +3707,48 @@ fn win11_menu_mode_label(mode: ShellMenuActiveMode) -> &'static str {
     }
 }
 
-fn sync_win11_menu_status_to_ui(ui: &AppWindow) {
-    if let Ok(exe) = std::env::current_exe() {
-        let status = query_win11_context_menu_status(&Win11ContextMenuOptions::for_exe(exe));
-        ui.set_settings_unlock_menu_enabled(status.classic_status.is_fully_registered());
-        ui.set_settings_win11_shell_menu_enabled(status.is_any_menu_enabled());
-        ui.set_settings_win11_shell_menu_mode_text(
-            win11_menu_mode_label(status.active_mode()).into(),
-        );
-    } else {
-        ui.set_settings_unlock_menu_enabled(unlock_ui::is_explorer_context_menu_enabled());
-        ui.set_settings_win11_shell_menu_enabled(false);
-        ui.set_settings_win11_shell_menu_mode_text("无法读取程序路径".into());
+fn apply_win11_menu_status_to_ui(
+    ui: &AppWindow,
+    status: Option<&uninstaller_core::Win11MenuStatus>,
+) {
+    match status {
+        Some(status) => {
+            ui.set_settings_unlock_menu_enabled(status.classic_status.is_fully_registered());
+            ui.set_settings_win11_shell_menu_enabled(status.is_any_menu_enabled());
+            ui.set_settings_win11_shell_menu_mode_text(
+                win11_menu_mode_label(status.active_mode()).into(),
+            );
+        }
+        None => {
+            ui.set_settings_win11_shell_menu_enabled(false);
+            ui.set_settings_win11_shell_menu_mode_text("无法读取程序路径".into());
+        }
     }
+}
+
+fn spawn_refresh_settings_integration_status(ui: &AppWindow, tray_monitor_setting: bool) {
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let portable = is_portable_mode();
+        let tray_enabled =
+            tray_monitor_setting && uninstaller_core::is_tray_monitor_autostart_enabled();
+        let menu_status = std::env::current_exe()
+            .ok()
+            .map(|exe| query_win11_context_menu_status(&Win11ContextMenuOptions::for_exe(exe)));
+        let classic_fallback = if menu_status.is_none() {
+            Some(unlock_ui::is_explorer_context_menu_enabled())
+        } else {
+            None
+        };
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            ui.set_portable_mode(portable);
+            ui.set_settings_tray_monitor_enabled(tray_enabled);
+            apply_win11_menu_status_to_ui(&ui, menu_status.as_ref());
+            if let Some(classic) = classic_fallback {
+                ui.set_settings_unlock_menu_enabled(classic);
+            }
+        });
+    });
 }
 
 fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
@@ -4132,7 +4197,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 搜索：每次输入都在内存里过滤，复用预缓存 AppRowUi
     let weak = ui.as_weak();
     ui.on_search_changed(move |text: SharedString| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         with_state(|st| {
             st.query = text.to_string();
             st.recompute();
@@ -4143,7 +4210,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 切换分类标签页
     let weak = ui.as_weak();
     ui.on_category_changed(move |cat_idx| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         with_state(|st| {
             st.active_category = category_from_index(cat_idx);
             st.recompute();
@@ -4155,7 +4224,9 @@ fn main() -> Result<(), slint::PlatformError> {
     let weak = ui.as_weak();
     ui.on_filter_changed(
         move |recent_7d, gt_1gb, broken, unused_180d, unsigned, traced| {
-            let ui = weak.unwrap();
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
             with_state(|st| {
                 st.filters = QuickFilters {
                     recent_7d,
@@ -4174,7 +4245,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 点击表头排序
     let weak = ui.as_weak();
     ui.on_sort_column(move |col, asc| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         with_state(|st| {
             st.sort = Some((col, asc));
             st.recompute();
@@ -4185,7 +4258,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 勾选复选框
     let weak = ui.as_weak();
     ui.on_row_checked_changed(move |app_id, checked| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         with_state(|st| {
             if st.set_checked(app_id, checked) {
                 let cnt = st.checked_count();
@@ -4199,7 +4274,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 单击行：更新右侧详情面板
     let weak = ui.as_weak();
     ui.on_row_clicked(move |row_idx| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let app_id = with_state(|st| {
             usize::try_from(row_idx)
                 .ok()
@@ -4211,7 +4288,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 双击行：打开详情抽屉并加载详情
     let weak = ui.as_weak();
     ui.on_row_double_clicked(move |app_id| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let valid_id = usize::try_from(app_id).ok();
         select_app_for_detail(&ui, valid_id);
     });
@@ -4219,7 +4298,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 右键行：同步选中状态并在鼠标坐标附近弹出上下文菜单
     let weak = ui.as_weak();
     ui.on_row_right_clicked(move |app_id, pointer_x, pointer_y| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let valid_id = usize::try_from(app_id).ok();
         let menu_info = with_state(|st| {
             st.selected_app_id = valid_id.filter(|&id| id < st.apps.len());
@@ -4264,7 +4345,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 复制文本到剪贴板
     let weak = ui.as_weak();
     ui.on_copy_text(move |text: SharedString| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let raw = text.to_string();
         if raw.is_empty() {
             return;
@@ -4284,7 +4367,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 打开安装目录
     let weak = ui.as_weak();
     ui.on_open_install_dir(move |app_id| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let dir = with_state(|st| {
             usize::try_from(app_id)
                 .ok()
@@ -4301,7 +4386,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 在注册表中定位
     let weak = ui.as_weak();
     ui.on_open_regedit(move |app_id| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let app = with_state(|st| {
             usize::try_from(app_id)
                 .ok()
@@ -4316,7 +4403,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 打开官网
     let weak = ui.as_weak();
     ui.on_open_homepage(move |app_id| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let url = with_state(|st| {
             usize::try_from(app_id)
                 .ok()
@@ -4333,7 +4422,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 在线搜索
     let weak = ui.as_weak();
     ui.on_search_online(move |app_id| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let query = with_state(|st| {
             usize::try_from(app_id)
                 .ok()
@@ -4352,7 +4443,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 扫描残留（只读分组预览：P1-3 扫描 + P1-4 安全裁决）
     let weak = ui.as_weak();
     ui.on_preview_leftovers_requested(move |app_id| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let target = with_state(|st| {
             usize::try_from(app_id)
                 .ok()
@@ -4368,13 +4461,17 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_leftover_open_location(move |loc| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         open_leftover_location(&ui, loc.as_str());
     });
 
     let weak = ui.as_weak();
     ui.on_leftover_close_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let was_interactive = !ui.get_leftover_preview_mode() && !ui.get_leftover_result_mode();
         let skipped_info = with_state(|st| {
             st.active_cleanup_result = None;
@@ -4418,7 +4515,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_leftover_toggle_item(move |item_id, checked| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let snapshot = with_state(|st| {
             let mode = st.active_delete_mode;
             let session = st.active_leftover_session.as_mut()?;
@@ -4445,7 +4544,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_leftover_toggle_group(move |group_idx, checked| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let Some(group) = safety_group_from_index(group_idx) else {
             return;
         };
@@ -4475,7 +4576,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_leftover_delete_mode_changed(move |mode_idx| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let mode = delete_mode_from_index(mode_idx);
         let footer = with_state(|st| {
             st.active_delete_mode = mode;
@@ -4490,19 +4593,25 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_leftover_confirm_cleanup(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         spawn_execute_leftover_cleanup(&ui);
     });
 
     let weak = ui.as_weak();
     ui.on_leftover_schedule_reboot(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         spawn_schedule_reboot_deletes(&ui);
     });
 
     let weak = ui.as_weak();
     ui.on_leftover_open_undo_center(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let tx_id = ui.get_leftover_result_tx_id().to_string();
         ui.set_leftover_dialog_visible(false);
         ui.set_leftover_result_mode(false);
@@ -4516,7 +4625,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_leftover_open_log_location(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let log_dir = default_log_dir();
         let _ = std::fs::create_dir_all(&log_dir);
         open_dir_in_explorer(&ui, log_dir);
@@ -4524,7 +4635,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_leftover_open_unlocker(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let (paths, client) = with_state(|st| {
             let paths: Vec<PathBuf> = st
                 .active_cleanup_result
@@ -4558,7 +4671,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 缺失卸载器引导弹窗回调
     let weak = ui.as_weak();
     ui.on_broken_uninstaller_cancel(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         ui.set_broken_uninstaller_visible(false);
         if let Some(app) = with_state(|st| st.pending_broken_uninstaller.take()) {
             global_logger().log_best_effort(&LogEntry {
@@ -4574,7 +4689,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_broken_uninstaller_force_scan(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         ui.set_broken_uninstaller_visible(false);
         let payload = with_state(|st| {
             st.pending_broken_uninstaller
@@ -4600,7 +4717,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_broken_uninstaller_open_force_clean(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         ui.set_broken_uninstaller_visible(false);
         let target_dir = with_state(|st| {
             st.pending_broken_uninstaller
@@ -4620,7 +4739,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 卸载似乎未完成确认弹窗回调（默认暂不扫描）
     let weak = ui.as_weak();
     ui.on_incomplete_uninstall_skip_scan(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         ui.set_incomplete_dialog_visible(false);
         if let Some(app) = with_state(|st| st.pending_incomplete_app.take()) {
             global_logger().log_best_effort(&LogEntry {
@@ -4639,7 +4760,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_incomplete_uninstall_continue_scan(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         ui.set_incomplete_dialog_visible(false);
         let payload = with_state(|st| {
             st.pending_incomplete_app
@@ -4666,20 +4789,26 @@ fn main() -> Result<(), slint::PlatformError> {
     // 失效条目删除确认弹窗触发 / 确认 / 取消
     let weak = ui.as_weak();
     ui.on_request_remove_broken(move |app_id| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         start_broken_removal_confirm(&ui, app_id);
     });
 
     let weak = ui.as_weak();
     ui.on_confirm_remove_broken(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         ui.set_broken_dialog_visible(false);
         spawn_broken_removal_execute(&ui);
     });
 
     let weak = ui.as_weak();
     ui.on_cancel_remove_broken(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         ui.set_broken_dialog_visible(false);
         with_state(|st| {
             st.pending_broken_removal = None;
@@ -4690,7 +4819,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 卸载（工具栏按当前可见行号）
     let weak = ui.as_weak();
     ui.on_uninstall_clicked(move |row| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let app = with_state(|st| {
             usize::try_from(row)
                 .ok()
@@ -4705,7 +4836,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 卸载（详情抽屉 / 右键菜单按 app_id）
     let weak = ui.as_weak();
     ui.on_uninstall_app_requested(move |app_id| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let app = with_state(|st| {
             usize::try_from(app_id)
                 .ok()
@@ -4720,7 +4853,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 占用确认弹窗：切换勾选
     let weak = ui.as_weak();
     ui.on_locker_toggled(move |idx, checked| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let rows = with_state(|st| {
             let pending = st.pending_uninstall.as_mut()?;
             let i = usize::try_from(idx).ok()?;
@@ -4738,7 +4873,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 占用确认弹窗：关闭勾选进程并继续
     let weak = ui.as_weak();
     ui.on_locker_close_and_continue(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         ui.set_locker_dialog_visible(false);
         if let Some(pending) = with_state(|st| st.pending_uninstall.take()) {
             let selected: Vec<Locker> = pending
@@ -4758,7 +4895,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 占用确认弹窗：忽略占用直接继续
     let weak = ui.as_weak();
     ui.on_locker_skip_and_continue(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         ui.set_locker_dialog_visible(false);
         if let Some(pending) = with_state(|st| st.pending_uninstall.take()) {
             global_logger().log_best_effort(&LogEntry {
@@ -4775,7 +4914,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 占用确认弹窗：取消本次卸载
     let weak = ui.as_weak();
     ui.on_locker_cancel(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         ui.set_locker_dialog_visible(false);
         if let Some(pending) = with_state(|st| st.pending_uninstall.take()) {
             global_logger().log_best_effort(&LogEntry {
@@ -4793,7 +4934,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 取消等待卸载器进程树退出（仅停止等待，不杀进程）
     let weak = ui.as_weak();
     ui.on_cancel_uninstall_wait(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         with_state(|st| {
             if let Some(cancel) = &st.uninstall_cancel {
                 cancel.store(true, AtomicOrdering::Relaxed);
@@ -4805,7 +4948,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 撤销中心（事务隔离区）
     let weak = ui.as_weak();
     ui.on_undo_open_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         ui.set_undo_drawer_visible(true);
         spawn_undo_refresh(&ui, false);
     });
@@ -4814,31 +4959,41 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_undo_refresh_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         spawn_undo_refresh(&ui, false);
     });
 
     let weak = ui.as_weak();
     ui.on_undo_select_transaction(move |tx_id| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         update_undo_in_memory(&ui, move |ctrl| ctrl.select_transaction(tx_id.as_str()));
     });
 
     let weak = ui.as_weak();
     ui.on_undo_toggle_item(move |item_id, checked| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         update_undo_in_memory(&ui, move |ctrl| ctrl.toggle_item(item_id.as_str(), checked));
     });
 
     let weak = ui.as_weak();
     ui.on_undo_select_all_items(move |checked| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         update_undo_in_memory(&ui, move |ctrl| ctrl.select_all_items(checked));
     });
 
     let weak = ui.as_weak();
     ui.on_undo_restore_all_requested(move |tx_id, overwrite| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let tx_id = tx_id.to_string();
         spawn_undo_action(&ui, true, true, move |ctrl, cli| {
             let res = ctrl.restore_all_tx(&tx_id, overwrite, cli);
@@ -4862,7 +5017,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_undo_restore_selected_requested(move |tx_id, overwrite| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let tx_id = tx_id.to_string();
         spawn_undo_action(&ui, true, true, move |ctrl, cli| {
             let res = ctrl.restore_selected_items(&tx_id, overwrite, cli);
@@ -4886,26 +5043,34 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_undo_delete_tx_requested(move |tx_id| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let tx_id = tx_id.to_string();
         spawn_undo_action(&ui, false, false, move |ctrl, _| ctrl.delete_tx(&tx_id));
     });
 
     let weak = ui.as_weak();
     ui.on_undo_purge_expired_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         spawn_undo_action(&ui, false, false, |ctrl, _| ctrl.purge_expired());
     });
 
     let weak = ui.as_weak();
     ui.on_undo_clear_all_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         spawn_undo_action(&ui, false, false, |ctrl, _| ctrl.clear_all_quarantine());
     });
 
     let weak = ui.as_weak();
     ui.on_undo_resume_pending_requested(move |tx_id| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let tx_id = tx_id.to_string();
         spawn_undo_action(&ui, true, true, move |ctrl, cli| {
             let res = ctrl.resume_pending_tx(&tx_id, cli);
@@ -4925,7 +5090,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_undo_rollback_pending_requested(move |tx_id| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let tx_id = tx_id.to_string();
         let overwrite = ui.get_undo_overwrite_conflicts();
         spawn_undo_action(&ui, true, true, move |ctrl, cli| {
@@ -4950,26 +5117,34 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_undo_overwrite_conflicts_changed(move |overwrite| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         update_undo_in_memory(&ui, move |ctrl| ctrl.set_overwrite_conflicts(overwrite));
     });
 
     // 批量串行静默卸载队列（BatchQueueDialog）
     let weak = ui.as_weak();
     ui.on_batch_open_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         open_batch_queue_dialog(&ui);
     });
 
     let weak = ui.as_weak();
     ui.on_batch_start_queue_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         start_batch_queue(&ui);
     });
 
     let weak = ui.as_weak();
     ui.on_batch_set_item_mode(move |item_id, silent| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         update_batch_in_memory(&ui, move |ctrl| {
             match ctrl.set_item_silent_mode(item_id.as_str(), silent) {
                 Ok(snap) => Some(snap),
@@ -4980,19 +5155,25 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_batch_skip_current_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         update_batch_in_memory(&ui, |ctrl| Some(ctrl.skip_current()));
     });
 
     let weak = ui.as_weak();
     ui.on_batch_cancel_remaining_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         update_batch_in_memory(&ui, |ctrl| Some(ctrl.cancel_remaining()));
     });
 
     let weak = ui.as_weak();
     ui.on_batch_select_leftover_group(move |item_id| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         update_batch_in_memory(&ui, move |ctrl| {
             Some(ctrl.select_leftover_group(item_id.as_str()))
         });
@@ -5000,7 +5181,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_batch_toggle_leftover_item(move |group_id, leftover_id, checked| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         update_batch_in_memory(&ui, move |ctrl| {
             Some(ctrl.toggle_leftover_item(group_id.as_str(), leftover_id.as_str(), checked))
         });
@@ -5008,7 +5191,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_batch_toggle_leftover_group(move |group_id, safety_idx, checked| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         update_batch_in_memory(&ui, move |ctrl| {
             Some(ctrl.toggle_leftover_group(group_id.as_str(), safety_idx, checked))
         });
@@ -5016,13 +5201,17 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_batch_confirm_cleanup_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         start_batch_cleanup(&ui);
     });
 
     let weak = ui.as_weak();
     ui.on_batch_open_undo_center_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         ui.set_batch_dialog_visible(false);
         ui.set_undo_drawer_visible(true);
         spawn_undo_refresh(&ui, false);
@@ -5030,7 +5219,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_batch_close_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let should_rescan = with_state(|st| {
             let guard = st
                 .batch_controller
@@ -5047,18 +5238,27 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_batch_phase_changed(move |phase| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         update_batch_in_memory(&ui, move |ctrl| Some(ctrl.set_active_phase(phase)));
     });
 
     // 刷新
     let weak = ui.as_weak();
-    ui.on_refresh_clicked(move || start_scan(&weak.unwrap()));
+    ui.on_refresh_clicked(move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        start_scan(&ui);
+    });
 
     // 导出报告弹窗与执行
     let weak = ui.as_weak();
     ui.on_export_open_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let (vis_cnt, total_cnt) = with_state(|st| (st.visible.len(), st.apps.len()));
         ui.set_export_visible_count(vis_cnt as i32);
         ui.set_export_total_count(total_cnt as i32);
@@ -5068,39 +5268,45 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_export_execute_requested(move |format_idx, scope_all| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         spawn_export_report(&ui, format_idx, scope_all);
     });
 
     // 设置抽屉（外观主题 / 语言框架 / 便携模式 / 隔离区保留策略 / 批量还原点）
     let weak = ui.as_weak();
     ui.on_settings_open_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let (settings, mft_settings) =
             with_state(|st| (st.settings.clone(), st.mft_settings.clone()));
-        ui.set_portable_mode(is_portable_mode());
         ui.set_settings_data_dir_text(data_dir().display().to_string().into());
         ui.set_settings_log_dir_text(default_log_dir().display().to_string().into());
         sync_settings_to_ui(&ui, &settings);
         sync_mft_settings_to_ui(&ui, &mft_settings);
-        sync_win11_menu_status_to_ui(&ui);
-        ui.set_settings_tray_monitor_enabled(
-            settings.startup_tray_monitor && uninstaller_core::is_tray_monitor_autostart_enabled(),
-        );
+        ui.set_settings_win11_shell_menu_mode_text("正在后台检测菜单与托盘集成状态…".into());
+        ui.set_settings_tray_monitor_enabled(settings.startup_tray_monitor);
         ui.set_settings_status_message("".into());
         ui.set_settings_drawer_visible(true);
+        spawn_refresh_settings_integration_status(&ui, settings.startup_tray_monitor);
     });
 
     let weak = ui.as_weak();
     ui.on_settings_theme_preview(move |theme_idx| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let sys_dark = with_state(|st| st.system_is_dark);
         apply_theme_to_ui(&ui, AppTheme::from_index(theme_idx), sys_dark);
     });
 
     let weak = ui.as_weak();
     ui.on_settings_language_preview(move |lang_idx| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let lang = AppLanguage::from_index(lang_idx);
         ui.set_settings_title_text(i18n::settings_drawer_title(lang).into());
         ui.set_settings_status_message(i18n::language_switch_notice(lang).into());
@@ -5108,7 +5314,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_settings_close_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let (saved_theme, saved_lang, sys_dark, saved_mft) = with_state(|st| {
             (
                 st.settings.theme,
@@ -5124,7 +5332,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_settings_reset_defaults_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let defaults = AppSettings::default();
         let mft_defaults = MftPortableSettings::default();
         let sys_dark = with_state(|st| st.system_is_dark);
@@ -5136,7 +5346,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_settings_save_requested(move |theme_idx, lang_idx, days, gb, rp| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let (tray_monitor_flag, prev_portable_dirs) = with_state(|st| {
             (
                 st.settings.startup_tray_monitor,
@@ -5206,47 +5418,64 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_settings_open_data_dir_requested(move || {
-        let ui = weak.unwrap();
-        let dir = data_dir();
-        let _ = std::fs::create_dir_all(&dir);
-        open_dir_in_explorer(&ui, dir);
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        open_dir_in_explorer(&ui, data_dir());
     });
 
     let weak = ui.as_weak();
     ui.on_settings_open_log_dir_requested(move || {
-        let ui = weak.unwrap();
-        let dir = default_log_dir();
-        let _ = std::fs::create_dir_all(&dir);
-        open_dir_in_explorer(&ui, dir);
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        open_dir_in_explorer(&ui, default_log_dir());
     });
 
     let weak = ui.as_weak();
     ui.on_settings_toggle_unlock_menu(move |enabled| {
-        let ui = weak.unwrap();
-        match unlock_ui::set_explorer_context_menu_enabled(enabled) {
-            Ok(status) => {
-                sync_win11_menu_status_to_ui(&ui);
-                let msg = if status.is_fully_registered() {
-                    "已将「解除文件占用」添加到当前用户 Explorer 右键菜单（无需管理员权限）"
-                } else {
-                    "已从当前用户 Explorer 右键菜单移除「解除文件占用」"
-                };
-                ui.set_settings_status_message(msg.into());
-                ui.set_status_text(msg.into());
-            }
-            Err(err) => {
-                sync_win11_menu_status_to_ui(&ui);
-                let msg = format!("更新 Explorer 右键菜单失败：{err}");
-                ui.set_settings_status_message(msg.clone().into());
-                ui.set_status_text(msg.into());
-            }
-        }
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        ui.set_settings_status_message("正在后台更新资源管理器右键菜单…".into());
+        let weak_done = ui.as_weak();
+        std::thread::spawn(move || {
+            let toggle_res = unlock_ui::set_explorer_context_menu_enabled(enabled);
+            let menu_status = std::env::current_exe()
+                .ok()
+                .map(|exe| query_win11_context_menu_status(&Win11ContextMenuOptions::for_exe(exe)));
+            let fallback_unlock_flag = unlock_ui::is_explorer_context_menu_enabled();
+            let _ = weak_done.upgrade_in_event_loop(move |ui| {
+                apply_win11_menu_status_to_ui(&ui, menu_status.as_ref());
+                if menu_status.is_none() {
+                    ui.set_settings_unlock_menu_enabled(fallback_unlock_flag);
+                }
+                match toggle_res {
+                    Ok(status) => {
+                        let msg = if status.is_fully_registered() {
+                            "已将「解除文件占用」添加到当前用户 Explorer 右键菜单（无需管理员权限）"
+                        } else {
+                            "已从当前用户 Explorer 右键菜单移除「解除文件占用」"
+                        };
+                        ui.set_settings_status_message(msg.into());
+                        ui.set_status_text(msg.into());
+                    }
+                    Err(err) => {
+                        let msg = format!("更新 Explorer 右键菜单失败：{err}");
+                        ui.set_settings_status_message(msg.clone().into());
+                        ui.set_status_text(msg.into());
+                    }
+                }
+            });
+        });
     });
 
     // Win11 新版一级右键菜单（Sparse Package，不可用或无证书时自动回退 P3-2 经典 HKCU 菜单）
     let weak = ui.as_weak();
     ui.on_settings_toggle_win11_shell_menu(move |enabled| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         ui.set_settings_status_message(
             if enabled {
                 "正在注册 Win11 新版右键菜单（必要时自动回退经典 HKCU 菜单）…"
@@ -5257,18 +5486,22 @@ fn main() -> Result<(), slint::PlatformError> {
         );
         let weak_done = ui.as_weak();
         std::thread::spawn(move || {
-            let outcome = std::env::current_exe()
-                .map_err(|e| format!("无法获取当前程序路径：{e}"))
+            let exe_opt = std::env::current_exe().ok();
+            let outcome = exe_opt
+                .as_ref()
+                .ok_or_else(|| "无法获取当前程序路径".to_owned())
                 .and_then(|exe| {
-                    let opts = Win11ContextMenuOptions::for_exe(exe);
+                    let opts = Win11ContextMenuOptions::for_exe(exe.clone());
                     if enabled {
                         enable_win11_context_menu_with_fallback(&opts).map_err(|e| e.to_string())
                     } else {
                         disable_win11_context_menu(&opts).map_err(|e| e.to_string())
                     }
                 });
+            let next_status = exe_opt
+                .map(|exe| query_win11_context_menu_status(&Win11ContextMenuOptions::for_exe(exe)));
             let _ = weak_done.upgrade_in_event_loop(move |ui| {
-                sync_win11_menu_status_to_ui(&ui);
+                apply_win11_menu_status_to_ui(&ui, next_status.as_ref());
                 let msg = match outcome {
                     Ok(res) => res.summary_message,
                     Err(err) => format!("更新 Win11 右键菜单失败：{err}"),
@@ -5282,44 +5515,57 @@ fn main() -> Result<(), slint::PlatformError> {
     // 自启动轻量托盘监控开关（可选、默认关闭，修改 HKCU\...\Run 并实时启停 --tray-monitor）
     let weak = ui.as_weak();
     ui.on_settings_toggle_tray_monitor(move |enabled| {
-        let ui = weak.unwrap();
-        let res: Result<String, String> = (|| {
-            let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
-            uninstaller_core::set_tray_monitor_autostart(&exe, enabled)
-                .map_err(|e| e.to_string())?;
-            with_state(|st| {
-                st.settings.startup_tray_monitor = enabled;
-                let _ = st.settings.save_default();
-                st.startup_loaded_once = false;
-            });
-            if enabled {
-                let _ = tray_monitor::ensure_tray_monitor_running(&exe);
-                Ok("已开启开机自启动监控并激活系统托盘守护（--tray-monitor）".to_owned())
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        ui.set_settings_status_message("正在后台更新自启动托盘监控状态…".into());
+        let mut settings_snapshot = with_state(|st| st.settings.clone());
+        let weak_done = ui.as_weak();
+        std::thread::spawn(move || {
+            let res: Result<String, String> = (|| {
+                let exe =
+                    std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
+                uninstaller_core::set_tray_monitor_autostart(&exe, enabled)
+                    .map_err(|e| e.to_string())?;
+                settings_snapshot.startup_tray_monitor = enabled;
+                let _ = settings_snapshot.save_default();
+                if enabled {
+                    let _ = tray_monitor::ensure_tray_monitor_running(&exe);
+                    Ok("已开启开机自启动监控并激活系统托盘守护（--tray-monitor）".to_owned())
+                } else {
+                    let _ = tray_monitor::stop_tray_monitor_process();
+                    Ok("已关闭开机自启动监控并退出托盘守护".to_owned())
+                }
+            })();
+            let actual_if_err = if res.is_err() {
+                Some(uninstaller_core::is_tray_monitor_autostart_enabled())
             } else {
-                let _ = tray_monitor::stop_tray_monitor_process();
-                Ok("已关闭开机自启动监控并退出托盘守护".to_owned())
-            }
-        })();
-        match res {
-            Ok(msg) => {
-                ui.set_settings_tray_monitor_enabled(enabled);
-                ui.set_settings_status_message(msg.clone().into());
-                ui.set_status_text(msg.into());
-            }
-            Err(err) => {
-                let actual = uninstaller_core::is_tray_monitor_autostart_enabled();
-                ui.set_settings_tray_monitor_enabled(actual);
-                let msg = format!("切换自启动监控失败：{err}");
-                ui.set_settings_status_message(msg.clone().into());
-                ui.set_status_text(msg.into());
-            }
-        }
+                None
+            };
+            let _ = weak_done.upgrade_in_event_loop(move |ui| match res {
+                Ok(msg) => {
+                    with_state(|st| {
+                        st.settings.startup_tray_monitor = enabled;
+                        st.startup_loaded_once = false;
+                    });
+                    ui.set_settings_tray_monitor_enabled(enabled);
+                    ui.set_settings_status_message(msg.clone().into());
+                    ui.set_status_text(msg.into());
+                }
+                Err(err) => {
+                    ui.set_settings_tray_monitor_enabled(actual_if_err.unwrap_or(false));
+                    let msg = format!("切换自启动监控失败：{err}");
+                    ui.set_settings_status_message(msg.clone().into());
+                    ui.set_status_text(msg.into());
+                }
+            });
+        });
     });
 
     // Tier 2 NTFS MFT 深度扫描开关与全盘便携软件探索重扫
     let weak = ui.as_weak();
     ui.on_settings_toggle_mft_deep_scan(move |enabled| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else { return; };
         let next_mft = with_state(|st| {
             let mut next = st.mft_settings.clone();
             next.enable_mft_deep_scan = enabled;
@@ -5351,7 +5597,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_settings_scan_portable_with_mft_requested(move |raw_dirs: SharedString| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let next_mft = with_state(|st| {
             let mut next = st.mft_settings.clone();
             next.portable_scan_dirs = parse_portable_dirs_input(raw_dirs.as_str());
@@ -5381,7 +5629,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // 顶层视图切换与启动项 / 右键菜单交互回调
     let weak = ui.as_weak();
     ui.on_main_nav_tab_changed(move |tab_idx| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         if tab_idx == 1 {
             let need_scan = with_state(|st| !st.startup_loaded_once);
             if need_scan {
@@ -5397,13 +5647,17 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_startup_refresh_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         spawn_startup_scan(&ui);
     });
 
     let weak = ui.as_weak();
     ui.on_startup_filter_changed(move |filter_idx| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         with_state(|st| {
             st.startup_filter_index = filter_idx;
             apply_startup_view(&ui, st);
@@ -5412,7 +5666,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_startup_search_changed(move |q: SharedString| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         with_state(|st| {
             st.startup_search = q.to_string();
             apply_startup_view(&ui, st);
@@ -5421,25 +5677,33 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_startup_row_selected(move |vis_idx| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         with_state(|st| sync_startup_detail_selection(&ui, st, vis_idx));
     });
 
     let weak = ui.as_weak();
     ui.on_startup_toggle_enabled_requested(move |id: SharedString, enabled| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         spawn_startup_toggle(&ui, id.to_string(), enabled);
     });
 
     let weak = ui.as_weak();
     ui.on_startup_delete_requested(move |id: SharedString| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         spawn_startup_delete(&ui, id.to_string());
     });
 
     let weak = ui.as_weak();
     ui.on_startup_locate_target_requested(move |id: SharedString| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let target_str = with_state(|st| {
             st.startup_items
                 .iter()
@@ -5454,13 +5718,17 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_cm_refresh_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         spawn_cm_scan(&ui);
     });
 
     let weak = ui.as_weak();
     ui.on_cm_filter_changed(move |filter_idx| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         with_state(|st| {
             st.cm_filter_index = filter_idx;
             apply_cm_view(&ui, st);
@@ -5469,7 +5737,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_cm_search_changed(move |q: SharedString| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         with_state(|st| {
             st.cm_search = q.to_string();
             apply_cm_view(&ui, st);
@@ -5478,19 +5748,25 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_cm_row_selected(move |vis_idx| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         with_state(|st| sync_cm_detail_selection(&ui, st, vis_idx));
     });
 
     let weak = ui.as_weak();
     ui.on_cm_toggle_enabled_requested(move |id: SharedString, enabled| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         spawn_cm_toggle(&ui, id.to_string(), enabled);
     });
 
     let weak = ui.as_weak();
     ui.on_cm_delete_requested(move |id: SharedString| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let maybe_item = with_state(|st| st.cm_items.iter().find(|i| i.id == id.as_str()).cloned());
         if let Some(it) = maybe_item {
             spawn_cm_delete_items(&ui, vec![it], "清理右键菜单项".to_owned());
@@ -5499,7 +5775,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_cm_cleanup_broken_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let broken: Vec<_> = with_state(|st| {
             st.cm_items
                 .iter()
@@ -5513,20 +5791,26 @@ fn main() -> Result<(), slint::PlatformError> {
     // 按文件夹 / .exe 强制清理（P2-3 ForceCleanDialog）
     let weak = ui.as_weak();
     ui.on_force_clean_open_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         update_force_clean_in_memory(&ui, |ctrl| ctrl.open_empty());
     });
 
     let weak = ui.as_weak();
     ui.on_force_clean_target_path_changed(move |path: SharedString| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let path_str = path.to_string();
         update_force_clean_in_memory(&ui, move |ctrl| ctrl.set_target_path_input(&path_str));
     });
 
     let weak = ui.as_weak();
     ui.on_force_clean_browse_folder_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let owner = drag_drop::find_main_window_on_current_thread().map(|h| h.0 as isize);
         match force_clean_ui::pick_folder_dialog(owner) {
             Ok(Some(chosen)) => {
@@ -5543,7 +5827,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_force_clean_browse_exe_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let owner = drag_drop::find_main_window_on_current_thread().map(|h| h.0 as isize);
         match force_clean_ui::pick_exe_or_shortcut_dialog(owner) {
             Ok(Some(chosen)) => {
@@ -5560,19 +5846,25 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_force_clean_preview_only_requested(move |path: SharedString| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         spawn_force_clean_inspect(&ui, path.to_string(), true);
     });
 
     let weak = ui.as_weak();
     ui.on_force_clean_start_scan_requested(move |path: SharedString| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         spawn_force_clean_inspect(&ui, path.to_string(), false);
     });
 
     let weak = ui.as_weak();
     ui.on_force_clean_locate_existing_app_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let instr = with_state(|st| {
             let mut guard = st
                 .force_clean_controller
@@ -5590,7 +5882,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_force_clean_toggle_item_requested(move |id: SharedString| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let show_low = ui.get_force_clean_show_low_confidence();
         update_force_clean_in_memory(&ui, move |ctrl| {
             ctrl.set_show_low_confidence(show_low);
@@ -5600,7 +5894,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_force_clean_select_group_requested(move |group_idx, checked| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let show_low = ui.get_force_clean_show_low_confidence();
         update_force_clean_in_memory(&ui, move |ctrl| {
             ctrl.set_show_low_confidence(show_low);
@@ -5610,7 +5906,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_force_clean_delete_mode_changed(move |use_recycle_bin| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let show_low = ui.get_force_clean_show_low_confidence();
         update_force_clean_in_memory(&ui, move |ctrl| {
             ctrl.set_show_low_confidence(show_low);
@@ -5620,13 +5918,17 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_force_clean_confirm_cleanup_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         spawn_force_clean_cleanup(&ui);
     });
 
     let weak = ui.as_weak();
     ui.on_force_clean_open_undo_center_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let tx_id = with_state(|st| {
             let mut guard = st
                 .force_clean_controller
@@ -5644,26 +5946,41 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_force_clean_close_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         update_force_clean_in_memory(&ui, |ctrl| ctrl.close());
     });
 
     // Install & Trace（安装并追踪）向导回调
     let weak = ui.as_weak();
     ui.on_trace_open_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let has_worker = with_state(|st| st.elevated_client.has_active_session());
         let is_elevated = uninstaller_core::is_current_process_elevated();
         update_trace_in_memory(&ui, move |ctrl| {
-            ctrl.refresh_archives();
             ctrl.open_with_engine_status(has_worker, is_elevated);
             ctrl.snapshot()
+        });
+        let weak_archives = ui.as_weak();
+        std::thread::spawn(move || {
+            let archives = uninstaller_core::list_all_traces().unwrap_or_default();
+            let _ = weak_archives.upgrade_in_event_loop(move |ui| {
+                update_trace_in_memory(&ui, |ctrl| {
+                    ctrl.set_archives(archives);
+                    ctrl.snapshot()
+                });
+            });
         });
     });
 
     let weak = ui.as_weak();
     ui.on_trace_browse_installer_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let owner = drag_drop::find_main_window_on_current_thread().map(|h| h.0 as isize);
         match force_clean_ui::pick_installer_dialog(owner) {
             Ok(Some(chosen)) => {
@@ -5678,13 +5995,17 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_trace_start_requested(move |path: SharedString, args: SharedString, keep_temp| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         spawn_trace_run(&ui, path.to_string(), args.to_string(), keep_temp);
     });
 
     let weak = ui.as_weak();
     ui.on_trace_cancel_wait_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let stopped = with_state(|st| {
             let mut guard = st
                 .trace_controller
@@ -5700,13 +6021,17 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_trace_locate_path_requested(move |path: SharedString| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         open_leftover_location(&ui, path.as_str());
     });
 
     let weak = ui.as_weak();
     ui.on_trace_select_archive_requested(move |trace_id: SharedString| {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let selected = with_state(|st| {
             let mut guard = st
                 .trace_controller
@@ -5726,7 +6051,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_trace_refresh_archives_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         update_trace_in_memory(&ui, |ctrl| {
             ctrl.refresh_archives();
             ctrl.snapshot()
@@ -5735,13 +6062,17 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_trace_refresh_apps_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         start_scan(&ui);
     });
 
     let weak = ui.as_weak();
     ui.on_trace_close_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         update_trace_in_memory(&ui, |ctrl| {
             let _ = ctrl.close();
             ctrl.snapshot()
@@ -5751,19 +6082,25 @@ fn main() -> Result<(), slint::PlatformError> {
     // 猎人模式（P3-4B 准星窗口拾取与定位处置）回调
     let weak = ui.as_weak();
     ui.on_hunter_pick_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         start_hunter_pick_session(&ui);
     });
 
     let weak = ui.as_weak();
     ui.on_hunter_repick_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         start_hunter_pick_session(&ui);
     });
 
     let weak = ui.as_weak();
     ui.on_hunter_locate_app_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let instr = with_state(|st| {
             let mut guard = st
                 .hunter_controller
@@ -5782,7 +6119,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_hunter_uninstall_app_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let (target_app, snap) = with_state(|st| {
             let mut guard = st
                 .hunter_controller
@@ -5803,7 +6142,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_hunter_force_clean_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let (prefill, snap) = with_state(|st| {
             let mut guard = st
                 .hunter_controller
@@ -5823,7 +6164,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_hunter_open_dir_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         let dir = with_state(|st| {
             let guard = st
                 .hunter_controller
@@ -5838,19 +6181,25 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_hunter_end_process_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         spawn_hunter_end_process(&ui, false);
     });
 
     let weak = ui.as_weak();
     ui.on_hunter_force_kill_process_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         spawn_hunter_end_process(&ui, true);
     });
 
     let weak = ui.as_weak();
     ui.on_hunter_close_requested(move || {
-        let ui = weak.unwrap();
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
         update_hunter_in_memory(&ui, |ctrl| ctrl.close());
     });
 
@@ -6782,5 +7131,78 @@ mod tests {
             win11_menu_mode_label(ShellMenuActiveMode::Disabled),
             "未启用"
         );
+    }
+
+    #[test]
+    fn danger_warning_only_sets_reason_on_blocked_or_driver_service_rows() {
+        let sandbox =
+            std::env::temp_dir().join(format!("fu_danger_warn_ui_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sandbox);
+        let install_dir = sandbox.join("DemoApp");
+        std::fs::create_dir_all(&install_dir).unwrap();
+
+        let app = InstalledApp {
+            key_name: "DemoApp".into(),
+            name: "DemoApp".into(),
+            install_location: install_dir.display().to_string(),
+            ..Default::default()
+        };
+        let blacklist = uninstaller_core::safety::KnownFoldersBlacklist::default();
+        let ctx = uninstaller_core::safety::SafetyContext::for_test(app, vec![], blacklist);
+
+        let normal_item = uninstaller_core::LeftoverItem {
+            id: "normal_dir".into(),
+            kind: LeftoverKind::Dir,
+            location: LeftoverLocation::Path(install_dir.join("cache")),
+            size_bytes: 2048,
+            evidence: vec![uninstaller_core::Evidence::PathEqualsInstallLocation],
+            confidence: uninstaller_core::Confidence::High,
+            data_nature: uninstaller_core::DataNature::ProgramResidue,
+        };
+        let driver_item = uninstaller_core::LeftoverItem {
+            id: "drv_svc".into(),
+            kind: LeftoverKind::Service,
+            location: LeftoverLocation::Service {
+                name: "DemoDrv".into(),
+                display_name: "Demo Driver".into(),
+                binary_path: install_dir.join("demo.sys").display().to_string(),
+                service_type: 1,
+                is_driver: true,
+            },
+            size_bytes: 0,
+            evidence: vec![uninstaller_core::Evidence::ServiceBinaryInInstallDir {
+                service_name: "DemoDrv".into(),
+                binary_path: install_dir.join("demo.sys").display().to_string(),
+                is_driver: true,
+            }],
+            confidence: uninstaller_core::Confidence::High,
+            data_nature: uninstaller_core::DataNature::ProgramResidue,
+        };
+
+        let eval = uninstaller_core::evaluate_leftovers(vec![normal_item, driver_item], &ctx);
+        let normal_eval = eval
+            .items
+            .iter()
+            .find(|e| e.item.id == "normal_dir")
+            .unwrap();
+        let driver_eval = eval.items.iter().find(|e| e.item.id == "drv_svc").unwrap();
+
+        assert!(!normal_eval.verdict.danger_warning);
+        assert!(driver_eval.verdict.danger_warning);
+
+        let normal_ui = to_leftover_row_ui(normal_eval, 0);
+        let driver_ui = to_leftover_row_ui(driver_eval, 3);
+        assert!(
+            normal_ui.reason.is_empty(),
+            "普通程序残留不应触发红色 high-risk reason: {}",
+            normal_ui.reason
+        );
+        assert!(
+            driver_ui.reason.contains("高风险警告"),
+            "内核驱动服务必须保留红色高风险 BSOD 警告: {}",
+            driver_ui.reason
+        );
+
+        let _ = std::fs::remove_dir_all(&sandbox);
     }
 }

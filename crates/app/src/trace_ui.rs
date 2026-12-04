@@ -227,6 +227,11 @@ impl TraceDialogController {
         self.archives = list_all_traces_in(dir).unwrap_or_default();
     }
 
+    /// 替换当前缓存的追踪软件档案列表（供后台异步加载回填使用）。
+    pub fn set_archives(&mut self, archives: Vec<TraceLog>) {
+        self.archives = archives;
+    }
+
     /// 选中某条历史追踪档案并将其展示为当前追踪结果明细。
     pub fn select_archive(&mut self, trace_id: &str) -> bool {
         let Some(found) = self

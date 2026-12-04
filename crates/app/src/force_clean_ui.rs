@@ -146,15 +146,24 @@ impl ForceCleanLeftoverRowView {
             .first()
             .cloned()
             .unwrap_or_else(|| "候选残留".to_owned());
-        let evidence_full = if evidence_list.is_empty() {
+        let mut evidence_full = if evidence_list.is_empty() {
             "无附加证据".to_owned()
         } else {
             evidence_list.join("；")
         };
         let blocked = !entry.verdict.allowed;
-        let reason = if blocked || !entry.verdict.reasons.is_empty() {
+        let show_alert_reason = blocked || entry.verdict.danger_warning;
+        let reason = if show_alert_reason {
             entry.verdict.reasons.join("；")
         } else {
+            if !entry.verdict.reasons.is_empty() {
+                let notes = entry.verdict.reasons.join("；");
+                if evidence_list.is_empty() {
+                    evidence_full = notes;
+                } else {
+                    evidence_full = format!("{evidence_full}\n裁决说明：{notes}");
+                }
+            }
             String::new()
         };
 

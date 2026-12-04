@@ -458,8 +458,8 @@ pub(crate) fn enum_all_services(scm: SC_HANDLE) -> Result<Vec<EnumeratedService>
     // 额外留出 4 KiB 裕量防止枚举期间新增服务触发二次截断，并用 u64 对齐数组存储。
     let cap_bytes = (bytes_needed as usize) + 4096;
     let mut aligned_buf = vec![0u64; cap_bytes.div_ceil(std::mem::size_of::<u64>())];
+    // SAFETY: `aligned_buf` 为连续可写缓冲区，`u8` 切片长度未超出已分配字节容量。
     let byte_slice = unsafe {
-        // SAFETY: `aligned_buf` 为连续可写缓冲区，`u8` 切片长度未超出已分配字节容量。
         std::slice::from_raw_parts_mut(
             aligned_buf.as_mut_ptr().cast::<u8>(),
             aligned_buf.len() * std::mem::size_of::<u64>(),
@@ -484,8 +484,8 @@ pub(crate) fn enum_all_services(scm: SC_HANDLE) -> Result<Vec<EnumeratedService>
     }
     .map_err(|e| format!("EnumServicesStatusExW 枚举服务失败：{e}"))?;
 
+    // SAFETY: `EnumServicesStatusExW` 成功写入 `count` 个 `ENUM_SERVICE_STATUS_PROCESSW` 元素在 `aligned_buf` 头部。
     let entries = unsafe {
-        // SAFETY: `EnumServicesStatusExW` 成功写入 `count` 个 `ENUM_SERVICE_STATUS_PROCESSW` 元素在 `aligned_buf` 头部。
         std::slice::from_raw_parts(
             aligned_buf.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>(),
             count as usize,
@@ -552,8 +552,8 @@ fn query_service_description_readonly(svc: SC_HANDLE) -> String {
 
     let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
     let mut buf = vec![0u64; words];
+    // SAFETY: `buf` 为连续可写堆内存。
     let byte_slice = unsafe {
-        // SAFETY: `buf` 为连续可写堆内存。
         std::slice::from_raw_parts_mut(
             buf.as_mut_ptr().cast::<u8>(),
             buf.len() * std::mem::size_of::<u64>(),
@@ -854,8 +854,8 @@ pub(crate) fn check_service_exists(service_name: &str) -> Result<bool, Quarantin
 fn query_service_status_process(svc: SC_HANDLE) -> Option<SERVICE_STATUS_PROCESS> {
     let mut ssp = SERVICE_STATUS_PROCESS::default();
     let mut needed = 0u32;
+    // SAFETY: `ssp` 为栈上可写结构，`u8` 切片长度等于结构体精确字节大小。
     let buf = unsafe {
-        // SAFETY: `ssp` 为栈上可写结构，`u8` 切片长度等于结构体精确字节大小。
         std::slice::from_raw_parts_mut(
             (&mut ssp as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
             std::mem::size_of::<SERVICE_STATUS_PROCESS>(),

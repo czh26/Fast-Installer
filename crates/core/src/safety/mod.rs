@@ -15,7 +15,8 @@ use thiserror::Error;
 
 pub use classifier::{
     EvaluatedItem, EvaluatedLeftovers, SafetyApproved, SafetyContext, SafetyGroup, Verdict,
-    evaluate_and_partition, evaluate_item, evaluate_leftovers,
+    approve_user_selected_unlock_target, evaluate_and_approve, evaluate_and_partition,
+    evaluate_item, evaluate_leftovers,
 };
 pub use path_guard::{
     BlacklistHit, KnownFoldersBlacklist, MIXED_UNRELATED_EXES_THRESHOLD,

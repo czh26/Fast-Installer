@@ -378,6 +378,8 @@ pub fn find_main_window_on_current_thread() -> Option<HWND> {
         any_window: Option<isize>,
     }
 
+    /// # Safety
+    /// 由 `EnumThreadWindows` 同步回调调用，`lparam` 须指向有效的 [`SearchState`]。
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if lparam.0 == 0 {
             return BOOL(0);
@@ -493,6 +495,8 @@ where
     install_drop_files_subclass(hwnd, on_drop)
 }
 
+/// # Safety
+/// 调用方须确保 `hdrop` 是来自 `WM_DROPFILES` 且尚未调用 `DragFinish` 释放的有效拖放句柄。
 unsafe fn extract_paths_from_hdrop(hdrop: HDROP) -> Vec<PathBuf> {
     if hdrop.0.is_null() {
         return Vec::new();
@@ -524,6 +528,8 @@ unsafe fn extract_paths_from_hdrop(hdrop: HDROP) -> Vec<PathBuf> {
     out
 }
 
+/// # Safety
+/// 由 Windows `SetWindowSubclass` 子类化机制回调，`dwrefdata` 为有效的 `Rc<SubclassState>` 原始指针。
 unsafe extern "system" fn drop_files_subclass_proc(
     hwnd: HWND,
     umsg: u32,

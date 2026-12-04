@@ -347,6 +347,7 @@ fn inspect_registered_task(task: &IRegisteredTask, install_dir: &Path) -> Option
     }
 
     // 兜底：若部分受保护任务读取 Definition 受限但 Xml 可读，解析 Xml 中的 <Exec>
+    // SAFETY: 读取已枚举出的只读计划任务 `IRegisteredTask::Xml` 属性，成功返回的 `BSTR` 交由 `bstr_to_string` 转换并自动释放。
     if matched_summary.is_none()
         && let Ok(xml_bstr) = unsafe { task.Xml() }
     {
