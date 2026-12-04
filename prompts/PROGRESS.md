@@ -22,10 +22,10 @@
 | P2 | P2-5 CLI、导出与便携模式 | `task/p2-5` | `e509009` | 已合并 (`7c1c93a`+`6878816`) | 通过 (195 测,1 忽略) | `clap` 子命令与规范退出码 `0..5`、`csv/json/html` 离线导出、`portable.flag` 与 `SettingsDrawer` |
 | P3 | P3-1 Install & Trace 安装追踪 | `task/p3-1` | `bc7b985` | 已合并 (`22ed293`+`6bed74f`) | 通过 (234 测,1 忽略) | NTFS USN + `ReadDirectoryChangesW` + 注册表快照、JobObject/MSI 监控、`TraceDialog`、`[已追踪]` 筛选 |
 | P3 | P3-2 右键「解除文件占用」独立工具 | `task/p3-2` | `c9a0205` | 已合并 (`c9d2fc1`) | 通过 (264 测,1 忽略) | RM + 三级句柄过滤 + DLL/Section、`csrss` 防护、250ms 多选管道、`unlock <paths...>` 独立极速窗口 |
-| P3 | P3-3 启动项与右键菜单管理 | — | — | 待开始 | — | — |
-| P3 | P3-4A Tier 2 MFT 全盘索引 | — | — | 待开始 | — | — |
-| P3 | P3-4B 猎人模式 | — | — | 待开始 | — | — |
-| P3 | P3-4C Win11 一级右键菜单（crates/shell） | — | — | 待开始 | — | — |
+| P3 | P3-3 启动项与右键菜单管理 | `task/w7-p3-3` | `ae5d88c` | 已合并 (`f0b8866`+) | 通过 (276+ 测,1 忽略) | 启动项(Run/Folder/Task/Service)+`StartupApproved`+`--tray-monitor`(常驻23.54MB/私7.30MB)+右键9容器/`LegacyDisable`/`SHLoadIndirectString`+UI双页签；`e4814ce` 修复 `mmap.rs` 中文路径 UTF-8 边界切片 |
+| P3 | P3-4A Tier 2 MFT 全盘索引 | `task/p3-4a` | `2d7a258` | 已合并 (`f6ddee5`) | 通过 (291 测,1 忽略) | 百万级紧凑 MFT 索引(61.99 MB，单测检索26~34ms/并发76ms)+USN增量+便携扫描(`pelite`)+IPC与设置/残留UI接入 |
+| P3 | P3-4B 猎人模式 | `task/w7-p3-4b` | `25da463` | 已合并 (`b0d5598`+`f8e693e`) | 通过 (300 测,1 忽略) | Win32置顶透明准星高亮覆层+窗口进程穿透+托盘区提示+自身/`explorer`/系统关键进程拦截+工具栏与 `HunterDialog` 接入 |
+| P3 | P3-4C Win11 一级右键菜单（crates/shell） | `task/w7-p3-4c` | `1688064` | 已合并 (`eece3c4`) | 通过 (304 测,1 忽略) | `[profile.release-shell]`(`panic="unwind"`)+全COM入口`catch_unwind`→`E_FAIL`+Sparse Package+HKCU自动回退+设置开关 (`uninstaller_shell.dll` 181,760 B) |
 | 验收 | 99-B/99-E 独立审查与 99-F 文档同步 | — | — | 待开始 | — | — |
 
 ## 待确认与手动验证清单
