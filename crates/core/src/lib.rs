@@ -3,15 +3,24 @@
 //! - [`registry`]：从注册表并行枚举已安装程序
 //! - [`uninstall`]：解析、启动并基于 Job Object 等待卸载进程树
 //! - [`unlock`]：基于 Restart Manager 探测与安全解除文件占用
+//! - [`leftovers`]：只读残留扫描引擎（文件、快捷方式与注册表）
 //! - [`ipc`]：普通权限主进程与提权 Worker 之间的安全命名管道 IPC
 
 pub mod ipc;
+pub mod leftovers;
 pub mod model;
 pub mod registry;
 pub mod uninstall;
 pub mod unlock;
 
-pub use model::{AppCategory, AppFlags, InstalledApp, Scope};
+pub use leftovers::{
+    LeftoverError, MatchTerms, RegistryRootOverride, ScanContext, ScanReport, ShortcutSearchDir,
+    match_terms, scan_leftovers,
+};
+pub use model::{
+    AppCategory, AppFlags, Confidence, DataNature, Evidence, InstalledApp, LeftoverItem,
+    LeftoverKind, LeftoverLocation, Scope,
+};
 pub use registry::{RegistryError, ScanResult};
 pub use uninstall::{
     CommandSpec, CompletionFallback, RunOptions, RunOutcome, UninstallCompletionStatus,
