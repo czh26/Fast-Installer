@@ -318,6 +318,11 @@ pub fn maybe_run_from_args_list(args: &[OsString]) -> Option<i32> {
     if args.len() <= 1 {
         return None;
     }
+    if crate::drag_drop::parse_locate_arg(args.iter().skip(1).map(|a| a.to_string_lossy()))
+        .is_some()
+    {
+        return None;
+    }
 
     let _console_guard = ConsoleAttachGuard::attach_if_needed();
 
@@ -3404,5 +3409,15 @@ mod tests {
             &mut Vec::new(),
         );
         assert_eq!(code_missing_purge, EXIT_GENERAL_ERROR);
+    }
+
+    #[test]
+    fn locate_flag_falls_through_to_gui_mode() {
+        let args = vec![
+            OsString::from("uninstaller.exe"),
+            OsString::from("--locate"),
+            OsString::from("C:\\Apps\\Demo\\demo.exe"),
+        ];
+        assert_eq!(maybe_run_from_args_list(&args), None);
     }
 }

@@ -3,7 +3,9 @@
 
 mod batch_ui;
 mod cli;
+mod drag_drop;
 mod enrich_worker;
+mod force_clean_ui;
 mod i18n;
 mod undo_ui;
 mod worker;
@@ -196,6 +198,12 @@ struct State {
     undo_controller: Arc<Mutex<undo_ui::UndoCenterController>>,
     /// 批量卸载队列控制器（每次打开「批量卸载」弹窗创建）。
     batch_controller: Arc<Mutex<Option<batch_ui::BatchQueueController>>>,
+    /// 按文件夹 / `.exe` 强制清理弹窗状态控制器（P2-3 `ForceCleanDialog`）。
+    force_clean_controller: Arc<Mutex<force_clean_ui::ForceCleanController>>,
+    /// 启动命令行 `--locate "<path>"` 待首轮扫描完成后执行的目标定位路径。
+    pending_locate_path: Option<PathBuf>,
+    /// 主窗口 `WM_DROPFILES` 拖放子类化注册凭证（持有一生直到主窗口退出）。
+    drop_target_reg: Option<drag_drop::DropTargetRegistration>,
     /// 持久化应用设置（主题、语言框架、隔离区保留策略、批量还原点）。
     settings: AppSettings,
     /// 窗口初始创建时从操作系统检测到的默认深浅色状态（用于切换「跟随系统」）。
@@ -240,6 +248,11 @@ impl Default for State {
                 None, retention,
             ))),
             batch_controller: Arc::new(Mutex::new(None)),
+            force_clean_controller: Arc::new(Mutex::new(
+                force_clean_ui::ForceCleanController::new(),
+            )),
+            pending_locate_path: None,
+            drop_target_reg: None,
             settings,
             system_is_dark: false,
         }
@@ -1081,7 +1094,7 @@ fn start_scan_with_notice(ui: &AppWindow, notice: Option<String>) {
         let apps = result.apps;
 
         let _ = weak.upgrade_in_event_loop(move |ui| {
-            let (apps_for_enrich, visible_for_enrich) = with_state(|st| {
+            let (apps_for_enrich, visible_for_enrich, pending_locate) = with_state(|st| {
                 st.today = local_today();
                 st.now_unix_secs = current_unix_secs();
                 st.set_apps(apps, scan_ms);
@@ -1089,9 +1102,17 @@ fn start_scan_with_notice(ui: &AppWindow, notice: Option<String>) {
                 if let Some(msg) = notice {
                     ui.set_status_text(format!("{msg} · {}", st.status()).into());
                 }
-                (st.apps.clone(), st.visible.clone())
+                (
+                    st.apps.clone(),
+                    st.visible.clone(),
+                    st.pending_locate_path.take(),
+                )
             });
             ui.set_busy(false);
+            if let Some(loc_path) = pending_locate {
+                let action = drag_drop::dispatch_locate_path(&loc_path, &apps_for_enrich);
+                apply_drop_locate_action(&ui, action);
+            }
             start_enrichment(&ui, apps_for_enrich, visible_for_enrich);
         });
     });
@@ -2205,6 +2226,228 @@ fn select_app_for_detail(ui: &AppWindow, app_id: Option<usize>) {
     });
 }
 
+fn force_clean_row_to_ui(row: &force_clean_ui::ForceCleanLeftoverRowView) -> LeftoverRowUi {
+    LeftoverRowUi {
+        id: row.id.clone().into(),
+        kind_label: row.kind_label.clone().into(),
+        location: row.location.clone().into(),
+        size_text: row.size_text.clone().into(),
+        evidence_summary: row.evidence_summary.clone().into(),
+        evidence_full: row.evidence_full.clone().into(),
+        group: row.group,
+        checked: row.checked,
+        blocked: row.blocked,
+        reason: row.reason.clone().into(),
+    }
+}
+
+fn apply_force_clean_snapshot(ui: &AppWindow, snap: &force_clean_ui::ForceCleanDialogSnapshot) {
+    let rows: Vec<LeftoverRowUi> = snap
+        .leftover_rows
+        .iter()
+        .map(force_clean_row_to_ui)
+        .collect();
+    ui.set_force_clean_open(snap.dialog_open);
+    ui.set_force_clean_target_path(snap.target_path_input.clone().into());
+    ui.set_force_clean_from_drop_not_found(snap.from_drop_not_found);
+    ui.set_force_clean_drop_guidance(snap.drop_guidance_text.clone().into());
+    ui.set_force_clean_analyzing(snap.is_analyzing);
+    ui.set_force_clean_cleaning(snap.is_cleaning);
+    ui.set_force_clean_status_text(snap.status_text.clone().into());
+    ui.set_force_clean_precheck_blocked(snap.precheck_blocked);
+    ui.set_force_clean_blocked_kind(snap.blocked_kind_label.clone().into());
+    ui.set_force_clean_blocked_reason(snap.blocked_reason.clone().into());
+    ui.set_force_clean_conflicting_apps(snap.conflicting_apps_text.clone().into());
+    ui.set_force_clean_has_located_match(snap.has_located_match);
+    ui.set_force_clean_located_app_name(snap.located_app_name.clone().into());
+    ui.set_force_clean_located_app_detail(snap.located_app_detail.clone().into());
+    ui.set_force_clean_preview(ForceCleanPreviewUi {
+        has_preview: snap.preview.has_preview,
+        app_name: snap.preview.app_name.clone().into(),
+        publisher: snap.preview.publisher.clone().into(),
+        version: snap.preview.version.clone().into(),
+        file_description: snap.preview.file_description.clone().into(),
+        main_exe: snap.preview.main_exe.clone().into(),
+        target_dir: snap.preview.target_dir.clone().into(),
+        resolved_target: snap.preview.resolved_target.clone().into(),
+        shortcut_path: snap.preview.shortcut_path.clone().into(),
+        inferred_terms: snap.preview.inferred_terms.clone().into(),
+        pe_source_note: snap.preview.pe_source_note.clone().into(),
+    });
+    ui.set_force_clean_has_scan_result(snap.has_scan_result);
+    ui.set_force_clean_rows(ModelRc::new(VecModel::from(rows)));
+    ui.set_force_clean_high_count(snap.high_count);
+    ui.set_force_clean_personal_count(snap.personal_count);
+    ui.set_force_clean_medium_count(snap.medium_count);
+    ui.set_force_clean_low_count(snap.low_count);
+    ui.set_force_clean_blocked_count(snap.blocked_count);
+    ui.set_force_clean_selected_count(snap.selected_count);
+    ui.set_force_clean_selected_size_text(snap.selected_size_text.clone().into());
+    ui.set_force_clean_use_recycle_bin(snap.use_recycle_bin);
+    ui.set_force_clean_show_low_confidence(snap.show_low_confidence);
+    ui.set_force_clean_has_cleanup_result(snap.has_cleanup_result);
+    ui.set_force_clean_cleanup_summary(snap.cleanup_summary_text.clone().into());
+    ui.set_force_clean_tx_id(snap.tx_id.clone().into());
+}
+
+fn update_force_clean_in_memory<F>(ui: &AppWindow, op: F)
+where
+    F: FnOnce(
+        &mut force_clean_ui::ForceCleanController,
+    ) -> force_clean_ui::ForceCleanDialogSnapshot,
+{
+    let controller = with_state(|st| st.force_clean_controller.clone());
+    let mut guard = controller.lock().unwrap_or_else(|e| e.into_inner());
+    let snap = op(&mut guard);
+    apply_force_clean_snapshot(ui, &snap);
+}
+
+fn spawn_force_clean_inspect(ui: &AppWindow, raw_path: String, preview_only: bool) {
+    let trimmed = raw_path.trim().to_owned();
+    if trimmed.is_empty() {
+        update_force_clean_in_memory(ui, |ctrl| ctrl.set_target_path_input(""));
+        return;
+    }
+
+    let (controller, all_apps) =
+        with_state(|st| (st.force_clean_controller.clone(), st.apps.clone()));
+    {
+        let mut guard = controller.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = guard.mark_analyzing(&trimmed, preview_only);
+        apply_force_clean_snapshot(ui, &snap);
+    }
+
+    let weak = ui.as_weak();
+    force_clean_ui::spawn_force_clean_inspect_task(
+        PathBuf::from(&trimmed),
+        all_apps,
+        preview_only,
+        None,
+        move |res| {
+            let _ = weak.upgrade_in_event_loop(move |ui| match res {
+                Ok(inspect_res) => {
+                    update_force_clean_in_memory(&ui, move |ctrl| {
+                        ctrl.apply_inspect_result(inspect_res, preview_only)
+                    });
+                }
+                Err(err) => {
+                    update_force_clean_in_memory(&ui, move |ctrl| {
+                        let mut snap = ctrl.set_target_path_input(&trimmed);
+                        snap.is_analyzing = false;
+                        snap.status_text = format!("检查目标失败：{err}");
+                        snap
+                    });
+                }
+            });
+        },
+    );
+}
+
+fn spawn_force_clean_cleanup(ui: &AppWindow) {
+    let (controller, client) = with_state(|st| {
+        (
+            st.force_clean_controller.clone(),
+            st.elevated_client.clone(),
+        )
+    });
+    let (payload, snap_cleaning) = {
+        let mut guard = controller.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(payload) = guard.build_cleanup_payload() else {
+            return;
+        };
+        let snap = guard.mark_cleaning();
+        (payload, snap)
+    };
+    apply_force_clean_snapshot(ui, &snap_cleaning);
+
+    let (app, evaluated, selected_ids, delete_mode) = payload;
+    let opts = CleanupOptions {
+        delete_mode,
+        ..CleanupOptions::default()
+    };
+    let weak = ui.as_weak();
+    force_clean_ui::spawn_force_clean_cleanup_task(
+        app,
+        evaluated,
+        selected_ids,
+        opts,
+        Some(client),
+        move |res| {
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                let snap = {
+                    let controller = with_state(|st| st.force_clean_controller.clone());
+                    let mut guard = controller.lock().unwrap_or_else(|e| e.into_inner());
+                    let snap = guard.apply_cleanup_result(res);
+                    apply_force_clean_snapshot(&ui, &snap);
+                    snap
+                };
+                if snap.has_cleanup_result {
+                    ui.set_status_text(snap.cleanup_summary_text.into());
+                    spawn_undo_refresh(&ui, false);
+                    start_scan(&ui);
+                }
+            });
+        },
+    );
+}
+
+fn apply_ui_locate_instruction(ui: &AppWindow, instr: drag_drop::UiLocateInstruction) {
+    ui.set_ctx_menu_visible(false);
+    ui.set_active_category(instr.category_index);
+    if instr.clear_search {
+        ui.set_search_text("".into());
+    }
+    if instr.clear_quick_filters {
+        ui.set_filter_recent_7d(false);
+        ui.set_filter_gt_1gb(false);
+        ui.set_filter_broken(false);
+        ui.set_filter_unused_180d(false);
+        ui.set_filter_unsigned(false);
+    }
+
+    let vis_row = with_state(|st| {
+        st.active_category = instr.actual_category;
+        if instr.clear_search {
+            st.query.clear();
+        }
+        if instr.clear_quick_filters {
+            st.filters = QuickFilters::default();
+        }
+        if instr.app_index < st.apps.len() {
+            st.selected_app_id = Some(instr.app_index);
+        }
+        st.recompute();
+        refresh_view(ui, st);
+        st.visible
+            .iter()
+            .position(|&id| id == instr.app_index)
+            .map(|i| i as i32)
+    });
+
+    if instr.scroll_to_item
+        && let Some(row_idx) = vis_row
+    {
+        ui.invoke_select_visible_row(row_idx);
+    }
+    if instr.open_details_drawer {
+        ui.set_drawer_open(true);
+    }
+    ui.set_status_text(instr.status_message.into());
+}
+
+fn apply_drop_locate_action(ui: &AppWindow, action: drag_drop::DropLocateAction) {
+    match action {
+        drag_drop::DropLocateAction::LocateExistingApp(instr) => {
+            apply_ui_locate_instruction(ui, instr);
+        }
+        drag_drop::DropLocateAction::PromptForceClean(prompt) => {
+            let preview_path = prompt.prefill_path.display().to_string();
+            update_force_clean_in_memory(ui, |ctrl| ctrl.open_from_drop_prompt(&prompt));
+            spawn_force_clean_inspect(ui, preview_path, true);
+        }
+    }
+}
+
 fn apply_undo_snapshot(ui: &AppWindow, snap: &undo_ui::UndoCenterSnapshot) {
     let tx_rows: Vec<UndoTxRowUi> = snap
         .transactions
@@ -2976,8 +3219,10 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_settings_data_dir_text(data_dir().display().to_string().into());
     ui.set_settings_log_dir_text(default_log_dir().display().to_string().into());
 
+    let locate_arg = drag_drop::parse_locate_arg_from_env();
     with_state(|st| {
         st.system_is_dark = system_is_dark;
+        st.pending_locate_path = locate_arg;
         let settings_snapshot = st.settings.clone();
         apply_theme_to_ui(&ui, settings_snapshot.theme, system_is_dark);
         sync_settings_to_ui(&ui, &settings_snapshot);
@@ -3415,6 +3660,25 @@ fn main() -> Result<(), slint::PlatformError> {
                 all_apps,
                 Some("已跳过缺失卸载器，正在执行强制残留扫描…".to_owned()),
             );
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_broken_uninstaller_open_force_clean(move || {
+        let ui = weak.unwrap();
+        ui.set_broken_uninstaller_visible(false);
+        let target_dir = with_state(|st| {
+            st.pending_broken_uninstaller
+                .take()
+                .map(|app| expand_env(app.install_location.trim()))
+                .filter(|s| !s.is_empty())
+        });
+        if let Some(dir) = target_dir {
+            update_force_clean_in_memory(&ui, |ctrl| {
+                ctrl.open_empty();
+                ctrl.set_target_path_input(&dir)
+            });
+            spawn_force_clean_inspect(&ui, dir, false);
         }
     });
 
@@ -3981,6 +4245,172 @@ fn main() -> Result<(), slint::PlatformError> {
         let _ = std::fs::create_dir_all(&dir);
         open_dir_in_explorer(&ui, dir);
     });
+
+    // 按文件夹 / .exe 强制清理（P2-3 ForceCleanDialog）
+    let weak = ui.as_weak();
+    ui.on_force_clean_open_requested(move || {
+        let ui = weak.unwrap();
+        update_force_clean_in_memory(&ui, |ctrl| ctrl.open_empty());
+    });
+
+    let weak = ui.as_weak();
+    ui.on_force_clean_target_path_changed(move |path: SharedString| {
+        let ui = weak.unwrap();
+        let path_str = path.to_string();
+        update_force_clean_in_memory(&ui, move |ctrl| ctrl.set_target_path_input(&path_str));
+    });
+
+    let weak = ui.as_weak();
+    ui.on_force_clean_browse_folder_requested(move || {
+        let ui = weak.unwrap();
+        let owner = drag_drop::find_main_window_on_current_thread().map(|h| h.0 as isize);
+        match force_clean_ui::pick_folder_dialog(owner) {
+            Ok(Some(chosen)) => {
+                let s = chosen.display().to_string();
+                update_force_clean_in_memory(&ui, |ctrl| ctrl.set_target_path_input(&s));
+                spawn_force_clean_inspect(&ui, s, true);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                ui.set_force_clean_status_text(format!("打开文件夹选择框失败：{err}").into());
+            }
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_force_clean_browse_exe_requested(move || {
+        let ui = weak.unwrap();
+        let owner = drag_drop::find_main_window_on_current_thread().map(|h| h.0 as isize);
+        match force_clean_ui::pick_exe_or_shortcut_dialog(owner) {
+            Ok(Some(chosen)) => {
+                let s = chosen.display().to_string();
+                update_force_clean_in_memory(&ui, |ctrl| ctrl.set_target_path_input(&s));
+                spawn_force_clean_inspect(&ui, s, true);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                ui.set_force_clean_status_text(format!("打开程序选择框失败：{err}").into());
+            }
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_force_clean_preview_only_requested(move |path: SharedString| {
+        let ui = weak.unwrap();
+        spawn_force_clean_inspect(&ui, path.to_string(), true);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_force_clean_start_scan_requested(move |path: SharedString| {
+        let ui = weak.unwrap();
+        spawn_force_clean_inspect(&ui, path.to_string(), false);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_force_clean_locate_existing_app_requested(move || {
+        let ui = weak.unwrap();
+        let instr = with_state(|st| {
+            let mut guard = st
+                .force_clean_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let instr = guard.located_locate_instruction();
+            let snap = guard.close();
+            apply_force_clean_snapshot(&ui, &snap);
+            instr
+        });
+        if let Some(instr) = instr {
+            apply_ui_locate_instruction(&ui, instr);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_force_clean_toggle_item_requested(move |id: SharedString| {
+        let ui = weak.unwrap();
+        let show_low = ui.get_force_clean_show_low_confidence();
+        update_force_clean_in_memory(&ui, move |ctrl| {
+            ctrl.set_show_low_confidence(show_low);
+            ctrl.toggle_item(id.as_str())
+        });
+    });
+
+    let weak = ui.as_weak();
+    ui.on_force_clean_select_group_requested(move |group_idx, checked| {
+        let ui = weak.unwrap();
+        let show_low = ui.get_force_clean_show_low_confidence();
+        update_force_clean_in_memory(&ui, move |ctrl| {
+            ctrl.set_show_low_confidence(show_low);
+            ctrl.select_group(group_idx, checked)
+        });
+    });
+
+    let weak = ui.as_weak();
+    ui.on_force_clean_delete_mode_changed(move |use_recycle_bin| {
+        let ui = weak.unwrap();
+        let show_low = ui.get_force_clean_show_low_confidence();
+        update_force_clean_in_memory(&ui, move |ctrl| {
+            ctrl.set_show_low_confidence(show_low);
+            ctrl.set_use_recycle_bin(use_recycle_bin)
+        });
+    });
+
+    let weak = ui.as_weak();
+    ui.on_force_clean_confirm_cleanup_requested(move || {
+        let ui = weak.unwrap();
+        spawn_force_clean_cleanup(&ui);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_force_clean_open_undo_center_requested(move || {
+        let ui = weak.unwrap();
+        let tx_id = with_state(|st| {
+            let mut guard = st
+                .force_clean_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let tx = guard.active_tx_id().to_owned();
+            let snap = guard.close();
+            apply_force_clean_snapshot(&ui, &snap);
+            tx
+        });
+        ui.set_undo_drawer_visible(true);
+        let select = (!tx_id.trim().is_empty()).then_some(tx_id);
+        spawn_undo_refresh_with_select(&ui, false, select);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_force_clean_close_requested(move || {
+        let ui = weak.unwrap();
+        update_force_clean_in_memory(&ui, |ctrl| ctrl.close());
+    });
+
+    ui.show()?;
+    let drop_weak = ui.as_weak();
+    match drag_drop::install_drop_files_on_current_thread(move |paths| {
+        let w = drop_weak.clone();
+        let _ = w.upgrade_in_event_loop(move |ui| {
+            let apps = with_state(|st| st.apps.clone());
+            if let Some(action) = drag_drop::dispatch_dropped_paths(&paths, &apps) {
+                apply_drop_locate_action(&ui, action);
+            }
+        });
+    }) {
+        Ok(reg) => {
+            if cfg!(debug_assertions) {
+                eprintln!(
+                    "[drag_drop] 已挂载 WM_DROPFILES (hwnd=0x{:x}, active={})",
+                    reg.hwnd_raw(),
+                    reg.is_active()
+                );
+            }
+            with_state(|st| {
+                st.drop_target_reg = Some(reg);
+            });
+        }
+        Err(err) => {
+            eprintln!("[drag_drop] 挂载 WM_DROPFILES 失败：{err}");
+        }
+    }
 
     start_scan(&ui);
     spawn_undo_refresh(&ui, true);

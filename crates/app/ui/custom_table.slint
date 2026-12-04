@@ -454,7 +454,7 @@ export component AppTable inherits Rectangle {
         root.sort-requested(col, root.sort-ascending);
     }
 
-    function select-row(idx: int) {
+    public function select-row(idx: int) {
         if (root.rows.length <= 0) {
             return;
         }

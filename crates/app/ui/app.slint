@@ -5,6 +5,7 @@ import { CleanupFailedRowUi, LeftoverDialog, LeftoverRowUi } from "./leftover_di
 import { BatchLeftoverGroupUi, BatchQueueDialog, BatchQueueItemUi } from "./batch_queue_dialog.slint";
 import { SettingsDrawer } from "./settings_drawer.slint";
 import { UndoDrawer, UndoItemRowUi, UndoTxRowUi } from "./undo_drawer.slint";
+import { ForceCleanDialog, ForceCleanPreviewUi } from "./force_clean_dialog.slint";
 
 export {
     AppRowUi,
@@ -251,11 +252,16 @@ export component AppWindow inherits Window {
         Palette.color-scheme = use-dark ? ColorScheme.dark : ColorScheme.light;
     }
 
+    public function select-visible-row(idx: int) {
+        app-table.select-row(idx);
+    }
+
     // ---- Rust -> UI ----
     in property <[AppRowUi]> rows;
     in property <string> status-text: "正在读取已安装程序…";
     in property <bool> busy: true;
     in property <int> checked-count: 0;
+    in-out property <string> search-text: "";
     in-out property <int> current-row: -1;
     in-out property <int> current-sort-column: -1;
     in-out property <bool> current-sort-ascending: true;
@@ -399,6 +405,49 @@ export component AppWindow inherits Window {
     in property <string> batch-total-selected-size-text: "0 B";
     in property <int> batch-selected-apps-for-cleanup: 0;
 
+    // ---- 按文件夹 / .exe 强制清理（P2-3 ForceCleanDialog） ----
+    in-out property <bool> force-clean-open: false;
+    in-out property <string> force-clean-target-path: "";
+    in-out property <bool> force-clean-from-drop-not-found: false;
+    in-out property <string> force-clean-drop-guidance: "未在已安装列表中找到，是否按此路径强制清理？";
+    in property <bool> force-clean-analyzing: false;
+    in property <bool> force-clean-cleaning: false;
+    in property <string> force-clean-status-text: "请选择或输入待清理的文件夹或 .exe 路径。";
+    in property <bool> force-clean-precheck-blocked: false;
+    in property <string> force-clean-blocked-kind: "";
+    in property <string> force-clean-blocked-reason: "";
+    in property <string> force-clean-conflicting-apps: "";
+    in property <bool> force-clean-has-located-match: false;
+    in property <string> force-clean-located-app-name: "";
+    in property <string> force-clean-located-app-detail: "";
+    in property <ForceCleanPreviewUi> force-clean-preview: {
+        has-preview: false,
+        app-name: "",
+        publisher: "",
+        version: "",
+        file-description: "",
+        main-exe: "",
+        target-dir: "",
+        resolved-target: "",
+        shortcut-path: "",
+        inferred-terms: "",
+        pe-source-note: "",
+    };
+    in property <bool> force-clean-has-scan-result: false;
+    in property <[LeftoverRowUi]> force-clean-rows;
+    in property <int> force-clean-high-count: 0;
+    in property <int> force-clean-personal-count: 0;
+    in property <int> force-clean-medium-count: 0;
+    in property <int> force-clean-low-count: 0;
+    in property <int> force-clean-blocked-count: 0;
+    in property <int> force-clean-selected-count: 0;
+    in property <string> force-clean-selected-size-text: "0 B";
+    in-out property <bool> force-clean-use-recycle-bin: false;
+    in-out property <bool> force-clean-show-low-confidence: false;
+    in property <bool> force-clean-has-cleanup-result: false;
+    in property <string> force-clean-cleanup-summary: "";
+    in property <string> force-clean-tx-id: "";
+
     // ---- UI -> Rust ----
     callback search-changed(string);
     callback sort-column(int, bool);
@@ -427,7 +476,21 @@ export component AppWindow inherits Window {
     callback leftover-open-undo-center();
     callback leftover-open-log-location();
     callback broken-uninstaller-force-scan();
+    callback broken-uninstaller-open-force-clean();
     callback broken-uninstaller-cancel();
+    callback force-clean-open-requested();
+    callback force-clean-target-path-changed(string);
+    callback force-clean-browse-folder-requested();
+    callback force-clean-browse-exe-requested();
+    callback force-clean-preview-only-requested(string);
+    callback force-clean-start-scan-requested(string);
+    callback force-clean-locate-existing-app-requested();
+    callback force-clean-toggle-item-requested(string);
+    callback force-clean-select-group-requested(int, bool);
+    callback force-clean-delete-mode-changed(bool);
+    callback force-clean-confirm-cleanup-requested();
+    callback force-clean-open-undo-center-requested();
+    callback force-clean-close-requested();
     callback incomplete-uninstall-continue-scan();
     callback incomplete-uninstall-skip-scan();
     callback request-remove-broken(int);
@@ -485,6 +548,7 @@ export component AppWindow inherits Window {
 
             LineEdit {
                 horizontal-stretch: 1;
+                text <=> root.search-text;
                 placeholder-text: "搜索 名称 / 发布者 / 包 ID …";
                 edited(text) => {
                     root.ctx-menu-visible = false;
@@ -526,6 +590,15 @@ export component AppWindow inherits Window {
                 clicked => {
                     root.ctx-menu-visible = false;
                     root.uninstall-clicked(root.current-row);
+                }
+            }
+
+            Button {
+                text: "强制清理…";
+                enabled: !root.busy;
+                clicked => {
+                    root.ctx-menu-visible = false;
+                    root.force-clean-open-requested();
                 }
             }
 
@@ -793,7 +866,7 @@ export component AppWindow inherits Window {
             vertical-stretch: 1;
             spacing: 8px;
 
-            AppTable {
+            app-table := AppTable {
                 horizontal-stretch: 1;
                 rows: root.rows;
                 current-row <=> root.current-row;
@@ -1352,6 +1425,13 @@ export component AppWindow inherits Window {
                     spacing: 8px;
                     alignment: end;
 
+                    if root.broken-uninstaller-install-location != "" : Button {
+                        text: "按安装目录强制清理";
+                        clicked => {
+                            root.broken-uninstaller-open-force-clean();
+                        }
+                    }
+
                     Button {
                         text: "强制清理（扫描残留）";
                         clicked => {
@@ -1770,6 +1850,78 @@ export component AppWindow inherits Window {
         }
         copy-data-dir-requested(txt) => {
             root.copy-text(txt);
+        }
+    }
+
+    // 按文件夹 / .exe 强制清理对话框
+    ForceCleanDialog {
+        width: 100%;
+        height: 100%;
+        dialog-open <=> root.force-clean-open;
+        target-path-input <=> root.force-clean-target-path;
+        from-drop-not-found <=> root.force-clean-from-drop-not-found;
+        drop-guidance-text <=> root.force-clean-drop-guidance;
+        is-analyzing: root.force-clean-analyzing;
+        is-cleaning: root.force-clean-cleaning;
+        status-text: root.force-clean-status-text;
+        precheck-blocked: root.force-clean-precheck-blocked;
+        blocked-kind-label: root.force-clean-blocked-kind;
+        blocked-reason: root.force-clean-blocked-reason;
+        conflicting-apps-text: root.force-clean-conflicting-apps;
+        has-located-match: root.force-clean-has-located-match;
+        located-app-name: root.force-clean-located-app-name;
+        located-app-detail: root.force-clean-located-app-detail;
+        preview: root.force-clean-preview;
+        has-scan-result: root.force-clean-has-scan-result;
+        leftover-rows: root.force-clean-rows;
+        high-count: root.force-clean-high-count;
+        personal-count: root.force-clean-personal-count;
+        medium-count: root.force-clean-medium-count;
+        low-count: root.force-clean-low-count;
+        blocked-count: root.force-clean-blocked-count;
+        selected-count: root.force-clean-selected-count;
+        selected-size-text: root.force-clean-selected-size-text;
+        use-recycle-bin <=> root.force-clean-use-recycle-bin;
+        show-low-confidence <=> root.force-clean-show-low-confidence;
+        has-cleanup-result: root.force-clean-has-cleanup-result;
+        cleanup-summary-text: root.force-clean-cleanup-summary;
+        tx-id: root.force-clean-tx-id;
+
+        target-path-changed(path) => {
+            root.force-clean-target-path-changed(path);
+        }
+        browse-folder-requested => {
+            root.force-clean-browse-folder-requested();
+        }
+        browse-exe-requested => {
+            root.force-clean-browse-exe-requested();
+        }
+        preview-only-requested(path) => {
+            root.force-clean-preview-only-requested(path);
+        }
+        start-scan-requested(path) => {
+            root.force-clean-start-scan-requested(path);
+        }
+        locate-existing-app-requested => {
+            root.force-clean-locate-existing-app-requested();
+        }
+        toggle-item-requested(id) => {
+            root.force-clean-toggle-item-requested(id);
+        }
+        select-group-requested(idx, checked) => {
+            root.force-clean-select-group-requested(idx, checked);
+        }
+        delete-mode-changed(use-rb) => {
+            root.force-clean-delete-mode-changed(use-rb);
+        }
+        confirm-cleanup-requested => {
+            root.force-clean-confirm-cleanup-requested();
+        }
+        open-undo-center-requested => {
+            root.force-clean-open-undo-center-requested();
+        }
+        close-requested => {
+            root.force-clean-close-requested();
         }
     }
 }
