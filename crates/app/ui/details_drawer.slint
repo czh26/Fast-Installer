@@ -14,6 +14,12 @@ export struct AppDetailUi {
     date-inferred: bool,
     scope-text: string,
     category-text: string,
+    source-text: string,
+    package-id: string,
+    signature-status: string,
+    signature-signer: string,
+    signature-alert: bool,
+    last-used-date: string,
     registry-path: string,
     install-location: string,
     install-location-exists: bool,
@@ -316,11 +322,15 @@ export component DetailsDrawer inherits Rectangle {
                                 }
 
                                 Text {
-                                    text: root.detail.category-text + (root.detail.scope-text != "" ? (" · " + root.detail.scope-text) : "");
+                                    text: root.detail.category-text
+                                        + (root.detail.source-text != "" ? (" · " + root.detail.source-text) : "")
+                                        + (root.detail.scope-text != "" ? (" · " + root.detail.scope-text) : "");
                                     font-size: 11px;
                                     color: root.detail.is-broken
                                         ? (root.dark ? #FCA5A5 : #B91C1C)
-                                        : (root.dark ? #9CA3AF : #6B7280);
+                                        : (root.detail.signature-alert
+                                            ? (root.dark ? #FBBF24 : #B45309)
+                                            : (root.dark ? #9CA3AF : #6B7280));
                                     wrap: word-wrap;
                                 }
                             }
@@ -476,6 +486,34 @@ export component DetailsDrawer inherits Rectangle {
                         note: root.detail.install-date != ""
                             ? (root.detail.date-inferred ? "日期来源：由注册表键最后写入时间推断" : "日期来源：注册表 InstallDate 精确记录")
                             : "";
+                        copy-clicked(t) => { root.copy-text(t); }
+                    }
+
+                    DetailFieldRow {
+                        label: "来源与徽章 (Source)";
+                        value: root.detail.source-text;
+                        copy-clicked(t) => { root.copy-text(t); }
+                    }
+
+                    DetailFieldRow {
+                        label: "包 ID (PackageId)";
+                        value: root.detail.package-id;
+                        monospace: true;
+                        copy-clicked(t) => { root.copy-text(t); }
+                    }
+
+                    DetailFieldRow {
+                        label: "数字签名 (WinTrust)";
+                        value: root.detail.signature-status;
+                        note: root.detail.signature-signer != ""
+                            ? ("签署者：" + root.detail.signature-signer)
+                            : (root.detail.signature-alert ? "未通过本地数字签名校验或未签名" : "");
+                        copy-clicked(t) => { root.copy-text(t); }
+                    }
+
+                    DetailFieldRow {
+                        label: "最近使用 (LastUsed)";
+                        value: root.detail.last-used-date;
                         copy-clicked(t) => { root.copy-text(t); }
                     }
 

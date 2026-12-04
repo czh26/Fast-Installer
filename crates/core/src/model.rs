@@ -66,6 +66,80 @@ bitflags! {
     }
 }
 
+/// 应用程序数据来源类型。
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
+pub enum SourceKind {
+    /// Windows 注册表卸载项（Win32 / MSI）。
+    #[default]
+    Registry,
+    /// Windows 应用商店 / UWP / MSIX 应用包。
+    Uwp,
+    /// Scoop 命令行包管理器安装的应用。
+    Scoop,
+    /// Winget 包管理器关联的条目。
+    Winget,
+    /// Chocolatey 包管理器安装的应用。
+    Chocolatey,
+    /// 独立绿色便携软件。
+    Portable,
+}
+
+impl SourceKind {
+    /// 返回用于界面和日志展示的简体中文来源名称。
+    pub fn label(self) -> &'static str {
+        match self {
+            SourceKind::Registry => "注册表",
+            SourceKind::Uwp => "Windows 商店",
+            SourceKind::Scoop => "Scoop",
+            SourceKind::Winget => "Winget",
+            SourceKind::Chocolatey => "Chocolatey",
+            SourceKind::Portable => "绿色便携",
+        }
+    }
+}
+
+impl fmt::Display for SourceKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// 可执行文件或安装包的数字签名验证状态。
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
+pub enum SignatureStatus {
+    /// 尚未校验或无法定位到可校验的主可执行文件。
+    #[default]
+    Unknown,
+    /// 通过本地 WinVerifyTrust 数字签名校验（受信任证书链有效）。
+    Valid,
+    /// 目标可执行文件未包含数字签名。
+    Unsigned,
+    /// 包含数字签名但校验失败（签名篡改、证书吊销或不受信任）。
+    Invalid,
+}
+
+impl SignatureStatus {
+    /// 返回用于界面和日志展示的简体中文签名状态名称。
+    pub fn label(self) -> &'static str {
+        match self {
+            SignatureStatus::Unknown => "未知 / 未校验",
+            SignatureStatus::Valid => "有效签名",
+            SignatureStatus::Unsigned => "无签名",
+            SignatureStatus::Invalid => "签名无效",
+        }
+    }
+}
+
+impl fmt::Display for SignatureStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 /// 应用程序分类（对应界面分类标签页）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AppCategory {
@@ -77,12 +151,16 @@ pub enum AppCategory {
     HiddenAndUpdates,
     /// 卸载程序已失效的僵尸条目。
     Broken,
+    /// Windows 商店 / UWP / MSIX 应用。
+    Store,
+    /// 绿色便携软件（含未匹配主源的独立 Scoop / Chocolatey 包）。
+    Portable,
 }
 
 /// 一个已安装程序条目。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledApp {
-    /// 注册表子键名（MSI 程序通常是 `{GUID}`）。
+    /// 注册表子键名（MSI 程序通常是 `{GUID}`；UWP 为 `PackageFullName`）。
     pub key_name: String,
     /// 注册表作用域与架构视图。
     pub scope: Option<Scope>,
@@ -100,7 +178,7 @@ pub struct InstalledApp {
     pub install_date_inferred: bool,
     /// 安装目录（`InstallLocation`）。
     pub install_location: String,
-    /// 图标路径（`DisplayIcon`）。
+    /// 图标路径（`DisplayIcon` 或 UWP Logo 路径）。
     pub display_icon: String,
     /// 估算大小（来自 `EstimatedSize`，单位 KB；后续可后台精确计算）。
     pub size_kb: u64,
@@ -120,8 +198,22 @@ pub struct InstalledApp {
     pub comments: String,
     /// 是否为 MSI 安装包（`WindowsInstaller == 1`）。
     pub is_msi: bool,
-    /// 注册表属性标志位。
+    /// 注册表或包属性标志位。
     pub flags: AppFlags,
+    /// 程序的主要来源类型（主源为注册表或 UWP，独立包管理器为 Scoop / Chocolatey / Portable）。
+    pub source_kind: SourceKind,
+    /// 来源标签徽章集合（例如 `["winget"]`、`["scoop"]`、`["商店"]`）。
+    pub source_badges: Vec<String>,
+    /// 包管理器或商店包唯一标识符（如 UWP `PackageFullName`、Scoop 应用名、Winget Id、Choco Id）。
+    pub package_id: String,
+    /// 主程序数字签名验证状态。
+    pub signature_status: SignatureStatus,
+    /// 主程序数字签名签署者名称（可选，未校验或无签名时为空）。
+    pub signature_signer: String,
+    /// 最近使用日期（本地时区 `YYYY-MM-DD`，未知为空）。
+    pub last_used_date: String,
+    /// 最近使用时间（Unix 秒时间戳，供「半年未用」筛选）。
+    pub last_used_timestamp: Option<u64>,
 }
 
 impl InstalledApp {
@@ -145,12 +237,15 @@ impl InstalledApp {
     /// 1. `NO_DISPLAY_NAME`（或 `name` 为空）或 `UPDATE_OR_HOTFIX` → [`AppCategory::HiddenAndUpdates`]
     ///    （无名称占位键与系统更新/子补丁即使同时带有 `SYSTEM_COMPONENT` 或 `BROKEN_UNINSTALLER` 也归入隐藏与更新）；
     /// 2. `SYSTEM_COMPONENT` → [`AppCategory::SystemComponents`]
-    ///    （具名系统组件即使缺少卸载命令或卸载器失效也保留在系统组件中，避免误归为普通失效软件）；
-    /// 3. `BROKEN_UNINSTALLER` → [`AppCategory::Broken`]
+    ///    （包括系统签名的 UWP 包与 Win32 系统组件，即使缺少卸载命令或卸载器失效也保留在系统组件中）；
+    /// 3. `source_kind == SourceKind::Uwp` → [`AppCategory::Store`]
+    ///    （非系统签名的普通 Windows 商店 / UWP / MSIX 应用）；
+    /// 4. `source_kind` 为 `Scoop` / `Chocolatey` / `Portable` → [`AppCategory::Portable`]
+    ///    （独立绿色便携软件；若已归并到 Win32 注册表主源条目，则 `source_kind` 保持 `Registry` 仅附加徽章，保留原分类）；
+    /// 5. `BROKEN_UNINSTALLER` → [`AppCategory::Broken`]
     ///    （非系统组件/更新的常规条目，存在卸载命令但主程序路径不存在）；
-    /// 4. 无任何卸载命令（`uninstall_string` 与 `quiet_uninstall_string` 均为空）→ [`AppCategory::HiddenAndUpdates`]
-    ///    （注：若设置了 `NoRemove = 1` 但仍提供了有效 `UninstallString`，例如 Microsoft Edge，仍归为 [`AppCategory::Apps`]，与原有行为一致）；
-    /// 5. 其余正常可展示软件 → [`AppCategory::Apps`]。
+    /// 6. 无任何卸载命令（`uninstall_string` 与 `quiet_uninstall_string` 均为空）→ [`AppCategory::HiddenAndUpdates`]；
+    /// 7. 其余正常可展示软件 → [`AppCategory::Apps`]。
     pub fn category(&self) -> AppCategory {
         if self
             .flags
@@ -161,6 +256,13 @@ impl InstalledApp {
         }
         if self.flags.contains(AppFlags::SYSTEM_COMPONENT) {
             return AppCategory::SystemComponents;
+        }
+        match self.source_kind {
+            SourceKind::Uwp => return AppCategory::Store,
+            SourceKind::Scoop | SourceKind::Chocolatey | SourceKind::Portable => {
+                return AppCategory::Portable;
+            }
+            SourceKind::Registry | SourceKind::Winget => {}
         }
         if self.flags.contains(AppFlags::BROKEN_UNINSTALLER) {
             return AppCategory::Broken;
@@ -539,6 +641,51 @@ mod tests {
         let mut broken = base_app();
         broken.flags |= AppFlags::BROKEN_UNINSTALLER;
         assert_eq!(broken.category(), AppCategory::Broken);
+
+        // 6. 普通 UWP/商店应用 -> Store；系统签名 UWP -> SystemComponents
+        let uwp_store = InstalledApp {
+            key_name: "Contoso.App_1.0.0.0_x64__8wekyb3d8bbwe".into(),
+            name: "Contoso Store App".into(),
+            source_kind: SourceKind::Uwp,
+            package_id: "Contoso.App_1.0.0.0_x64__8wekyb3d8bbwe".into(),
+            source_badges: vec!["商店".into()],
+            ..Default::default()
+        };
+        assert_eq!(uwp_store.category(), AppCategory::Store);
+
+        let uwp_system = InstalledApp {
+            flags: AppFlags::SYSTEM_COMPONENT | AppFlags::NO_REMOVE,
+            ..uwp_store.clone()
+        };
+        assert_eq!(uwp_system.category(), AppCategory::SystemComponents);
+
+        // 7. 独立 Scoop / Chocolatey / Portable -> Portable；归并到主源 Registry 的保持原分类
+        let scoop_app = InstalledApp {
+            key_name: "scoop:ripgrep".into(),
+            name: "ripgrep".into(),
+            source_kind: SourceKind::Scoop,
+            package_id: "ripgrep".into(),
+            source_badges: vec!["scoop".into()],
+            ..Default::default()
+        };
+        assert_eq!(scoop_app.category(), AppCategory::Portable);
+
+        let choco_app = InstalledApp {
+            key_name: "choco:7zip.portable".into(),
+            name: "7-Zip Portable".into(),
+            source_kind: SourceKind::Chocolatey,
+            package_id: "7zip.portable".into(),
+            source_badges: vec!["choco".into()],
+            ..Default::default()
+        };
+        assert_eq!(choco_app.category(), AppCategory::Portable);
+
+        let merged_registry_app = InstalledApp {
+            source_badges: vec!["winget".into(), "scoop".into()],
+            package_id: "Demo.App".into(),
+            ..base_app()
+        };
+        assert_eq!(merged_registry_app.category(), AppCategory::Apps);
     }
 
     #[test]

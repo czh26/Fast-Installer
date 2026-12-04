@@ -204,9 +204,9 @@ component ContextMenuItem inherits Rectangle {
 
 export component AppWindow inherits Window {
     title: "Fast Uninstaller";
-    preferred-width: 1200px;
-    preferred-height: 720px;
-    min-width: 680px;
+    preferred-width: 1280px;
+    preferred-height: 740px;
+    min-width: 760px;
     min-height: 440px;
 
     private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
@@ -224,6 +224,8 @@ export component AppWindow inherits Window {
     in-out property <int> active-category: 0;
     in property <int> count-apps: 0;
     in property <int> count-system: 0;
+    in property <int> count-store: 0;
+    in property <int> count-portable: 0;
     in property <int> count-hidden: 0;
     in property <int> count-broken: 0;
 
@@ -231,6 +233,8 @@ export component AppWindow inherits Window {
     in-out property <bool> filter-recent-7d: false;
     in-out property <bool> filter-gt-1gb: false;
     in-out property <bool> filter-broken: false;
+    in-out property <bool> filter-unused-180d: false;
+    in-out property <bool> filter-unsigned: false;
 
     // ---- 右侧可折叠详情抽屉 ----
     in-out property <bool> drawer-open: true;
@@ -279,7 +283,7 @@ export component AppWindow inherits Window {
     callback search-changed(string);
     callback sort-column(int, bool);
     callback category-changed(int);
-    callback filter-changed(bool, bool, bool);
+    callback filter-changed(bool, bool, bool, bool, bool);
     callback uninstall-clicked(int);
     callback uninstall-app-requested(int);
     callback refresh-clicked();
@@ -314,7 +318,7 @@ export component AppWindow inherits Window {
 
             LineEdit {
                 horizontal-stretch: 1;
-                placeholder-text: "搜索 名称 / 发布者 …";
+                placeholder-text: "搜索 名称 / 发布者 / 包 ID …";
                 edited(text) => {
                     root.ctx-menu-visible = false;
                     root.search-changed(text);
@@ -362,7 +366,7 @@ export component AppWindow inherits Window {
             }
         }
 
-        // 2. 顶部 4 个分类标签页（计数之和严格等于总扫描条目数）
+        // 2. 顶部 6 个分类标签页（计数之和严格等于总扫描条目数）
         HorizontalLayout {
             spacing: 6px;
             alignment: start;
@@ -390,8 +394,8 @@ export component AppWindow inherits Window {
             }
 
             CategoryTab {
-                label: "隐藏与更新";
-                count: root.count-hidden;
+                label: "Windows 商店";
+                count: root.count-store;
                 active: root.active-category == 2;
                 clicked => {
                     root.ctx-menu-visible = false;
@@ -401,14 +405,36 @@ export component AppWindow inherits Window {
             }
 
             CategoryTab {
-                label: "失效条目";
-                count: root.count-broken;
+                label: "绿色便携";
+                count: root.count-portable;
                 active: root.active-category == 3;
-                alert-accent: true;
                 clicked => {
                     root.ctx-menu-visible = false;
                     root.active-category = 3;
                     root.category-changed(3);
+                }
+            }
+
+            CategoryTab {
+                label: "隐藏与更新";
+                count: root.count-hidden;
+                active: root.active-category == 4;
+                clicked => {
+                    root.ctx-menu-visible = false;
+                    root.active-category = 4;
+                    root.category-changed(4);
+                }
+            }
+
+            CategoryTab {
+                label: "失效条目";
+                count: root.count-broken;
+                active: root.active-category == 5;
+                alert-accent: true;
+                clicked => {
+                    root.ctx-menu-visible = false;
+                    root.active-category = 5;
+                    root.category-changed(5);
                 }
             }
         }
@@ -431,7 +457,7 @@ export component AppWindow inherits Window {
                 toggled => {
                     root.ctx-menu-visible = false;
                     root.filter-recent-7d = !root.filter-recent-7d;
-                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken);
+                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned);
                 }
             }
 
@@ -441,7 +467,7 @@ export component AppWindow inherits Window {
                 toggled => {
                     root.ctx-menu-visible = false;
                     root.filter-gt-1gb = !root.filter-gt-1gb;
-                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken);
+                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned);
                 }
             }
 
@@ -451,20 +477,30 @@ export component AppWindow inherits Window {
                 toggled => {
                     root.ctx-menu-visible = false;
                     root.filter-broken = !root.filter-broken;
-                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken);
+                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned);
                 }
             }
 
+            // 策略：仅针对明确具有最近使用时间戳且距今 > 180 天的条目生效，避免尚未采集成熟的条目被误筛
             FilterPill {
                 label: "半年未用";
-                enabled-pill: false;
-                disabled-tip: "将在 P2 接入最近使用时间列后启用";
+                checked: root.filter-unused-180d;
+                toggled => {
+                    root.ctx-menu-visible = false;
+                    root.filter-unused-180d = !root.filter-unused-180d;
+                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned);
+                }
             }
 
+            // 策略：仅针对 WinTrust 已完成校验且结果为无签名或签名无效的条目生效（Unknown 不计入）
             FilterPill {
                 label: "无有效签名";
-                enabled-pill: false;
-                disabled-tip: "将在 P2 接入数字签名校验后启用";
+                checked: root.filter-unsigned;
+                toggled => {
+                    root.ctx-menu-visible = false;
+                    root.filter-unsigned = !root.filter-unsigned;
+                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned);
+                }
             }
 
             FilterPill {
@@ -473,7 +509,7 @@ export component AppWindow inherits Window {
                 disabled-tip: "将在 P3 接入 Install & Trace 后启用";
             }
 
-            if root.filter-recent-7d || root.filter-gt-1gb || root.filter-broken : Rectangle {
+            if root.filter-recent-7d || root.filter-gt-1gb || root.filter-broken || root.filter-unused-180d || root.filter-unsigned : Rectangle {
                 height: 24px;
                 border-radius: 12px;
                 background: clear-touch.has-hover
@@ -487,7 +523,9 @@ export component AppWindow inherits Window {
                         root.filter-recent-7d = false;
                         root.filter-gt-1gb = false;
                         root.filter-broken = false;
-                        root.filter-changed(false, false, false);
+                        root.filter-unused-180d = false;
+                        root.filter-unsigned = false;
+                        root.filter-changed(false, false, false, false, false);
                     }
                 }
 

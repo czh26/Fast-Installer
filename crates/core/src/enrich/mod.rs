@@ -1,17 +1,28 @@
-//! 后台富化引擎（图标提取与目录真实体积计算，与 UI 无关）。
+//! 后台富化引擎（图标提取、目录真实体积计算、WinTrust 数字签名与最近使用时间，与 UI 无关）。
 //!
-//! - [`icons`]：解析 `DisplayIcon` / 推导回退程序路径，并提取 32bpp RGBA 图标像素
+//! - [`icons`]：解析 `DisplayIcon` / MSIX Logo / 回退程序路径，并提取 32bpp RGBA 图标像素
 //! - [`dir_size`]：低 I/O 优先级并行目录真实占用体积计算（含系统目录保护、重解析点跳过与云占位符过滤）
+//! - [`wintrust`]：本地离线 `WinVerifyTrust` 数字签名校验（支持嵌入签名与系统目录签名）
+//! - [`last_used`]：解析 `UserAssist`（ROT13 + 72 字节 `FILETIME`）与 `Prefetch` `.pf` 最近使用时间
 
 pub mod dir_size;
 pub mod icons;
+pub mod last_used;
+pub mod wintrust;
 
 use thiserror::Error;
 
 pub use dir_size::{compute_dir_size_bytes, is_protected_dir_for_size};
 pub use icons::{
     IconSource, extract_icon_rgba, parse_display_icon, resolve_app_icon_source,
-    resolve_icon_file_path,
+    resolve_icon_file_path, resolve_msix_logo_path,
+};
+pub use last_used::{
+    HALF_YEAR_UNUSED_DAYS, LastUsedIndex, UserAssistRecord, collect_last_used_index,
+    is_unused_over_days, parse_prefetch_exe_name, parse_userassist_record, rot13_decode,
+};
+pub use wintrust::{
+    SignatureCheckResult, resolve_signature_target_exe, verify_app_signature, verify_file_signature,
 };
 
 /// 后台富化模块统一错误类型。
