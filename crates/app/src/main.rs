@@ -42,15 +42,17 @@ use uninstaller_core::{
     FailedCleanupItem, HALF_YEAR_UNUSED_DAYS, InstalledApp, LeftoverItem, LeftoverKind,
     LeftoverLocation, LeftoverSession, Locker, LockerAppType, LogEntry, LogOutcome, LogStep,
     MftPortableSettings, QuarantineError, ReportMetadata, RunOptions, SafetyGroup, ScanContext,
-    Scope, SearchIndex, SignatureStatus, SourceKind, UninstallError, UninstallPreflight,
-    UninstallerStepDisposition, WorkflowError, build_report_entries_with_kinds,
-    check_broken_entry_eligible, collect_report_icons, collect_report_installer_kinds,
-    create_restore_point_async, current_operation_log_path, data_dir, default_log_dir,
+    Scope, SearchIndex, ShellMenuActiveMode, SignatureStatus, SourceKind, UninstallError,
+    UninstallPreflight, UninstallerStepDisposition, Win11ContextMenuOptions, WorkflowError,
+    build_report_entries_with_kinds, check_broken_entry_eligible, collect_report_icons,
+    collect_report_installer_kinds, create_restore_point_async, current_operation_log_path,
+    data_dir, default_log_dir, disable_win11_context_menu, enable_win11_context_menu_with_fallback,
     execute_checked_cleanup, find_lockers, format_bytes_human, global_logger, is_portable_mode,
     is_unused_over_days, normalize_for_compare, open_in_regedit, prepare_uninstall,
-    remove_broken_entry, run_uninstaller_and_assess, scan_leftovers, scan_portable_apps,
-    scan_primary_sources, schedule_reboot_deletes_for_tx, search_mft_leftovers_via_worker_or_local,
-    shutdown_lockers, uninstall_uwp_package_with_progress, write_report_to_file,
+    query_win11_context_menu_status, remove_broken_entry, run_uninstaller_and_assess,
+    scan_leftovers, scan_portable_apps, scan_primary_sources, schedule_reboot_deletes_for_tx,
+    search_mft_leftovers_via_worker_or_local, shutdown_lockers,
+    uninstall_uwp_package_with_progress, write_report_to_file,
 };
 use windows::Win32::Foundation::ERROR_CANCELLED;
 use windows::Win32::System::Com::{
@@ -3660,6 +3662,30 @@ fn sync_mft_settings_to_ui(ui: &AppWindow, mft: &MftPortableSettings) {
     );
 }
 
+fn win11_menu_mode_label(mode: ShellMenuActiveMode) -> &'static str {
+    match mode {
+        ShellMenuActiveMode::Win11SparsePackage => "Win11 原生一级菜单（Sparse Package）",
+        ShellMenuActiveMode::ClassicHkcuFallback => "经典 HKCU 静态右键菜单（兼容回退）",
+        ShellMenuActiveMode::DryRunPlannedSparse => "演练模式（计划使用 Sparse Package）",
+        ShellMenuActiveMode::Disabled => "未启用",
+    }
+}
+
+fn sync_win11_menu_status_to_ui(ui: &AppWindow) {
+    if let Ok(exe) = std::env::current_exe() {
+        let status = query_win11_context_menu_status(&Win11ContextMenuOptions::for_exe(exe));
+        ui.set_settings_unlock_menu_enabled(status.classic_status.is_fully_registered());
+        ui.set_settings_win11_shell_menu_enabled(status.is_any_menu_enabled());
+        ui.set_settings_win11_shell_menu_mode_text(
+            win11_menu_mode_label(status.active_mode()).into(),
+        );
+    } else {
+        ui.set_settings_unlock_menu_enabled(unlock_ui::is_explorer_context_menu_enabled());
+        ui.set_settings_win11_shell_menu_enabled(false);
+        ui.set_settings_win11_shell_menu_mode_text("无法读取程序路径".into());
+    }
+}
+
 fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_settings_title_text(i18n::settings_drawer_title(settings.language).into());
     ui.set_settings_theme_index(settings.theme.to_index());
@@ -5057,7 +5083,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_settings_log_dir_text(default_log_dir().display().to_string().into());
         sync_settings_to_ui(&ui, &settings);
         sync_mft_settings_to_ui(&ui, &mft_settings);
-        ui.set_settings_unlock_menu_enabled(unlock_ui::is_explorer_context_menu_enabled());
+        sync_win11_menu_status_to_ui(&ui);
         ui.set_settings_tray_monitor_enabled(
             settings.startup_tray_monitor && uninstaller_core::is_tray_monitor_autostart_enabled(),
         );
@@ -5199,7 +5225,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui = weak.unwrap();
         match unlock_ui::set_explorer_context_menu_enabled(enabled) {
             Ok(status) => {
-                ui.set_settings_unlock_menu_enabled(status.is_fully_registered());
+                sync_win11_menu_status_to_ui(&ui);
                 let msg = if status.is_fully_registered() {
                     "已将「解除文件占用」添加到当前用户 Explorer 右键菜单（无需管理员权限）"
                 } else {
@@ -5209,13 +5235,48 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_status_text(msg.into());
             }
             Err(err) => {
-                let actual = unlock_ui::is_explorer_context_menu_enabled();
-                ui.set_settings_unlock_menu_enabled(actual);
+                sync_win11_menu_status_to_ui(&ui);
                 let msg = format!("更新 Explorer 右键菜单失败：{err}");
                 ui.set_settings_status_message(msg.clone().into());
                 ui.set_status_text(msg.into());
             }
         }
+    });
+
+    // Win11 新版一级右键菜单（Sparse Package，不可用或无证书时自动回退 P3-2 经典 HKCU 菜单）
+    let weak = ui.as_weak();
+    ui.on_settings_toggle_win11_shell_menu(move |enabled| {
+        let ui = weak.unwrap();
+        ui.set_settings_status_message(
+            if enabled {
+                "正在注册 Win11 新版右键菜单（必要时自动回退经典 HKCU 菜单）…"
+            } else {
+                "正在卸载 Win11 新版与经典右键菜单集成…"
+            }
+            .into(),
+        );
+        let weak_done = ui.as_weak();
+        std::thread::spawn(move || {
+            let outcome = std::env::current_exe()
+                .map_err(|e| format!("无法获取当前程序路径：{e}"))
+                .and_then(|exe| {
+                    let opts = Win11ContextMenuOptions::for_exe(exe);
+                    if enabled {
+                        enable_win11_context_menu_with_fallback(&opts).map_err(|e| e.to_string())
+                    } else {
+                        disable_win11_context_menu(&opts).map_err(|e| e.to_string())
+                    }
+                });
+            let _ = weak_done.upgrade_in_event_loop(move |ui| {
+                sync_win11_menu_status_to_ui(&ui);
+                let msg = match outcome {
+                    Ok(res) => res.summary_message,
+                    Err(err) => format!("更新 Win11 右键菜单失败：{err}"),
+                };
+                ui.set_settings_status_message(msg.clone().into());
+                ui.set_status_text(msg.into());
+            });
+        });
     });
 
     // 自启动轻量托盘监控开关（可选、默认关闭，修改 HKCU\...\Run 并实时启停 --tray-monitor）
@@ -6707,5 +6768,19 @@ mod tests {
             }
         }
         let _ = std::any::type_name::<P33ViewsHarness>();
+    }
+
+    #[test]
+    fn win11_menu_mode_label_maps_all_variants() {
+        assert!(
+            win11_menu_mode_label(ShellMenuActiveMode::Win11SparsePackage)
+                .contains("Sparse Package")
+        );
+        assert!(win11_menu_mode_label(ShellMenuActiveMode::ClassicHkcuFallback).contains("HKCU"));
+        assert!(win11_menu_mode_label(ShellMenuActiveMode::DryRunPlannedSparse).contains("演练"));
+        assert_eq!(
+            win11_menu_mode_label(ShellMenuActiveMode::Disabled),
+            "未启用"
+        );
     }
 }

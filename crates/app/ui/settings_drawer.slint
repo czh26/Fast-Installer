@@ -105,6 +105,8 @@ export component SettingsDrawer inherits Rectangle {
     in-out property <int> max-gb: 5;
     in-out property <bool> restore-point-before-batch: false;
     in-out property <bool> explorer-unlock-menu-enabled: false;
+    in-out property <bool> win11-shell-menu-enabled: false;
+    in property <string> win11-shell-menu-mode-text: "未启用";
     in-out property <bool> startup-tray-monitor-enabled: false;
     in-out property <bool> mft-deep-scan-enabled: false;
     in-out property <string> portable-scan-dirs-text: "";
@@ -119,6 +121,7 @@ export component SettingsDrawer inherits Rectangle {
     callback open-log-dir-requested();
     callback copy-data-dir-requested(string);
     callback toggle-explorer-unlock-menu(bool);
+    callback toggle-win11-shell-menu(bool);
     callback toggle-startup-tray-monitor(bool);
     callback toggle-mft-deep-scan(bool);
     callback scan-portable-with-mft-requested(string);
@@ -613,8 +616,23 @@ export component SettingsDrawer inherits Rectangle {
                                     }
                                 }
 
+                                CheckBox {
+                                    text: @tr("启用 Win11 新版一级右键菜单（Sparse Package，失败自动回退经典菜单）");
+                                    checked <=> root.win11-shell-menu-enabled;
+                                    toggled => {
+                                        root.toggle-win11-shell-menu(self.checked);
+                                    }
+                                }
+
                                 Text {
-                                    text: @tr("说明：仅写入当前用户 HKCU\\Software\\Classes\\*\\shell\\FastUnlock 与 Directory\\shell\\FastUnlock，无需管理员权限；多选文件时自动 250ms 合并到同一解除占用窗口。");
+                                    text: @tr("当前右键集成模式：") + root.win11-shell-menu-mode-text;
+                                    font-size: 11px;
+                                    color: Palette.accent-background;
+                                    wrap: word-wrap;
+                                }
+
+                                Text {
+                                    text: @tr("说明：经典菜单仅写入 HKCU\\Software\\Classes\\*\\shell\\FastUnlock（免管理员）；Win11 原生一级菜单通过 Sparse Package + uninstaller_shell.dll（unpackaged external location）提供「解除占用 / 使用 Fast Uninstaller 卸载」，开发阶段需先信任自签名测试证书，否则自动安全回退到经典 HKCU 菜单。");
                                     font-size: 11px;
                                     color: root.dark ? #9CA3AF : #6B7280;
                                     wrap: word-wrap;

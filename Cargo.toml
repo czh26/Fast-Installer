@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/app"]
+members = ["crates/core", "crates/app", "crates/shell"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,6 +14,12 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Win11 COM 外壳扩展 DLL 必须使用 panic = "unwind"，配合 FFI 边界 catch_unwind，
+# 绝对防止 panic 直接杀死宿主 explorer.exe 进程。
+[profile.release-shell]
+inherits = "release"
+panic = "unwind"
 
 # 开发版：依赖用优化编译（Slint 在 debug 下很慢），自身代码保持快速增量编译
 [profile.dev.package."*"]
