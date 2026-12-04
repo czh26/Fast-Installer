@@ -415,7 +415,7 @@ fn can_uninstall_app(app: &InstalledApp) -> bool {
         return !app.package_id.trim().is_empty()
             && !app.flags.contains(AppFlags::SYSTEM_COMPONENT);
     }
-    CommandSpec::from_installed_app(app).is_ok()
+    CommandSpec::from_installed_app(app).is_ok() || app.flags.contains(AppFlags::BROKEN_UNINSTALLER)
 }
 
 fn app_identity_key(app: &InstalledApp) -> String {
@@ -1164,7 +1164,7 @@ fn spawn_uwp_uninstall_runner(ui: &AppWindow, app: InstalledApp, package_id: Str
                 Ok(report) => {
                     global_logger().log_best_effort(&LogEntry {
                         app_name: &app_name,
-                        step: LogStep::Uninstaller,
+                        step: LogStep::UwpUninstall,
                         outcome: LogOutcome::Success,
                         tx_id: None,
                         detail: &report.message,
@@ -1175,7 +1175,7 @@ fn spawn_uwp_uninstall_runner(ui: &AppWindow, app: InstalledApp, package_id: Str
                     let msg = format!("卸载 UWP 应用「{app_name}」失败：{err}");
                     global_logger().log_best_effort(&LogEntry {
                         app_name: &app_name,
-                        step: LogStep::Uninstaller,
+                        step: LogStep::UwpUninstall,
                         outcome: LogOutcome::Failed,
                         tx_id: None,
                         detail: &msg,
@@ -1199,6 +1199,8 @@ fn spawn_uninstall_precheck(ui: &AppWindow, app: InstalledApp) {
             });
             ui.set_broken_uninstaller_app_name(prompt.app_name.into());
             ui.set_broken_uninstaller_command(prompt.uninstall_command.into());
+            ui.set_broken_uninstaller_install_location(prompt.install_location.into());
+            ui.set_broken_uninstaller_registry_path(prompt.registry_path.into());
             ui.set_broken_uninstaller_reason(prompt.reason.into());
             ui.set_broken_uninstaller_warning(prompt.risk_warning.into());
             ui.set_broken_uninstaller_visible(true);
@@ -1220,8 +1222,34 @@ fn spawn_uninstall_precheck(ui: &AppWindow, app: InstalledApp) {
 
             let weak = ui.as_weak();
             let check_paths_bg = precheck_paths.clone();
+            let app_name_bg = app.display_name().to_owned();
             std::thread::spawn(move || {
-                let lockers = find_lockers(&check_paths_bg).unwrap_or_default();
+                let lockers = match find_lockers(&check_paths_bg) {
+                    Ok(list) => {
+                        global_logger().log_best_effort(&LogEntry {
+                            app_name: &app_name_bg,
+                            step: LogStep::LockerPrecheck,
+                            outcome: if list.is_empty() {
+                                LogOutcome::Success
+                            } else {
+                                LogOutcome::Warning
+                            },
+                            tx_id: None,
+                            detail: &format!("占用预检完成：发现 {} 个占用进程", list.len()),
+                        });
+                        list
+                    }
+                    Err(err) => {
+                        global_logger().log_best_effort(&LogEntry {
+                            app_name: &app_name_bg,
+                            step: LogStep::LockerPrecheck,
+                            outcome: LogOutcome::Warning,
+                            tx_id: None,
+                            detail: &format!("占用预检受限或失败：{err}"),
+                        });
+                        Vec::new()
+                    }
+                };
                 let _ = weak.upgrade_in_event_loop(move |ui| {
                     if lockers.is_empty() {
                         ui.set_busy(false);
@@ -2029,7 +2057,13 @@ fn open_leftover_location(ui: &AppWindow, loc: &str) {
     }
 
     let upper = trimmed.to_ascii_uppercase();
-    if upper.starts_with("HKLM\\") || upper.starts_with("HKCU\\") || upper.starts_with("HKCR\\") {
+    if upper.starts_with("HKLM\\")
+        || upper.starts_with("HKCU\\")
+        || upper.starts_with("HKCR\\")
+        || upper.starts_with("HKEY_LOCAL_MACHINE\\")
+        || upper.starts_with("HKEY_CURRENT_USER\\")
+        || upper.starts_with("HKEY_CLASSES_ROOT\\")
+    {
         let reg_part = trimmed.split(" -> ").next().unwrap_or(trimmed);
         let dummy_app = InstalledApp {
             registry_path: reg_part.to_owned(),
@@ -2486,25 +2520,43 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_leftover_close_requested(move || {
         let ui = weak.unwrap();
         let was_interactive = !ui.get_leftover_preview_mode() && !ui.get_leftover_result_mode();
-        let skipped_app = with_state(|st| {
+        let skipped_info = with_state(|st| {
             st.active_cleanup_result = None;
-            st.active_leftover_session
-                .take()
-                .map(|s| s.app.display_name().to_owned())
+            st.active_leftover_session.take().map(|s| {
+                (
+                    s.app.display_name().to_owned(),
+                    s.evaluated.items.is_empty(),
+                )
+            })
         });
         ui.set_leftover_result_mode(false);
         ui.set_leftover_cleanup_busy(false);
         if was_interactive {
-            if let Some(app_name) = skipped_app {
+            let mut empty_scan = false;
+            if let Some((app_name, is_empty)) = skipped_info {
+                empty_scan = is_empty;
                 global_logger().log_best_effort(&LogEntry {
                     app_name: &app_name,
                     step: LogStep::LeftoverConfirm,
-                    outcome: LogOutcome::Skipped,
+                    outcome: if is_empty {
+                        LogOutcome::Info
+                    } else {
+                        LogOutcome::Skipped
+                    },
                     tx_id: None,
-                    detail: "用户跳过残留清理阶段",
+                    detail: if is_empty {
+                        "未检测到残留项目，直接完成并刷新软件列表"
+                    } else {
+                        "用户跳过残留清理阶段"
+                    },
                 });
             }
-            start_scan_with_notice(&ui, Some("已跳过残留清理；正在刷新软件列表…".to_owned()));
+            let notice = if empty_scan {
+                "未发现可清理残留；正在刷新软件列表…"
+            } else {
+                "已跳过残留清理；正在刷新软件列表…"
+            };
+            start_scan_with_notice(&ui, Some(notice.to_owned()));
         }
     });
 
@@ -2801,6 +2853,13 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui = weak.unwrap();
         ui.set_locker_dialog_visible(false);
         if let Some(pending) = with_state(|st| st.pending_uninstall.take()) {
+            global_logger().log_best_effort(&LogEntry {
+                app_name: pending.app.display_name(),
+                step: LogStep::LockerShutdown,
+                outcome: LogOutcome::Skipped,
+                tx_id: None,
+                detail: "用户选择忽略占用进程直接继续卸载",
+            });
             spawn_uninstall_runner(&ui, pending.app, pending.spec, None);
         }
     });
@@ -2810,9 +2869,15 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_locker_cancel(move || {
         let ui = weak.unwrap();
         ui.set_locker_dialog_visible(false);
-        with_state(|st| {
-            st.pending_uninstall = None;
-        });
+        if let Some(pending) = with_state(|st| st.pending_uninstall.take()) {
+            global_logger().log_best_effort(&LogEntry {
+                app_name: pending.app.display_name(),
+                step: LogStep::LockerShutdown,
+                outcome: LogOutcome::Cancelled,
+                tx_id: None,
+                detail: "用户在占用预检弹窗中取消了卸载",
+            });
+        }
         ui.set_busy(false);
         ui.set_status_text("已取消卸载".into());
     });
@@ -2935,7 +3000,18 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui = weak.unwrap();
         let tx_id = tx_id.to_string();
         spawn_undo_action(&ui, true, true, move |ctrl, cli| {
-            ctrl.resume_pending_tx(&tx_id, cli)
+            let res = ctrl.resume_pending_tx(&tx_id, cli);
+            if let Ok(ref out) = res {
+                let app_title = out.snapshot.selected_tx_title.clone();
+                global_logger().log_best_effort(&LogEntry {
+                    app_name: &app_title,
+                    step: LogStep::QuarantineCleanup,
+                    outcome: LogOutcome::Info,
+                    tx_id: Some(&tx_id),
+                    detail: &out.message,
+                });
+            }
+            res
         });
     });
 
@@ -2945,7 +3021,22 @@ fn main() -> Result<(), slint::PlatformError> {
         let tx_id = tx_id.to_string();
         let overwrite = ui.get_undo_overwrite_conflicts();
         spawn_undo_action(&ui, true, true, move |ctrl, cli| {
-            ctrl.rollback_pending_tx(&tx_id, overwrite, cli)
+            let res = ctrl.rollback_pending_tx(&tx_id, overwrite, cli);
+            if let Ok(ref out) = res {
+                let app_title = out.snapshot.selected_tx_title.clone();
+                global_logger().log_best_effort(&LogEntry {
+                    app_name: &app_title,
+                    step: LogStep::UndoRestore,
+                    outcome: if out.needs_conflict_confirmation {
+                        LogOutcome::Warning
+                    } else {
+                        LogOutcome::Success
+                    },
+                    tx_id: Some(&tx_id),
+                    detail: &out.message,
+                });
+            }
+            res
         });
     });
 
@@ -3679,5 +3770,28 @@ mod tests {
         });
         assert_eq!(st.cached_rows[0].row_status, ROW_STATUS_UNSIGNED);
         assert_eq!(st.visible, vec![0, 1]);
+    }
+
+    #[test]
+    fn broken_uninstaller_remains_uninstallable_in_detail_ui() {
+        let broken_no_cmd = InstalledApp {
+            key_name: "GhostEntry".into(),
+            name: "Ghost Entry".into(),
+            flags: AppFlags::BROKEN_UNINSTALLER | AppFlags::NO_REMOVE,
+            ..Default::default()
+        };
+        assert!(can_uninstall_app(&broken_no_cmd));
+        let detail = build_detail_ui(0, &broken_no_cmd, None, broken_no_cmd.size_display());
+        assert!(detail.can_uninstall);
+        assert!(detail.is_broken);
+
+        let sys_uwp = InstalledApp {
+            key_name: "Sys.Uwp".into(),
+            source_kind: SourceKind::Uwp,
+            package_id: "Sys.Uwp_1.0_x64__abc".into(),
+            flags: AppFlags::SYSTEM_COMPONENT,
+            ..Default::default()
+        };
+        assert!(!can_uninstall_app(&sys_uwp));
     }
 }

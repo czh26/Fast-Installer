@@ -1129,7 +1129,7 @@ export component AppWindow inherits Window {
 
         Rectangle {
             width: min(620px, root.width - 48px);
-            height: 410px;
+            height: min(460px, root.height - 48px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             border-radius: 8px;
@@ -1213,7 +1213,7 @@ export component AppWindow inherits Window {
                     alignment: end;
 
                     Button {
-                        text: "强制扫描残留";
+                        text: "强制清理（扫描残留）";
                         clicked => {
                             root.broken-uninstaller-force-scan();
                         }
@@ -1241,7 +1241,7 @@ export component AppWindow inherits Window {
 
         Rectangle {
             width: min(560px, root.width - 48px);
-            height: 250px;
+            height: min(270px, root.height - 48px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             border-radius: 8px;

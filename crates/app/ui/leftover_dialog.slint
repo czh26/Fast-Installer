@@ -104,6 +104,15 @@ component LeftoverItemRow inherits Rectangle {
 
     private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
     private property <bool> show-details: false;
+
+    pure function kind-icon(kind-label: string) -> string {
+        if (kind-label == "目录") { return "📁"; }
+        if (kind-label == "文件") { return "📄"; }
+        if (kind-label == "快捷方式") { return "🔗"; }
+        if (kind-label == "注册表键") { return "🗝"; }
+        return "🔑";
+    }
+
     private property <string> tip-text: root.item.blocked && root.item.reason != ""
         ? (root.item.location + "\n\n阻止原因: " + root.item.reason + "\n完整证据: " + root.item.evidence-full)
         : (root.item.location + "\n\n完整证据: " + root.item.evidence-full);
@@ -131,8 +140,8 @@ component LeftoverItemRow inherits Rectangle {
             }
 
             Rectangle {
-                width: 68px;
-                height: 20px;
+                width: 86px;
+                height: 22px;
                 y: (parent.height - self.height) / 2;
                 border-radius: 4px;
                 background: root.item.blocked
@@ -140,7 +149,7 @@ component LeftoverItemRow inherits Rectangle {
                     : (root.dark ? #FFFFFF14 : #E5E7EB);
 
                 Text {
-                    text: root.item.kind-label;
+                    text: root.kind-icon(root.item.kind-label) + " " + root.item.kind-label;
                     font-size: 10.5px;
                     font-weight: 600;
                     color: root.item.blocked
@@ -659,7 +668,9 @@ export component LeftoverDialog inherits Rectangle {
                         }
 
                         Button {
-                            text: root.preview-mode ? "关闭预览" : "跳过清理";
+                            text: root.preview-mode
+                                ? "关闭预览"
+                                : (root.total-rows-count == 0 ? "完成并刷新" : "跳过清理");
                             enabled: !root.cleanup-busy;
                             clicked => {
                                 root.close-requested();
@@ -716,7 +727,11 @@ export component LeftoverDialog inherits Rectangle {
 
                             Text {
                                 text: root.result-tx-id != ""
-                                    ? ("事务 ID：" + root.result-tx-id + "（可在撤销中心随时一键还原）")
+                                    ? (root.delete-mode-index == 2
+                                        ? ("事务 ID：" + root.result-tx-id + "（永久删除不保留文件副本，仅注册表备份可在撤销中心还原）")
+                                        : (root.delete-mode-index == 1
+                                            ? ("事务 ID：" + root.result-tx-id + "（文件已入系统回收站，注册表可在撤销中心还原）")
+                                            : ("事务 ID：" + root.result-tx-id + "（可在撤销中心随时一键还原）")))
                                     : "事务 ID：本次未生成隔离事务记录";
                                 font-size: 12px;
                                 color: root.dark ? #93C5FD : #1D4ED8;
@@ -838,7 +853,9 @@ export component LeftoverDialog inherits Rectangle {
                             }
                             Text {
                                 text: root.result-can-open-undo
-                                    ? "如需还原任何文件或注册表键值，可随时点击下方「打开撤销中心」。"
+                                    ? (root.delete-mode-index == 2
+                                        ? "如需查阅事务记录或还原已备份的注册表键值，可点击下方「打开撤销中心」。"
+                                        : "如需还原任何文件或注册表键值，可随时点击下方「打开撤销中心」。")
                                     : "您可直接关闭本窗口返回软件列表。";
                                 font-size: 12px;
                                 horizontal-alignment: center;
