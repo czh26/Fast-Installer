@@ -615,23 +615,63 @@ fn full_e2e_uninstall_scan_safety_quarantine_logger_and_byte_exact_undo() {
         snapshot_hkcu_values(&sibling_software_rel),
         expected_sibling_vals
     );
+
+    eprintln!(
+        "[P1-6 E2E] NebulaEditor 闭环通过: high={}, personal={}, medium={}, low={}, blocked={}, tx_id={}, freed={}B, log={}",
+        session.evaluated.high_program_residue.len(),
+        session.evaluated.personal_data.len(),
+        session.evaluated.medium_suspected.len(),
+        session.evaluated.low_confidence.len(),
+        session.evaluated.blocked.len(),
+        tx_id,
+        exec_res.report.manifest.total_bytes_freed,
+        log_path.display()
+    );
 }
 
 #[test]
 fn broken_uninstaller_prompts_risk_and_allows_forced_scan() {
     let sandbox = TempSandbox::new("broken_force");
+    let reg_guard = TestRegGuard::new("broken_force");
+    let program_files = sandbox.root.join("ProgramFiles");
+    let ghost_dir = program_files.join("GhostApp");
+    let q_root = sandbox.root.join("QuarantineRoot");
     let log_dir = sandbox.root.join("Logs");
+    fs::create_dir_all(&ghost_dir).unwrap();
+    fs::create_dir_all(&q_root).unwrap();
     fs::create_dir_all(&log_dir).unwrap();
+
+    let payload_file = ghost_dir.join("ghost_cache.dat");
+    let payload_bytes = b"ORPHAN_GHOST_APP_PAYLOAD";
+    fs::write(&payload_file, payload_bytes).unwrap();
+
+    let base_rel = reg_guard.base_rel();
+    let uninstall_base_rel = format!(r"{base_rel}\Uninstall");
+    let software_base_rel = format!(r"{base_rel}\Software");
+    let ghost_uninstall_rel = format!(r"{uninstall_base_rel}\GhostApp");
+    {
+        let uk = CURRENT_USER
+            .options()
+            .read()
+            .write()
+            .create()
+            .open(&ghost_uninstall_rel)
+            .unwrap();
+        uk.set_string("DisplayName", "GhostApp").unwrap();
+        uk.set_string("Publisher", "GhostVendor").unwrap();
+        uk.set_string("InstallLocation", ghost_dir.display().to_string())
+            .unwrap();
+    }
     let logger = OperationLogger::new(&log_dir);
 
-    let missing_exe = sandbox.root.join("GhostApp").join("uninst.exe");
+    let missing_exe = ghost_dir.join("uninst.exe");
     let app = InstalledApp {
         key_name: "GhostApp".to_owned(),
         scope: Some(Scope::User),
-        registry_path: r"HKCU\Software\FastUninstallerTest\GhostApp".to_owned(),
+        registry_path: format!(r"HKCU\{ghost_uninstall_rel}"),
         name: "GhostApp".to_owned(),
         publisher: "GhostVendor".to_owned(),
-        install_location: sandbox.root.join("GhostApp").display().to_string(),
+        install_location: ghost_dir.display().to_string(),
         uninstall_string: format!("\"{}\"", missing_exe.display()),
         flags: AppFlags::BROKEN_UNINSTALLER,
         ..Default::default()
@@ -646,6 +686,67 @@ fn broken_uninstaller_prompts_risk_and_allows_forced_scan() {
         }
         other => panic!("期望返回 BrokenUninstaller 引导状态，实际为：{other:?}"),
     }
+
+    // 跳过失效卸载器直接强制扫描并隔离清理，随后验证可完整还原
+    let scan_ctx = ScanContext {
+        user_ctx: UserContext {
+            user_sid: "S-1-5-21-0-0-0-1001".to_owned(),
+            appdata: sandbox.root.join("AppData").display().to_string(),
+            local_appdata: sandbox.root.join("LocalAppData").display().to_string(),
+            local_appdata_low: sandbox.root.join("LocalAppDataLow").display().to_string(),
+            user_profile: sandbox.root.display().to_string(),
+            documents: sandbox.root.join("Documents").display().to_string(),
+            desktop: sandbox.root.join("Desktop").display().to_string(),
+            start_menu: sandbox.root.join("StartMenu").display().to_string(),
+        },
+        program_files: Some(program_files),
+        registry_roots_override: Some(vec![RegistryRootOverride {
+            hive: RegistryHive::Hkcu,
+            view: RegistryView::Native64,
+            physical_hive: RegistryHive::Hkcu,
+            software_base: software_base_rel,
+            uninstall_base: uninstall_base_rel,
+            app_paths_base: format!(r"{base_rel}\AppPaths"),
+            run_bases: vec![format!(r"{base_rel}\Run")],
+        }]),
+        installed_apps: vec![app.clone()],
+        ..Default::default()
+    };
+    let safety_ctx = SafetyContext::from_scan_context(&app, &scan_ctx);
+    let session = scan_and_evaluate(&app, &scan_ctx, &safety_ctx, Some(&logger));
+    assert!(
+        session.selection_stats().selected_count >= 2,
+        "强制扫描应命中残留目录与测试 Uninstall 键"
+    );
+
+    let exec_res = session
+        .execute_cleanup(
+            &CleanupOptions {
+                quarantine_root: Some(q_root.clone()),
+                delete_mode: DeleteMode::Quarantine,
+                enable_elevated_fallback: false,
+                ..Default::default()
+            },
+            None,
+            Some(&logger),
+        )
+        .expect("强制清理事务应成功");
+    assert!(!ghost_dir.exists());
+    assert!(CURRENT_USER.open(&ghost_uninstall_rel).is_err());
+
+    let restore = restore_all_in(
+        &q_root,
+        &exec_res.report.manifest.tx_id,
+        &RestoreOptions {
+            quarantine_root: Some(q_root.clone()),
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("强制清理后还原失败");
+    assert_eq!(restore.failed_count, 0);
+    assert_eq!(fs::read(&payload_file).unwrap(), payload_bytes);
+    assert!(CURRENT_USER.open(&ghost_uninstall_rel).is_ok());
 }
 
 #[test]

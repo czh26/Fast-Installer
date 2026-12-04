@@ -482,7 +482,7 @@ pub fn prepare_uninstall(
             install_location: app.install_location.trim().to_owned(),
             registry_path: app.registry_path.trim().to_owned(),
             reason: reason.clone(),
-            risk_warning: "跳过原厂卸载器直接「强制扫描残留」不会运行软件自带的注销、反注册服务或自定义清理脚本，若软件包含共享组件可能需人工复核。\n\n安全兜底：扫描结果仍会严格经过零误删安全引擎裁决（个人数据与共享目录受保护），并默认移入自管事务隔离区（可随时在撤销中心 100% 还原）。".to_owned(),
+            risk_warning: "跳过原厂卸载器直接「强制清理（扫描残留）」不会运行软件自带的注销、反注册服务或自定义清理脚本，若软件包含共享组件可能需人工复核（也称为「强制扫描残留」）。\n\n安全兜底：扫描结果仍会严格经过零误删安全引擎裁决（个人数据与共享目录受保护），并默认移入自管事务隔离区（可随时在撤销中心 100% 还原）。".to_owned(),
             can_delete_broken_entry_directly: check_broken_entry_eligible(app).is_ok(),
         };
         active_logger.log_best_effort(&LogEntry {
@@ -636,8 +636,8 @@ pub fn assess_uninstaller_completion(
     }
 
     if outcome.root_exit_code != 0
-        && install_target_still_present
-        && uninstall_key_still_present.is_none()
+        && (uninstall_key_still_present == Some(true)
+            || (uninstall_key_still_present.is_none() && install_target_still_present))
     {
         let summary = format!(
             "「{app_name}」卸载程序返回非零退出码 {} 且目标仍存在（用时 {secs:.1}s）",
@@ -650,7 +650,7 @@ pub fn assess_uninstaller_completion(
             default_continue_scan: false,
             prompt_title: format!("卸载似乎未完成 — {app_name}"),
             prompt_message: format!(
-                "卸载命令退出码为 {}，且安装目录或目标程序依然存在。\n\n卸载似乎未完成，是否仍要扫描残留？",
+                "卸载命令退出码为 {}，且原 Uninstall 注册表键或安装目标依然存在。\n\n卸载似乎未完成，是否仍要扫描残留？",
                 outcome.root_exit_code
             ),
             summary_text: summary.clone(),
@@ -1385,7 +1385,7 @@ mod tests {
         let outcome_gone = RunOutcome {
             uninstall_key_gone: Some(true),
             completion_status: UninstallCompletionStatus::Completed,
-            ..outcome_still
+            ..outcome_still.clone()
         };
         let assess_b = assess_uninstaller_completion(&app, None, &outcome_gone, Some(&logger));
         assert_eq!(
@@ -1393,5 +1393,30 @@ mod tests {
             UninstallerStepDisposition::ReadyToScan
         );
         assert!(assess_b.default_continue_scan);
+
+        // 情况 C：非零退出码且无 InstallLocation，但原 Uninstall 键仍存在 -> 亦应提示未完成
+        let no_dir_app = InstalledApp {
+            key_name: "NoDirApp".into(),
+            scope: Some(Scope::User),
+            name: "No Dir App".into(),
+            uninstall_string: "msiexec.exe /x {00000000-0000-0000-0000-000000000000}".into(),
+            ..Default::default()
+        };
+        let outcome_nonzero_key_present = RunOutcome {
+            root_exit_code: 1602,
+            uninstall_key_gone: Some(false),
+            ..outcome_still
+        };
+        let assess_c = assess_uninstaller_completion(
+            &no_dir_app,
+            None,
+            &outcome_nonzero_key_present,
+            Some(&logger),
+        );
+        assert_eq!(
+            assess_c.disposition,
+            UninstallerStepDisposition::NeedsIncompleteConfirmation
+        );
+        assert!(!assess_c.default_continue_scan);
     }
 }
