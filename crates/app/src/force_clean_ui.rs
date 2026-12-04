@@ -702,6 +702,16 @@ pub fn pick_exe_or_shortcut_dialog(
     )
 }
 
+/// 弹出 Windows 原生「选择安装包 (.exe / .msi)」对话框（供 Install & Trace 向导浏览选择安装包）。
+#[allow(dead_code)]
+pub fn pick_installer_dialog(owner_hwnd_raw: Option<isize>) -> Result<Option<PathBuf>, String> {
+    run_file_open_dialog(
+        owner_hwnd_raw,
+        false,
+        "选择要追踪安装的安装包 (.exe / .msi)",
+    )
+}
+
 struct ComStaGuard(bool);
 
 impl ComStaGuard {

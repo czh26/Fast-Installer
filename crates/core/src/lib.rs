@@ -151,7 +151,7 @@ pub use trace::{
     load_trace_for_app, load_trace_for_app_in, parse_file_notify_information,
     parse_read_usn_journal_output, parse_usn_records_buffer, query_all_volume_usn_cursors,
     query_volume_usn_cursor, read_usn_deltas, read_volume_usn_delta, run_install_and_trace,
-    sanitize_app_id, save_trace_log, save_trace_log_in, start_trace, traces_dir, wait_for_msi_idle,
+    sanitize_app_id, save_trace_log, save_trace_log_in, start_trace, wait_for_msi_idle,
     worker_exec_query_usn_cursors, worker_exec_read_usn_delta,
 };
 pub use uninstall::{
@@ -178,3 +178,8 @@ pub use workflow::{
     is_lock_or_access_failure, prepare_uninstall, run_uninstaller_and_assess, scan_and_evaluate,
     scan_and_evaluate_current, schedule_reboot_deletes_for_tx,
 };
+
+/// 查询当前进程是否以管理员权限（Elevated Token）运行。
+pub fn is_current_process_elevated() -> bool {
+    quarantine::reg_hive::is_current_process_elevated()
+}

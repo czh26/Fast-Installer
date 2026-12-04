@@ -1163,6 +1163,7 @@ fn build_virtual_app_from_resolved(
         signature_signer: String::new(),
         last_used_date: String::new(),
         last_used_timestamp: None,
+        trace_id: String::new(),
     };
 
     Ok(BuiltVirtualApp {

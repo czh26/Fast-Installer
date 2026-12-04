@@ -7,6 +7,7 @@ mod drag_drop;
 mod enrich_worker;
 mod force_clean_ui;
 mod i18n;
+mod trace_ui;
 mod undo_ui;
 mod worker;
 
@@ -70,6 +71,8 @@ const ROW_STATUS_RECENT: i32 = 1;
 const ROW_STATUS_BROKEN: i32 = 2;
 /// `AppRowUi::row_status`：无签名或签名无效。
 const ROW_STATUS_UNSIGNED: i32 = 3;
+/// `AppRowUi::row_status`：已通过 Install & Trace 追踪安装。
+const ROW_STATUS_TRACED: i32 = trace_ui::ROW_STATUS_TRACED;
 
 /// 体积筛选阈值：`1 GB = 1024 * 1024 KB`。
 const SIZE_1GB_KB: u64 = 1024 * 1024;
@@ -128,6 +131,7 @@ struct QuickFilters {
     broken: bool,
     unused_180d: bool,
     unsigned: bool,
+    traced: bool,
 }
 
 /// 等待用户确认占用的待卸载上下文。
@@ -200,6 +204,8 @@ struct State {
     batch_controller: Arc<Mutex<Option<batch_ui::BatchQueueController>>>,
     /// 按文件夹 / `.exe` 强制清理弹窗状态控制器（P2-3 `ForceCleanDialog`）。
     force_clean_controller: Arc<Mutex<force_clean_ui::ForceCleanController>>,
+    /// Install & Trace 安装追踪向导控制器（P3-1 `TraceDialog`）。
+    trace_controller: Arc<Mutex<trace_ui::TraceDialogController>>,
     /// 启动命令行 `--locate "<path>"` 待首轮扫描完成后执行的目标定位路径。
     pending_locate_path: Option<PathBuf>,
     /// 主窗口 `WM_DROPFILES` 拖放子类化注册凭证（持有一生直到主窗口退出）。
@@ -251,6 +257,7 @@ impl Default for State {
             force_clean_controller: Arc::new(Mutex::new(
                 force_clean_ui::ForceCleanController::new(),
             )),
+            trace_controller: Arc::new(Mutex::new(trace_ui::TraceDialogController::new())),
             pending_locate_path: None,
             drop_target_reg: None,
             settings,
@@ -353,13 +360,16 @@ fn category_label(category: AppCategory) -> &'static str {
 }
 
 fn format_source_badge(app: &InstalledApp) -> String {
-    let extra_badges: Vec<String> = app
+    let mut extra_badges: Vec<String> = app
         .source_badges
         .iter()
         .map(|b| b.trim())
         .filter(|b| !b.is_empty())
         .map(|b| format!("[{b}]"))
         .collect();
+    if app.is_traced() && !extra_badges.iter().any(|b| b.contains("已追踪")) {
+        extra_badges.push("[已追踪]".to_owned());
+    }
 
     match app.source_kind {
         SourceKind::Registry => {
@@ -373,13 +383,16 @@ fn format_source_badge(app: &InstalledApp) -> String {
             }
         }
         SourceKind::Uwp => {
-            let extra_non_store: Vec<String> = app
+            let mut extra_non_store: Vec<String> = app
                 .source_badges
                 .iter()
                 .map(|b| b.trim())
                 .filter(|b| !b.is_empty() && *b != "商店" && !b.eq_ignore_ascii_case("UWP"))
                 .map(|b| format!("[{b}]"))
                 .collect();
+            if app.is_traced() && !extra_non_store.iter().any(|b| b.contains("已追踪")) {
+                extra_non_store.push("[已追踪]".to_owned());
+            }
             if app.flags.contains(AppFlags::SYSTEM_COMPONENT) {
                 if extra_non_store.is_empty() {
                     "系统 · [UWP]".to_owned()
@@ -425,26 +438,27 @@ fn format_source_badge(app: &InstalledApp) -> String {
 
 fn format_source_detail_text(app: &InstalledApp) -> String {
     let base = app.source_kind.label();
-    if app.source_badges.is_empty() {
+    let mut badges: Vec<String> = app
+        .source_badges
+        .iter()
+        .filter(|b| !b.trim().is_empty())
+        .map(|b| format!("[{}]", b.trim()))
+        .collect();
+    if app.is_traced() && !badges.iter().any(|b| b.contains("已追踪")) {
+        badges.push("[已追踪]".to_owned());
+    }
+    if badges.is_empty() {
         base.to_owned()
     } else {
-        let badges: Vec<String> = app
-            .source_badges
-            .iter()
-            .filter(|b| !b.trim().is_empty())
-            .map(|b| format!("[{}]", b.trim()))
-            .collect();
-        if badges.is_empty() {
-            base.to_owned()
-        } else {
-            format!("{base} · {}", badges.join(" "))
-        }
+        format!("{base} · {}", badges.join(" "))
     }
 }
 
 fn compute_row_status(app: &InstalledApp, today: (i32, u32, u32)) -> i32 {
     if app.flags.contains(AppFlags::BROKEN_UNINSTALLER) {
         ROW_STATUS_BROKEN
+    } else if app.is_traced() {
+        ROW_STATUS_TRACED
     } else if matches!(
         app.signature_status,
         SignatureStatus::Unsigned | SignatureStatus::Invalid
@@ -808,6 +822,9 @@ impl State {
         {
             return false;
         }
+        if !trace_ui::matches_traced_filter(self.filters.traced, app) {
+            return false;
+        }
         true
     }
 
@@ -1091,7 +1108,9 @@ fn start_scan_with_notice(ui: &AppWindow, notice: Option<String>) {
     std::thread::spawn(move || {
         let result = scan_primary_sources();
         let scan_ms = result.elapsed.as_secs_f64() * 1000.0;
-        let apps = result.apps;
+        let mut apps = result.apps;
+        let traced_logs = trace_ui::load_traced_app_logs_for_list();
+        let _ = trace_ui::annotate_apps_with_traces(&traced_logs, &mut apps);
 
         let _ = weak.upgrade_in_event_loop(move |ui| {
             let (apps_for_enrich, visible_for_enrich, pending_locate) = with_state(|st| {
@@ -2403,6 +2422,7 @@ fn apply_ui_locate_instruction(ui: &AppWindow, instr: drag_drop::UiLocateInstruc
         ui.set_filter_broken(false);
         ui.set_filter_unused_180d(false);
         ui.set_filter_unsigned(false);
+        ui.set_filter_traced(false);
     }
 
     let vis_row = with_state(|st| {
@@ -2446,6 +2466,138 @@ fn apply_drop_locate_action(ui: &AppWindow, action: drag_drop::DropLocateAction)
             spawn_force_clean_inspect(ui, preview_path, true);
         }
     }
+}
+
+fn apply_trace_snapshot(ui: &AppWindow, snap: &trace_ui::TraceDialogSnapshot) {
+    let file_rows: Vec<TraceFileRowUi> = snap
+        .file_rows
+        .iter()
+        .map(|f| TraceFileRowUi {
+            action_label: f.action_label.clone().into(),
+            action_code: f.action_code,
+            path: f.path.clone().into(),
+            file_name: f.file_name.clone().into(),
+            kind_label: f.kind_label.clone().into(),
+            size_text: f.size_text.clone().into(),
+            is_temp: f.is_temp,
+            source_label: f.source_label.clone().into(),
+        })
+        .collect();
+    let reg_rows: Vec<TraceRegRowUi> = snap
+        .reg_rows
+        .iter()
+        .map(|r| TraceRegRowUi {
+            action_label: r.action_label.clone().into(),
+            action_code: r.action_code,
+            full_path: r.full_path.clone().into(),
+            value_name: r.value_name.clone().into(),
+            is_hotspot: r.is_hotspot,
+        })
+        .collect();
+    let archive_rows: Vec<TraceArchiveRowUi> = snap
+        .archive_rows
+        .iter()
+        .map(|a| TraceArchiveRowUi {
+            trace_id: a.trace_id.clone().into(),
+            app_name: a.app_name.clone().into(),
+            app_id: a.app_id.clone().into(),
+            version: a.version.clone().into(),
+            integrity_label: a.integrity_label.clone().into(),
+            integrity_code: a.integrity_code,
+            finished_at: a.finished_at.clone().into(),
+            changes_summary: a.changes_summary.clone().into(),
+            installer_name: a.installer_name.clone().into(),
+        })
+        .collect();
+
+    ui.set_trace_dialog_visible(snap.visible);
+    ui.set_trace_installer_path(snap.installer_path.clone().into());
+    ui.set_trace_extra_args(snap.extra_args.clone().into());
+    ui.set_trace_keep_temp_files(snap.keep_temp_files);
+    ui.set_trace_phase_code(snap.phase_code);
+    ui.set_trace_engine_usn_elevated(snap.engine_usn_elevated);
+    ui.set_trace_engine_mode_label(snap.engine_mode_label.clone().into());
+    ui.set_trace_engine_mode_detail(snap.engine_mode_detail.clone().into());
+    ui.set_trace_status_banner_title(snap.status_banner_title.clone().into());
+    ui.set_trace_status_banner_detail(snap.status_banner_detail.clone().into());
+    ui.set_trace_error_message(snap.error_message.clone().into());
+    ui.set_trace_associated_app_name(snap.associated_app_name.clone().into());
+    ui.set_trace_associated_app_id(snap.associated_app_id.clone().into());
+    ui.set_trace_installer_sha256(snap.installer_sha256.clone().into());
+    ui.set_trace_integrity_label(snap.integrity_label.clone().into());
+    ui.set_trace_integrity_code(snap.integrity_code);
+    ui.set_trace_duration_text(snap.trace_duration_text.clone().into());
+    ui.set_trace_created_files_count(snap.created_files_count);
+    ui.set_trace_reg_changes_count(snap.reg_changes_count);
+    ui.set_trace_filtered_noise_count(snap.filtered_noise_count);
+    ui.set_trace_file_rows(ModelRc::new(VecModel::from(file_rows)));
+    ui.set_trace_reg_rows(ModelRc::new(VecModel::from(reg_rows)));
+    ui.set_trace_archive_rows(ModelRc::new(VecModel::from(archive_rows)));
+}
+
+fn update_trace_in_memory<F>(ui: &AppWindow, op: F)
+where
+    F: FnOnce(&mut trace_ui::TraceDialogController) -> trace_ui::TraceDialogSnapshot,
+{
+    let controller = with_state(|st| st.trace_controller.clone());
+    let mut guard = controller.lock().unwrap_or_else(|e| e.into_inner());
+    let snap = op(&mut guard);
+    apply_trace_snapshot(ui, &snap);
+}
+
+fn spawn_trace_run(ui: &AppWindow, installer_path: String, extra_args: String, keep_temp: bool) {
+    let (controller, client) =
+        with_state(|st| (st.trace_controller.clone(), st.elevated_client.clone()));
+    let elevated_worker = client.has_active_session();
+    let is_elevated = uninstaller_core::is_current_process_elevated();
+
+    let begin_res = {
+        let mut guard = controller.lock().unwrap_or_else(|e| e.into_inner());
+        guard.set_engine_mode(elevated_worker, is_elevated);
+        let res = guard.begin_trace(&installer_path, &extra_args, keep_temp);
+        let snap = guard.snapshot();
+        apply_trace_snapshot(ui, &snap);
+        res
+    };
+
+    let Ok((opts, _cancel)) = begin_res else {
+        return;
+    };
+
+    ui.set_status_text("正在追踪安装包运行并采集变更…".into());
+    let weak = ui.as_weak();
+    trace_ui::spawn_install_and_trace_task(opts, Some(client), move |result| {
+        let _ = weak.upgrade_in_event_loop(move |ui| match result {
+            Ok(log) => {
+                let app_title = if log.app_name.trim().is_empty() {
+                    log.app_id.clone()
+                } else {
+                    log.app_name.clone()
+                };
+                let files = log.created_files_count();
+                let regs = log.reg_changes_count();
+                update_trace_in_memory(&ui, move |ctrl| {
+                    ctrl.apply_completed(log);
+                    ctrl.snapshot()
+                });
+                ui.set_trace_active_tab(0);
+                start_scan_with_notice(
+                    &ui,
+                    Some(format!(
+                        "「{app_title}」安装追踪完成（新增 {files} 文件 · {regs} 注册表），正在刷新列表"
+                    )),
+                );
+            }
+            Err(err) => {
+                let msg = format!("安装追踪失败：{err}");
+                update_trace_in_memory(&ui, move |ctrl| {
+                    ctrl.apply_failed(err);
+                    ctrl.snapshot()
+                });
+                ui.set_status_text(msg.into());
+            }
+        });
+    });
 }
 
 fn apply_undo_snapshot(ui: &AppWindow, snap: &undo_ui::UndoCenterSnapshot) {
@@ -3254,20 +3406,23 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // 切换快捷筛选胶囊（多选叠加）
     let weak = ui.as_weak();
-    ui.on_filter_changed(move |recent_7d, gt_1gb, broken, unused_180d, unsigned| {
-        let ui = weak.unwrap();
-        with_state(|st| {
-            st.filters = QuickFilters {
-                recent_7d,
-                gt_1gb,
-                broken,
-                unused_180d,
-                unsigned,
-            };
-            st.recompute();
-            refresh_view(&ui, st);
-        });
-    });
+    ui.on_filter_changed(
+        move |recent_7d, gt_1gb, broken, unused_180d, unsigned, traced| {
+            let ui = weak.unwrap();
+            with_state(|st| {
+                st.filters = QuickFilters {
+                    recent_7d,
+                    gt_1gb,
+                    broken,
+                    unused_180d,
+                    unsigned,
+                    traced,
+                };
+                st.recompute();
+                refresh_view(&ui, st);
+            });
+        },
+    );
 
     // 点击表头排序
     let weak = ui.as_weak();
@@ -4384,6 +4539,106 @@ fn main() -> Result<(), slint::PlatformError> {
         update_force_clean_in_memory(&ui, |ctrl| ctrl.close());
     });
 
+    // Install & Trace（安装并追踪）向导回调
+    let weak = ui.as_weak();
+    ui.on_trace_open_requested(move || {
+        let ui = weak.unwrap();
+        let has_worker = with_state(|st| st.elevated_client.has_active_session());
+        let is_elevated = uninstaller_core::is_current_process_elevated();
+        update_trace_in_memory(&ui, move |ctrl| {
+            ctrl.refresh_archives();
+            ctrl.open_with_engine_status(has_worker, is_elevated);
+            ctrl.snapshot()
+        });
+    });
+
+    let weak = ui.as_weak();
+    ui.on_trace_browse_installer_requested(move || {
+        let ui = weak.unwrap();
+        let owner = drag_drop::find_main_window_on_current_thread().map(|h| h.0 as isize);
+        match force_clean_ui::pick_installer_dialog(owner) {
+            Ok(Some(chosen)) => {
+                ui.set_trace_installer_path(chosen.display().to_string().into());
+            }
+            Ok(None) => {}
+            Err(err) => {
+                ui.set_trace_error_message(format!("打开安装包选择框失败：{err}").into());
+            }
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_trace_start_requested(move |path: SharedString, args: SharedString, keep_temp| {
+        let ui = weak.unwrap();
+        spawn_trace_run(&ui, path.to_string(), args.to_string(), keep_temp);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_trace_cancel_wait_requested(move || {
+        let ui = weak.unwrap();
+        let stopped = with_state(|st| {
+            let mut guard = st
+                .trace_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.request_cancel_wait()
+        });
+        if stopped {
+            ui.set_trace_status_banner_title("正在收尾并保存当前追踪快照…".into());
+            ui.set_status_text("已请求停止等待安装向导（绝不强杀安装器进程）".into());
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_trace_locate_path_requested(move |path: SharedString| {
+        let ui = weak.unwrap();
+        open_leftover_location(&ui, path.as_str());
+    });
+
+    let weak = ui.as_weak();
+    ui.on_trace_select_archive_requested(move |trace_id: SharedString| {
+        let ui = weak.unwrap();
+        let selected = with_state(|st| {
+            let mut guard = st
+                .trace_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let ok = guard.select_archive(trace_id.as_str());
+            if ok {
+                let snap = guard.snapshot();
+                apply_trace_snapshot(&ui, &snap);
+            }
+            ok
+        });
+        if selected {
+            ui.set_trace_active_tab(0);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_trace_refresh_archives_requested(move || {
+        let ui = weak.unwrap();
+        update_trace_in_memory(&ui, |ctrl| {
+            ctrl.refresh_archives();
+            ctrl.snapshot()
+        });
+    });
+
+    let weak = ui.as_weak();
+    ui.on_trace_refresh_apps_requested(move || {
+        let ui = weak.unwrap();
+        start_scan(&ui);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_trace_close_requested(move || {
+        let ui = weak.unwrap();
+        update_trace_in_memory(&ui, |ctrl| {
+            let _ = ctrl.close();
+            ctrl.snapshot()
+        });
+    });
+
     ui.show()?;
     let drop_weak = ui.as_weak();
     match drag_drop::install_drop_files_on_current_thread(move |paths| {
@@ -5174,5 +5429,41 @@ mod tests {
             }
         }
         let _ = std::any::type_name::<SettingsDrawerHarness>();
+    }
+
+    #[test]
+    fn traced_filter_pill_and_row_status_work() {
+        let mut st = State {
+            today: (2026, 6, 10),
+            ..Default::default()
+        };
+        let mut traced_app = InstalledApp {
+            key_name: "TracedApp".into(),
+            name: "Traced Demo".into(),
+            install_date: "2026-06-09".into(),
+            uninstall_string: r"C:\Traced\uninst.exe".into(),
+            ..Default::default()
+        };
+        traced_app.set_traced(true, Some("trace_demo_001"));
+
+        let plain_app = InstalledApp {
+            key_name: "PlainApp".into(),
+            name: "Plain Demo".into(),
+            install_date: "2026-06-09".into(),
+            uninstall_string: r"C:\Plain\uninst.exe".into(),
+            ..Default::default()
+        };
+
+        st.set_apps(vec![traced_app, plain_app], 2.0);
+        assert_eq!(st.cached_rows[0].row_status, ROW_STATUS_TRACED);
+        assert!(st.cached_rows[0].source_badge.contains("已追踪"));
+        assert_eq!(st.cached_rows[1].row_status, ROW_STATUS_RECENT);
+
+        st.filters = QuickFilters {
+            traced: true,
+            ..Default::default()
+        };
+        st.recompute();
+        assert_eq!(st.visible, vec![0]);
     }
 }

@@ -6,6 +6,7 @@ import { BatchLeftoverGroupUi, BatchQueueDialog, BatchQueueItemUi } from "./batc
 import { SettingsDrawer } from "./settings_drawer.slint";
 import { UndoDrawer, UndoItemRowUi, UndoTxRowUi } from "./undo_drawer.slint";
 import { ForceCleanDialog, ForceCleanPreviewUi } from "./force_clean_dialog.slint";
+import { TraceArchiveRowUi, TraceDialog, TraceFileRowUi, TraceRegRowUi } from "./trace_dialog.slint";
 
 export {
     AppRowUi,
@@ -281,6 +282,7 @@ export component AppWindow inherits Window {
     in-out property <bool> filter-broken: false;
     in-out property <bool> filter-unused-180d: false;
     in-out property <bool> filter-unsigned: false;
+    in-out property <bool> filter-traced: false;
 
     // ---- 右侧可折叠详情抽屉 ----
     in-out property <bool> drawer-open: true;
@@ -448,11 +450,37 @@ export component AppWindow inherits Window {
     in property <string> force-clean-cleanup-summary: "";
     in property <string> force-clean-tx-id: "";
 
+    // ---- 安装并追踪向导（P3-1 TraceDialog） ----
+    in property <bool> trace-dialog-visible: false;
+    in-out property <string> trace-installer-path: "";
+    in-out property <string> trace-extra-args: "";
+    in-out property <bool> trace-keep-temp-files: false;
+    in property <int> trace-phase-code: 0;
+    in property <bool> trace-engine-usn-elevated: false;
+    in property <string> trace-engine-mode-label: "用户态监控降级模式";
+    in property <string> trace-engine-mode-detail: "";
+    in property <string> trace-status-banner-title: "正在追踪安装（请完成安装向导）…";
+    in property <string> trace-status-banner-detail: "";
+    in property <string> trace-error-message: "";
+    in property <string> trace-associated-app-name: "";
+    in property <string> trace-associated-app-id: "";
+    in property <string> trace-installer-sha256: "";
+    in property <string> trace-integrity-label: "";
+    in property <int> trace-integrity-code: 0;
+    in property <string> trace-duration-text: "";
+    in property <int> trace-created-files-count: 0;
+    in property <int> trace-reg-changes-count: 0;
+    in property <int> trace-filtered-noise-count: 0;
+    in property <[TraceFileRowUi]> trace-file-rows;
+    in property <[TraceRegRowUi]> trace-reg-rows;
+    in property <[TraceArchiveRowUi]> trace-archive-rows;
+    in-out property <int> trace-active-tab: 0;
+
     // ---- UI -> Rust ----
     callback search-changed(string);
     callback sort-column(int, bool);
     callback category-changed(int);
-    callback filter-changed(bool, bool, bool, bool, bool);
+    callback filter-changed(bool, bool, bool, bool, bool, bool);
     callback uninstall-clicked(int);
     callback uninstall-app-requested(int);
     callback refresh-clicked();
@@ -491,6 +519,15 @@ export component AppWindow inherits Window {
     callback force-clean-confirm-cleanup-requested();
     callback force-clean-open-undo-center-requested();
     callback force-clean-close-requested();
+    callback trace-open-requested();
+    callback trace-browse-installer-requested();
+    callback trace-start-requested(string, string, bool);
+    callback trace-cancel-wait-requested();
+    callback trace-locate-path-requested(string);
+    callback trace-select-archive-requested(string);
+    callback trace-refresh-archives-requested();
+    callback trace-refresh-apps-requested();
+    callback trace-close-requested();
     callback incomplete-uninstall-continue-scan();
     callback incomplete-uninstall-skip-scan();
     callback request-remove-broken(int);
@@ -599,6 +636,15 @@ export component AppWindow inherits Window {
                 clicked => {
                     root.ctx-menu-visible = false;
                     root.force-clean-open-requested();
+                }
+            }
+
+            Button {
+                text: "安装并追踪…";
+                enabled: !root.busy;
+                clicked => {
+                    root.ctx-menu-visible = false;
+                    root.trace-open-requested();
                 }
             }
 
@@ -775,7 +821,7 @@ export component AppWindow inherits Window {
                 toggled => {
                     root.ctx-menu-visible = false;
                     root.filter-recent-7d = !root.filter-recent-7d;
-                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned);
+                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned, root.filter-traced);
                 }
             }
 
@@ -785,7 +831,7 @@ export component AppWindow inherits Window {
                 toggled => {
                     root.ctx-menu-visible = false;
                     root.filter-gt-1gb = !root.filter-gt-1gb;
-                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned);
+                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned, root.filter-traced);
                 }
             }
 
@@ -795,7 +841,7 @@ export component AppWindow inherits Window {
                 toggled => {
                     root.ctx-menu-visible = false;
                     root.filter-broken = !root.filter-broken;
-                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned);
+                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned, root.filter-traced);
                 }
             }
 
@@ -806,7 +852,7 @@ export component AppWindow inherits Window {
                 toggled => {
                     root.ctx-menu-visible = false;
                     root.filter-unused-180d = !root.filter-unused-180d;
-                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned);
+                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned, root.filter-traced);
                 }
             }
 
@@ -817,17 +863,22 @@ export component AppWindow inherits Window {
                 toggled => {
                     root.ctx-menu-visible = false;
                     root.filter-unsigned = !root.filter-unsigned;
-                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned);
+                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned, root.filter-traced);
                 }
             }
 
             FilterPill {
                 label: "已追踪";
-                enabled-pill: false;
-                disabled-tip: "将在 P3 接入 Install & Trace 后启用";
+                checked: root.filter-traced;
+                enabled-pill: true;
+                toggled => {
+                    root.ctx-menu-visible = false;
+                    root.filter-traced = !root.filter-traced;
+                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned, root.filter-traced);
+                }
             }
 
-            if root.filter-recent-7d || root.filter-gt-1gb || root.filter-broken || root.filter-unused-180d || root.filter-unsigned : Rectangle {
+            if root.filter-recent-7d || root.filter-gt-1gb || root.filter-broken || root.filter-unused-180d || root.filter-unsigned || root.filter-traced : Rectangle {
                 height: 24px;
                 border-radius: 12px;
                 background: clear-touch.has-hover
@@ -843,7 +894,8 @@ export component AppWindow inherits Window {
                         root.filter-broken = false;
                         root.filter-unused-180d = false;
                         root.filter-unsigned = false;
-                        root.filter-changed(false, false, false, false, false);
+                        root.filter-traced = false;
+                        root.filter-changed(false, false, false, false, false, false);
                     }
                 }
 
@@ -1922,6 +1974,61 @@ export component AppWindow inherits Window {
         }
         close-requested => {
             root.force-clean-close-requested();
+        }
+    }
+
+    // Install & Trace（安装并追踪）向导对话框
+    TraceDialog {
+        width: 100%;
+        height: 100%;
+        visible-dialog: root.trace-dialog-visible;
+        installer-path <=> root.trace-installer-path;
+        extra-args <=> root.trace-extra-args;
+        keep-temp-files <=> root.trace-keep-temp-files;
+        phase-code: root.trace-phase-code;
+        engine-usn-elevated: root.trace-engine-usn-elevated;
+        engine-mode-label: root.trace-engine-mode-label;
+        engine-mode-detail: root.trace-engine-mode-detail;
+        status-banner-title: root.trace-status-banner-title;
+        status-banner-detail: root.trace-status-banner-detail;
+        error-message: root.trace-error-message;
+        associated-app-name: root.trace-associated-app-name;
+        associated-app-id: root.trace-associated-app-id;
+        installer-sha256: root.trace-installer-sha256;
+        integrity-label: root.trace-integrity-label;
+        integrity-code: root.trace-integrity-code;
+        trace-duration-text: root.trace-duration-text;
+        created-files-count: root.trace-created-files-count;
+        reg-changes-count: root.trace-reg-changes-count;
+        filtered-noise-count: root.trace-filtered-noise-count;
+        file-rows: root.trace-file-rows;
+        reg-rows: root.trace-reg-rows;
+        archive-rows: root.trace-archive-rows;
+        active-tab <=> root.trace-active-tab;
+
+        browse-installer-requested => {
+            root.trace-browse-installer-requested();
+        }
+        start-trace-requested(path, args, keep_temp) => {
+            root.trace-start-requested(path, args, keep_temp);
+        }
+        cancel-wait-requested => {
+            root.trace-cancel-wait-requested();
+        }
+        locate-path-requested(path) => {
+            root.trace-locate-path-requested(path);
+        }
+        select-archive-requested(tid) => {
+            root.trace-select-archive-requested(tid);
+        }
+        refresh-archives-requested => {
+            root.trace-refresh-archives-requested();
+        }
+        refresh-apps-requested => {
+            root.trace-refresh-apps-requested();
+        }
+        close-requested => {
+            root.trace-close-requested();
         }
     }
 }
