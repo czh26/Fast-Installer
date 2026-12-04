@@ -119,12 +119,13 @@ pub enum Request {
         path: String,
         dry_run: bool,
     },
-    /// 运行进程并等待进程树退出（由 P1-2 实现 Job Object 等待逻辑）
+    /// 运行进程并等待进程树退出（由 Job Object 完成端口等待全进程树归零）
     RunProcessAndWait {
         file: String,
         params: String,
         working_dir: Option<String>,
         timeout_ms: Option<u64>,
+        wait_msi_mutex: bool,
     },
     /// 通知 Worker 优雅退出
     Shutdown,
@@ -158,7 +159,11 @@ pub enum Response {
     /// 对 [`Request::RunProcessAndWait`] 的执行结果
     ProcessWaitResult {
         exit_code: u32,
+        peak_processes: u32,
+        total_processes_spawned: u32,
+        elapsed_ms: u64,
         timed_out: bool,
+        cancelled: bool,
         note: String,
     },
     /// 通用确认响应（用于 `Handshake`、`Shutdown` 等）
@@ -357,6 +362,7 @@ mod tests {
                 params: "/S".to_owned(),
                 working_dir: Some(r"C:\Program Files\Example".to_owned()),
                 timeout_ms: Some(30_000),
+                wait_msi_mutex: true,
             },
             Request::Shutdown,
         ];
@@ -398,7 +404,11 @@ mod tests {
             },
             Response::ProcessWaitResult {
                 exit_code: 0,
+                peak_processes: 2,
+                total_processes_spawned: 2,
+                elapsed_ms: 1520,
                 timed_out: false,
+                cancelled: false,
                 note: "正常退出".to_owned(),
             },
             Response::Ack,

@@ -1,7 +1,14 @@
-//! 启动程序自带的卸载器。
+//! 程序卸载调度与命令行解析模块。
 //!
-//! 使用 `ShellExecuteW` 而不是 `CreateProcess`：当卸载器的清单要求管理员权限时，
-//! ShellExecute 会自动弹出 UAC，而 CreateProcess 会直接失败（ERROR_ELEVATION_REQUIRED）。
+//! - [`runner`]：基于 Windows Job Object 的进程树等待、MSI 互斥量探测、提权 Worker 委托与静默期兜底判定；
+//! - 本模块继续导出历史公共函数 [`uninstall_command`]、[`split_command`]、[`expand_env`]，并保留已弃用的 [`launch_uninstaller`]。
+
+pub mod runner;
+
+pub use runner::{
+    CommandSpec, CompletionFallback, RunOptions, RunOutcome, UninstallCompletionStatus,
+    UninstallError, is_msi_installer_busy, run_and_wait_tree, run_local_process_tree,
+};
 
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -11,6 +18,9 @@ use windows::core::{HSTRING, PCWSTR, w};
 use crate::model::InstalledApp;
 
 /// 启动指定程序的卸载器（不等待其结束）。
+///
+/// 请改用 [`runner::run_and_wait_tree`]，以通过 Job Object 准确等待整个卸载进程树结束。
+#[deprecated(note = "请改用 runner::run_and_wait_tree")]
 pub fn launch_uninstaller(app: &InstalledApp) -> Result<(), String> {
     let (file, params) = uninstall_command(app)?;
 
@@ -44,7 +54,7 @@ pub fn launch_uninstaller(app: &InstalledApp) -> Result<(), String> {
     }
 }
 
-/// 计算最终要执行的 (可执行文件, 参数)。
+/// 计算最终要执行的 `(可执行文件, 参数)`。
 pub fn uninstall_command(app: &InstalledApp) -> Result<(String, String), String> {
     // MSI 程序：直接用 msiexec /x {GUID}，比注册表里的 UninstallString（常常是 /I 修改模式）更可靠
     if app.is_msi && is_guid(&app.key_name) {
@@ -64,7 +74,7 @@ pub fn uninstall_command(app: &InstalledApp) -> Result<(String, String), String>
     Ok((file, params))
 }
 
-/// 把命令行拆成 (可执行文件, 参数)。
+/// 把命令行拆成 `(可执行文件, 参数)`。
 ///
 /// 注册表里的 UninstallString 格式五花八门：
 /// - `"C:\Program Files\App\uninst.exe" /S`

@@ -13,6 +13,10 @@ use uninstaller_core::ipc::{
     IpcError, PROTOCOL_VERSION, Request, RequestEnvelope, Response, ResponseEnvelope, UserContext,
     enable_worker_privileges, execute_delete_registry_key, spawn_parent_watchdog,
 };
+use uninstaller_core::uninstall::runner::{
+    CommandSpec, IPC_ERR_CODE_MSI_BUSY, RunOptions, UninstallError, is_msi_command,
+    is_msi_installer_busy, run_local_process_tree,
+};
 
 const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -238,17 +242,71 @@ fn dispatch_request(user_ctx: UserContext, payload: Request) -> Response {
             params,
             working_dir,
             timeout_ms,
-        } => Response::ProcessWaitResult {
-            exit_code: 0,
-            timed_out: false,
-            note: format!(
-                "占位返回（Job Object 进程树等待将由 P1-2 完善）：file={file}, params={params}, working_dir={working_dir:?}, timeout_ms={timeout_ms:?}"
-            ),
-        },
+            wait_msi_mutex,
+        } => {
+            let spec = CommandSpec {
+                file,
+                params,
+                working_dir,
+                ..Default::default()
+            };
+            if (wait_msi_mutex || is_msi_command(&spec)) && is_msi_installer_busy() {
+                return Response::Error {
+                    code: IPC_ERR_CODE_MSI_BUSY,
+                    message: UninstallError::MsiBusy.to_string(),
+                };
+            }
+            let opts = RunOptions {
+                timeout: timeout_ms.map(Duration::from_millis),
+                cancel: None,
+                allow_elevation_via_worker: false,
+                wait_msi_mutex,
+                verify_quiet_period: false,
+            };
+            match run_local_process_tree(&spec, &opts) {
+                Ok(outcome) => {
+                    let note = if outcome.timed_out {
+                        "等待卸载进程树超时".to_owned()
+                    } else if outcome.cancelled {
+                        "已取消等待卸载进程树".to_owned()
+                    } else {
+                        format!(
+                            "进程树已退出（共 {} 个进程，峰值 {}，退出码 {}）",
+                            outcome.total_processes_spawned,
+                            outcome.peak_processes,
+                            outcome.root_exit_code
+                        )
+                    };
+                    Response::ProcessWaitResult {
+                        exit_code: outcome.root_exit_code,
+                        peak_processes: outcome.peak_processes,
+                        total_processes_spawned: outcome.total_processes_spawned,
+                        elapsed_ms: u64::try_from(outcome.elapsed.as_millis()).unwrap_or(u64::MAX),
+                        timed_out: outcome.timed_out,
+                        cancelled: outcome.cancelled,
+                        note,
+                    }
+                }
+                Err(err) => Response::Error {
+                    code: uninstall_error_code(&err),
+                    message: err.to_string(),
+                },
+            }
+        }
         Request::Handshake { .. } => Response::Error {
             code: 4002,
             message: "连接已完成握手，禁止重复发送 Handshake".to_owned(),
         },
+    }
+}
+
+fn uninstall_error_code(err: &UninstallError) -> u32 {
+    match err {
+        UninstallError::MsiBusy => IPC_ERR_CODE_MSI_BUSY,
+        UninstallError::ElevationRequired => 740,
+        UninstallError::MissingCommand | UninstallError::InvalidArgument(_) => 400,
+        UninstallError::Win32 { code, .. } => *code,
+        UninstallError::Ipc(ipc_err) => ipc_error_code(ipc_err),
     }
 }
 
