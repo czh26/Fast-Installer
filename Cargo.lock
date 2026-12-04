@@ -5156,6 +5156,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "uninstaller-shell"
+version = "0.1.0"
+dependencies = [
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+]
+
+[[package]]
 name = "unty"
 version = "0.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

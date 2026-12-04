@@ -17,6 +17,7 @@
 //! - [`logger`]：按日滚动操作日志与 10MB×5 自动轮转
 //! - [`workflow`]：卸载主流程状态机与前后端/CLI 共用编排器
 //! - [`search`]：多音字拼音与 `nucleo` 模糊打分搜索引擎
+//! - [`shell_reg`]：Win11 原生一级右键菜单（Sparse Package）注册与经典 HKCU 自动回退
 //! - [`ipc`]：普通权限主进程与提权 Worker 之间的安全命名管道 IPC
 
 pub mod broken_entry;
@@ -33,6 +34,7 @@ pub mod report;
 pub mod safety;
 pub mod search;
 pub mod settings;
+pub mod shell_reg;
 pub mod sources;
 pub mod trace;
 pub mod uninstall;
@@ -127,6 +129,22 @@ pub use settings::{
     AppLanguage, AppSettings, AppTheme, DEFAULT_QUARANTINE_MAX_GB, MAX_QUARANTINE_MAX_GB,
     MAX_RETENTION_DAYS, MIN_QUARANTINE_MAX_GB, MIN_RETENTION_DAYS, SETTINGS_FILE_NAME,
     SettingsError, default_settings_path, settings_path_with,
+};
+pub use shell_reg::{
+    APPX_MANIFEST_TEMPLATE, CLSID_FAST_UNINSTALLER_MENU, CLSID_FAST_UNINSTALLER_MENU_STR,
+    CLSID_LOCATE_SUBCOMMAND, CLSID_LOCATE_SUBCOMMAND_STR, CLSID_UNLOCK_SUBCOMMAND,
+    CLSID_UNLOCK_SUBCOMMAND_STR, DEFAULT_APP_EXE_NAME, DEFAULT_DEV_PUBLISHER,
+    DEFAULT_SHELL_DLL_NAME, DEFAULT_SHELL_PACKAGE_VERSION, DEFAULT_SPARSE_MSIX_NAME,
+    DevCertAndPackageGuide, DevCertPackageScriptConfig, ManifestConfig, ManifestValidationReport,
+    OsBuildInfo, SHELL_PACKAGE_NAME, ShellArtifacts, ShellMenuActiveMode,
+    ShellMenuRegistrationOutcome, ShellRegError, SparsePackageDeployResult,
+    SparsePackageRemoveResult, SparseRegisterOptions, WIN11_MIN_BUILD, Win11ContextMenuOptions,
+    Win11MenuStatus, Win11ShellPrerequisites, build_dev_sparse_package_commands,
+    detect_win11_shell_prerequisites, detect_windows_build, disable_win11_context_menu,
+    enable_win11_context_menu_with_fallback, locate_shell_dll_and_exe, path_to_file_uri,
+    query_win11_context_menu_status, register_win11_sparse_package,
+    register_win11_sparse_package_with_progress, render_appx_manifest,
+    unregister_win11_sparse_package, validate_appx_manifest_xml,
 };
 pub use sources::{
     AllSourcesScanResult, MergeExample, MergeOutput, MergeReason, SourceError, SourceStats,
