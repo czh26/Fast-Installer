@@ -77,22 +77,24 @@ impl UserContext {
 }
 
 /// 注册表根键。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RegistryHive {
     /// `HKEY_LOCAL_MACHINE`
+    #[default]
     Hklm,
     /// 对应当前桌面用户的 `HKEY_CURRENT_USER`（在 Worker 中映射到 `HKEY_USERS\<user_sid>`）
     Hkcu,
 }
 
 /// 注册表视图（64 位 / 32 位重定向视图 / 默认视图）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RegistryView {
     /// 强制 64 位原生视图（`KEY_WOW64_64KEY`）
     Native64,
     /// 强制 32 位视图（`KEY_WOW64_32KEY`，即 `WOW6432Node`）
     Wow6432,
     /// 系统默认视图
+    #[default]
     Default,
 }
 
@@ -203,6 +205,67 @@ pub enum Request {
         mode: IpcFileOpMode,
         dry_run: bool,
     },
+    /// 备份系统服务注册表键（`HKLM\SYSTEM\CurrentControlSet\Services\<service_name>`）
+    BackupServiceRegistry {
+        service_name: String,
+        output_hive_path: String,
+        reg_text_path: String,
+        tree_snapshot_path: String,
+        dry_run: bool,
+    },
+    /// 停止并删除指定 Windows 服务或驱动
+    DeleteService {
+        service_name: String,
+        stop_timeout_ms: u64,
+        dry_run: bool,
+    },
+    /// 还原系统服务注册表键
+    RestoreServiceRegistry {
+        service_name: String,
+        hive_path: Option<String>,
+        entries: Vec<IpcRegKeyEntry>,
+        overwrite: bool,
+        dry_run: bool,
+    },
+    /// 备份计划任务 XML 并从 Task Scheduler 删除任务
+    BackupAndDeleteTask { task_path: String, dry_run: bool },
+    /// 按备份的完整 XML 重新注册计划任务
+    RestoreTask {
+        task_path: String,
+        xml: String,
+        overwrite: bool,
+        dry_run: bool,
+    },
+    /// 备份并移除指定 Windows 防火墙规则
+    BackupAndDeleteFirewallRule {
+        rule_name: String,
+        application_name: String,
+        direction: String,
+        dry_run: bool,
+    },
+    /// 按快照重新添加 Windows 防火墙规则
+    RestoreFirewallRule {
+        snapshot_json: String,
+        overwrite: bool,
+        dry_run: bool,
+    },
+    /// 无损修改或还原系统/用户 PATH 环境变量注册表值
+    ModifyEnvPath {
+        hive: RegistryHive,
+        key_path: String,
+        value_name: String,
+        remove_segment: Option<String>,
+        insert_segment: Option<(String, usize)>,
+        restore_raw: Option<(u32, Vec<u8>)>,
+        broadcast: bool,
+        dry_run: bool,
+    },
+    /// Debug 专用：创建或清理名为 `FastUninstallerTest_*` 的管理员手测系统对象
+    #[cfg(debug_assertions)]
+    DebugSetupTestObjects {
+        install_dir: String,
+        cleanup_only: bool,
+    },
     /// 通知 Worker 优雅退出
     Shutdown,
 }
@@ -281,6 +344,47 @@ pub enum Response {
         sharing_violation: bool,
         access_denied: bool,
         dry_run: bool,
+        message: String,
+    },
+    /// 对 [`Request::BackupServiceRegistry`] 的执行结果
+    BackupServiceRegistryResult {
+        saved_hive: bool,
+        saved_reg_text: bool,
+        dry_run: bool,
+        message: String,
+    },
+    /// 对 [`Request::DeleteService`] / [`Request::RestoreServiceRegistry`] 的执行结果
+    ServiceOpResult {
+        succeeded: bool,
+        marked_for_reboot: bool,
+        message: String,
+    },
+    /// 对 [`Request::BackupAndDeleteTask`] / [`Request::RestoreTask`] 的执行结果
+    TaskOpResult {
+        succeeded: bool,
+        task_xml: Option<String>,
+        message: String,
+    },
+    /// 对 [`Request::BackupAndDeleteFirewallRule`] / [`Request::RestoreFirewallRule`] 的执行结果
+    FirewallOpResult {
+        succeeded: bool,
+        snapshot_json: Option<String>,
+        message: String,
+    },
+    /// 对 [`Request::ModifyEnvPath`] 的执行结果
+    EnvPathOpResult {
+        succeeded: bool,
+        backup_reg_type: u32,
+        backup_raw_bytes: Vec<u8>,
+        backup_value_name: String,
+        removed_index: Option<usize>,
+        message: String,
+    },
+    /// Debug 专用测试对象操作结果
+    #[cfg(debug_assertions)]
+    DebugTestObjectsResult {
+        created: Vec<String>,
+        cleaned: Vec<String>,
         message: String,
     },
     /// 通用确认响应（用于 `Handshake`、`Shutdown` 等）
@@ -528,6 +632,57 @@ mod tests {
                 mode: IpcFileOpMode::MoveToQuarantine,
                 dry_run: true,
             },
+            Request::DeleteService {
+                service_name: "DemoSvc".to_owned(),
+                stop_timeout_ms: 5000,
+                dry_run: true,
+            },
+            Request::BackupServiceRegistry {
+                service_name: "DemoSvc".to_owned(),
+                output_hive_path: r"C:\Q\svc.hiv".to_owned(),
+                reg_text_path: r"C:\Q\svc.reg".to_owned(),
+                tree_snapshot_path: r"C:\Q\svc.json".to_owned(),
+                dry_run: true,
+            },
+            Request::RestoreServiceRegistry {
+                service_name: "DemoSvc".to_owned(),
+                hive_path: Some(r"C:\Q\svc.hiv".to_owned()),
+                entries: Vec::new(),
+                overwrite: true,
+                dry_run: true,
+            },
+            Request::BackupAndDeleteTask {
+                task_path: r"\DemoTask".to_owned(),
+                dry_run: true,
+            },
+            Request::RestoreTask {
+                task_path: r"\DemoTask".to_owned(),
+                xml: "<Task/>".to_owned(),
+                overwrite: true,
+                dry_run: true,
+            },
+            Request::BackupAndDeleteFirewallRule {
+                rule_name: "DemoRule".to_owned(),
+                application_name: r"C:\App\demo.exe".to_owned(),
+                direction: "出站".to_owned(),
+                dry_run: true,
+            },
+            Request::RestoreFirewallRule {
+                snapshot_json: "{}".to_owned(),
+                overwrite: true,
+                dry_run: true,
+            },
+            Request::ModifyEnvPath {
+                hive: RegistryHive::Hklm,
+                key_path: r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
+                    .to_owned(),
+                value_name: "Path".to_owned(),
+                remove_segment: Some(r"C:\App\bin".to_owned()),
+                insert_segment: None,
+                restore_raw: None,
+                broadcast: true,
+                dry_run: true,
+            },
             Request::Shutdown,
         ];
 
@@ -609,6 +764,35 @@ mod tests {
                 access_denied: false,
                 dry_run: false,
                 message: "已移动至隔离区".to_owned(),
+            },
+            Response::BackupServiceRegistryResult {
+                saved_hive: true,
+                saved_reg_text: true,
+                dry_run: false,
+                message: "已备份服务注册表".to_owned(),
+            },
+            Response::ServiceOpResult {
+                succeeded: true,
+                marked_for_reboot: false,
+                message: "已停止并删除服务".to_owned(),
+            },
+            Response::TaskOpResult {
+                succeeded: true,
+                task_xml: Some("<Task/>".to_owned()),
+                message: "已备份并删除任务".to_owned(),
+            },
+            Response::FirewallOpResult {
+                succeeded: true,
+                snapshot_json: Some("{}".to_owned()),
+                message: "已删除防火墙规则".to_owned(),
+            },
+            Response::EnvPathOpResult {
+                succeeded: true,
+                backup_reg_type: 2,
+                backup_raw_bytes: vec![0, 0],
+                backup_value_name: "Path".to_owned(),
+                removed_index: Some(1),
+                message: "已更新 PATH".to_owned(),
             },
             Response::Ack,
             Response::Error {

@@ -8,9 +8,25 @@
 //! 输出的 [`LeftoverItem`] 默认将 `confidence` 与 `data_nature` 设为 `Unknown`，
 //! 留待后续安全引擎（P1-4）做路径前缀树排他校验与个人数据分级。
 
+pub(crate) mod com_util;
+#[cfg(debug_assertions)]
+pub mod debug_fixtures;
+pub mod env_path;
 pub mod files;
+pub mod firewall;
 pub mod registry;
+pub mod services;
 pub mod shortcuts;
+pub mod tasks;
+
+#[cfg(debug_assertions)]
+pub use debug_fixtures::{
+    DebugTestObjectsReport, cleanup_debug_test_objects, create_debug_test_objects,
+    default_debug_fixture_dir,
+};
+pub use env_path::EnvPathTarget;
+pub use registry::{packed_guid_to_standard, standard_guid_to_packed};
+pub use services::{ParsedServiceImage, parse_service_image_path};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -315,6 +331,35 @@ pub struct RegistryRootOverride {
     pub run_bases: Vec<String>,
 }
 
+/// 扩展注册表（文件关联、右键菜单、COM、MSI、SharedDLLs、MUI/兼容缓存）扫描根路径覆盖项。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExtendedRegistryOverride {
+    /// 逻辑归属根键标识（`HKCU` 或 `HKLM`）。
+    pub hive: RegistryHive,
+    /// 逻辑归属视图标识。
+    pub view: RegistryView,
+    /// 物理访问根键（单测统一设 `RegistryHive::Hkcu`）。
+    pub physical_hive: RegistryHive,
+    /// `Classes` 根路径列表（含 `SOFTWARE\Classes`、`SOFTWARE\Classes\WOW6432Node` 等）。
+    pub classes_bases: Vec<String>,
+    /// `Explorer\FileExts` 键路径。
+    pub file_exts_base: Option<String>,
+    /// `RegisteredApplications` 键路径。
+    pub registered_apps_base: Option<String>,
+    /// `SharedDLLs` 键路径。
+    pub shared_dlls_base: Option<String>,
+    /// `MUICache` 键路径列表。
+    pub mui_cache_bases: Vec<String>,
+    /// `AppCompatFlags` 缓存键路径列表（`Compatibility Assistant\Store`、`Layers`）。
+    pub app_compat_bases: Vec<String>,
+    /// MSI `Installer` 根路径列表（例如 `SOFTWARE\Classes\Installer` 或 `SOFTWARE\Microsoft\Installer`）。
+    pub msi_classes_installer_bases: Vec<String>,
+    /// MSI `CurrentVersion\Installer\UserData` 根路径。
+    pub msi_userdata_base: Option<String>,
+    /// MSI `CurrentVersion\Installer\Folders` 键路径。
+    pub msi_folders_base: Option<String>,
+}
+
 /// 残留扫描所需的目录、权限与全量软件上下文。
 #[derive(Debug, Clone, Default)]
 pub struct ScanContext {
@@ -344,6 +389,12 @@ pub struct ScanContext {
     pub shortcut_dirs: Vec<ShortcutSearchDir>,
     /// 注册表根路径覆盖（`None` 时扫描系统真实 `HKCU`/`HKLM`；`Some` 时仅扫描覆盖列表）。
     pub registry_roots_override: Option<Vec<RegistryRootOverride>>,
+    /// 扩展注册表扫描路径覆盖（单测隔离专用；`None` 且 `registry_roots_override` 为 `None` 时扫系统真实路径）。
+    pub extended_registry_override: Option<Vec<ExtendedRegistryOverride>>,
+    /// 是否扫描系统级对象（Windows 服务、计划任务、防火墙规则、`PATH` 环境变量及全局扩展注册表）。
+    pub scan_system_objects: bool,
+    /// MSI 原卸载器是否已执行完毕（仅在此后或 `Uninstall\{GUID}` 已失效时扫描 MSI Installer 残留）。
+    pub msi_uninstaller_finished: bool,
     /// 当前进程是否已获得管理员提权令牌。
     pub is_elevated: bool,
     /// 机器上当前已安装的全部软件清单（供后续 P1-4 安全排他校验使用）。
@@ -426,6 +477,9 @@ impl ScanContext {
             user_profile,
             shortcut_dirs,
             registry_roots_override: None,
+            extended_registry_override: None,
+            scan_system_objects: true,
+            msi_uninstaller_finished: false,
             is_elevated: is_current_process_elevated(),
             installed_apps,
         }
@@ -435,6 +489,9 @@ impl ScanContext {
     pub fn empty_for_test() -> Self {
         Self {
             registry_roots_override: Some(Vec::new()),
+            extended_registry_override: Some(Vec::new()),
+            scan_system_objects: false,
+            msi_uninstaller_finished: false,
             ..Default::default()
         }
     }
@@ -469,26 +526,61 @@ pub fn scan_leftovers(app: &InstalledApp, ctx: &ScanContext) -> ScanReport {
         };
     }
 
-    let (file_res, (shortcut_res, reg_res)) = rayon::join(
-        || files::scan_files(app, &terms, ctx),
-        || {
-            rayon::join(
-                || shortcuts::scan_shortcuts(app, &terms, ctx),
-                || registry::scan_registry(app, &terms, ctx),
-            )
-        },
-    );
+    let (file_res, (shortcut_res, (reg_res, (svc_res, (task_res, (fw_res, env_res)))))) =
+        rayon::join(
+            || files::scan_files(app, &terms, ctx),
+            || {
+                rayon::join(
+                    || shortcuts::scan_shortcuts(app, &terms, ctx),
+                    || {
+                        rayon::join(
+                            || registry::scan_registry(app, &terms, ctx),
+                            || {
+                                rayon::join(
+                                    || services::scan_services(app, &terms, ctx),
+                                    || {
+                                        rayon::join(
+                                            || tasks::scan_tasks(app, &terms, ctx),
+                                            || {
+                                                rayon::join(
+                                                    || firewall::scan_firewall(app, &terms, ctx),
+                                                    || env_path::scan_env_path(app, &terms, ctx),
+                                                )
+                                            },
+                                        )
+                                    },
+                                )
+                            },
+                        )
+                    },
+                )
+            },
+        );
 
     let mut skipped_reasons = Vec::new();
     skipped_reasons.extend(file_res.skipped_reasons);
     skipped_reasons.extend(shortcut_res.skipped_reasons);
     skipped_reasons.extend(reg_res.skipped_reasons);
+    skipped_reasons.extend(svc_res.skipped_reasons);
+    skipped_reasons.extend(task_res.skipped_reasons);
+    skipped_reasons.extend(fw_res.skipped_reasons);
+    skipped_reasons.extend(env_res.skipped_reasons);
 
-    let mut all_items =
-        Vec::with_capacity(file_res.items.len() + shortcut_res.items.len() + reg_res.items.len());
+    let total_cap = file_res.items.len()
+        + shortcut_res.items.len()
+        + reg_res.items.len()
+        + svc_res.items.len()
+        + task_res.items.len()
+        + fw_res.items.len()
+        + env_res.items.len();
+    let mut all_items = Vec::with_capacity(total_cap);
     all_items.extend(file_res.items);
     all_items.extend(shortcut_res.items);
     all_items.extend(reg_res.items);
+    all_items.extend(svc_res.items);
+    all_items.extend(task_res.items);
+    all_items.extend(fw_res.items);
+    all_items.extend(env_res.items);
 
     let items = deduplicate_items(all_items);
 
@@ -567,6 +659,16 @@ fn build_stable_item_id(kind: LeftoverKind, location: &LeftoverLocation) -> Stri
         LeftoverKind::RegKey => "regk",
         LeftoverKind::RegValue => "regv",
         LeftoverKind::Shortcut => "lnk",
+        LeftoverKind::Service => "svc",
+        LeftoverKind::ScheduledTask => "task",
+        LeftoverKind::FirewallRule => "fw",
+        LeftoverKind::EnvPathSegment => "envp",
+        LeftoverKind::SharedDllDecrement => "sdll",
+        LeftoverKind::FileAssoc => "fass",
+        LeftoverKind::ContextMenu => "ctxm",
+        LeftoverKind::ComObject => "com",
+        LeftoverKind::MsiResidue => "msi",
+        LeftoverKind::MuiAndCompat => "mui",
     };
     let dedup_key = location_dedup_key(location);
     let hash = fnv1a_128(format!("{prefix}:{dedup_key}").as_bytes());
@@ -611,6 +713,62 @@ fn location_dedup_key(location: &LeftoverLocation) -> String {
                 None => format!("reg:{h}:{v}:{k}"),
             }
         }
+        LeftoverLocation::Service { name, .. } => {
+            format!("svc:{}", name.trim().to_lowercase())
+        }
+        LeftoverLocation::ScheduledTask { task_path, .. } => {
+            format!("task:{}", task_path.trim().to_lowercase())
+        }
+        LeftoverLocation::FirewallRule {
+            name,
+            direction,
+            application_name,
+            ..
+        } => format!(
+            "fw:{}::{}::{}",
+            name.trim().to_lowercase(),
+            direction.trim().to_lowercase(),
+            application_name.trim().to_lowercase()
+        ),
+        LeftoverLocation::EnvPathSegment {
+            hive,
+            key_path,
+            value_name,
+            segment,
+        } => {
+            let h = match hive {
+                RegistryHive::Hklm => "hklm",
+                RegistryHive::Hkcu => "hkcu",
+            };
+            format!(
+                "envp:{h}:{}::{}::{}",
+                key_path.trim().trim_matches('\\').to_lowercase(),
+                value_name.trim().to_lowercase(),
+                segment.trim().to_lowercase()
+            )
+        }
+        LeftoverLocation::SharedDllRef {
+            hive,
+            view,
+            key_path,
+            value_name,
+            ..
+        } => {
+            let h = match hive {
+                RegistryHive::Hklm => "hklm",
+                RegistryHive::Hkcu => "hkcu",
+            };
+            let v = match view {
+                RegistryView::Native64 => "64",
+                RegistryView::Wow6432 => "32",
+                RegistryView::Default => "def",
+            };
+            format!(
+                "sdll:{h}:{v}:{}::{}",
+                key_path.trim().trim_matches('\\').to_lowercase(),
+                value_name.trim().to_lowercase()
+            )
+        }
     }
 }
 
@@ -624,6 +782,10 @@ fn deduplicate_items(items: Vec<LeftoverItem>) -> Vec<LeftoverItem> {
             let existing = &mut out[idx];
             if item.kind == LeftoverKind::Shortcut && existing.kind == LeftoverKind::File {
                 existing.kind = LeftoverKind::Shortcut;
+            } else if matches!(existing.kind, LeftoverKind::RegKey | LeftoverKind::RegValue)
+                && !matches!(item.kind, LeftoverKind::RegKey | LeftoverKind::RegValue)
+            {
+                existing.kind = item.kind;
             }
             existing.size_bytes = existing.size_bytes.max(item.size_bytes);
             for ev in item.evidence {
@@ -658,8 +820,18 @@ fn kind_sort_order(kind: LeftoverKind) -> u8 {
         LeftoverKind::Dir => 0,
         LeftoverKind::File => 1,
         LeftoverKind::Shortcut => 2,
-        LeftoverKind::RegKey => 3,
-        LeftoverKind::RegValue => 4,
+        LeftoverKind::Service => 3,
+        LeftoverKind::ScheduledTask => 4,
+        LeftoverKind::FirewallRule => 5,
+        LeftoverKind::EnvPathSegment => 6,
+        LeftoverKind::RegKey => 7,
+        LeftoverKind::RegValue => 8,
+        LeftoverKind::SharedDllDecrement => 9,
+        LeftoverKind::FileAssoc => 10,
+        LeftoverKind::ContextMenu => 11,
+        LeftoverKind::ComObject => 12,
+        LeftoverKind::MsiResidue => 13,
+        LeftoverKind::MuiAndCompat => 14,
     }
 }
 

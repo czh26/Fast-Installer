@@ -27,9 +27,9 @@ use crate::model::{InstalledApp, LeftoverItem, LeftoverLocation};
 use crate::safety::SafetyApproved;
 
 use super::reg_hive::{
-    backup_registry_key, backup_registry_value, delete_registry_key_direct,
-    delete_registry_value_direct, registry_target_exists, restore_registry_key,
-    restore_registry_value,
+    RegRestoreOutcome, backup_and_decrement_shared_dll, backup_registry_key, backup_registry_value,
+    check_shared_dll_restore_conflict, delete_registry_key_direct, delete_registry_value_direct,
+    registry_target_exists, restore_registry_key, restore_registry_value, restore_shared_dll_ref,
 };
 use super::restore_point::create_restore_point_async;
 use super::tx::{
@@ -398,6 +398,15 @@ fn execute_pending_items_in_manifest(
 
         let item_stem = format!("item_{:04}", idx + 1);
         let location = manifest.items[idx].location.clone();
+        let should_backup = matches!(
+            opts.delete_mode,
+            DeleteMode::Quarantine | DeleteMode::RecycleBin
+        );
+        let worker_client = if opts.enable_elevated_fallback {
+            client
+        } else {
+            None
+        };
 
         let step_res = match location {
             LeftoverLocation::Path(path) => {
@@ -447,89 +456,169 @@ fn execute_pending_items_in_manifest(
                 view,
                 key_path,
                 value_name,
-            } => {
-                let should_backup = matches!(
-                    opts.delete_mode,
-                    DeleteMode::Quarantine | DeleteMode::RecycleBin
-                );
-                let worker_client = if opts.enable_elevated_fallback {
-                    client
-                } else {
-                    None
-                };
-
-                match value_name {
-                    None => {
-                        let backup_res = if should_backup {
-                            match backup_registry_key(
-                                &user_ctx,
-                                hive,
-                                view,
-                                &key_path,
-                                &reg_dir,
-                                &item_stem,
-                                worker_client,
-                            ) {
-                                Ok(art) => {
-                                    manifest.items[idx].reg_backup = Some(art);
-                                    Ok(())
-                                }
-                                Err(err) => Err(err),
-                            }
-                        } else {
-                            Ok(())
-                        };
-
-                        match backup_res {
-                            Ok(()) => {
-                                match delete_registry_key_direct(
-                                    &user_ctx,
-                                    hive,
-                                    view,
-                                    &key_path,
-                                    worker_client,
-                                ) {
-                                    Ok(_) => Ok(()),
-                                    Err(err) => Err(err),
-                                }
+            } => match value_name {
+                None => {
+                    let backup_res = if should_backup {
+                        match backup_registry_key(
+                            &user_ctx,
+                            hive,
+                            view,
+                            &key_path,
+                            &reg_dir,
+                            &item_stem,
+                            worker_client,
+                        ) {
+                            Ok(art) => {
+                                manifest.items[idx].reg_backup = Some(art);
+                                Ok(())
                             }
                             Err(err) => Err(err),
                         }
-                    }
-                    Some(vname) => {
-                        let backup_res = if should_backup {
-                            match backup_registry_value(
-                                &user_ctx, hive, view, &key_path, &vname, &reg_dir, &item_stem,
-                            ) {
-                                Ok(art) => {
-                                    manifest.items[idx].reg_backup = Some(art);
-                                    Ok(())
-                                }
-                                Err(err) => Err(err),
-                            }
-                        } else {
-                            Ok(())
-                        };
+                    } else {
+                        Ok(())
+                    };
 
-                        match backup_res {
-                            Ok(()) => {
-                                match delete_registry_value_direct(
-                                    &user_ctx,
-                                    hive,
-                                    view,
-                                    &key_path,
-                                    &vname,
-                                    worker_client,
-                                ) {
-                                    Ok(_) => Ok(()),
-                                    Err(err) => Err(err),
-                                }
-                            }
-                            Err(err) => Err(err),
-                        }
+                    match backup_res {
+                        Ok(()) => delete_registry_key_direct(
+                            &user_ctx,
+                            hive,
+                            view,
+                            &key_path,
+                            worker_client,
+                        )
+                        .map(|_| ()),
+                        Err(err) => Err(err),
                     }
                 }
+                Some(vname) => {
+                    let backup_res = if should_backup {
+                        match backup_registry_value(
+                            &user_ctx, hive, view, &key_path, &vname, &reg_dir, &item_stem,
+                        ) {
+                            Ok(art) => {
+                                manifest.items[idx].reg_backup = Some(art);
+                                Ok(())
+                            }
+                            Err(err) => Err(err),
+                        }
+                    } else {
+                        Ok(())
+                    };
+
+                    match backup_res {
+                        Ok(()) => delete_registry_value_direct(
+                            &user_ctx,
+                            hive,
+                            view,
+                            &key_path,
+                            &vname,
+                            worker_client,
+                        )
+                        .map(|_| ()),
+                        Err(err) => Err(err),
+                    }
+                }
+            },
+            LeftoverLocation::Service {
+                name,
+                display_name,
+                service_type,
+                is_driver,
+                binary_path,
+            } => crate::leftovers::services::backup_and_delete_service(
+                &user_ctx,
+                &name,
+                &display_name,
+                service_type,
+                is_driver,
+                &binary_path,
+                &reg_dir,
+                &item_stem,
+                should_backup,
+                worker_client,
+            )
+            .map(|(snap_path, reg_art, _marked_reboot)| {
+                manifest.items[idx].quarantine_path = snap_path;
+                manifest.items[idx].reg_backup = reg_art;
+                manifest.items[idx].external_quarantine = false;
+            }),
+            LeftoverLocation::ScheduledTask { task_path, .. } => {
+                crate::leftovers::tasks::backup_and_delete_task(
+                    &task_path,
+                    &reg_dir,
+                    &item_stem,
+                    should_backup,
+                    worker_client,
+                )
+                .map(|snap_path| {
+                    manifest.items[idx].quarantine_path = snap_path;
+                    manifest.items[idx].external_quarantine = false;
+                })
             }
+            LeftoverLocation::FirewallRule {
+                name,
+                direction,
+                application_name,
+                ..
+            } => crate::leftovers::firewall::backup_and_delete_firewall_rule(
+                &name,
+                &application_name,
+                &direction,
+                &reg_dir,
+                &item_stem,
+                should_backup,
+                worker_client,
+            )
+            .map(|snap_path| {
+                manifest.items[idx].quarantine_path = snap_path;
+                manifest.items[idx].external_quarantine = false;
+            }),
+            LeftoverLocation::EnvPathSegment {
+                hive,
+                key_path,
+                value_name,
+                segment,
+            } => {
+                let broadcast = !key_path
+                    .to_ascii_lowercase()
+                    .starts_with(r"software\fastuninstallertest\");
+                crate::leftovers::env_path::backup_and_remove_env_path_segment(
+                    &user_ctx,
+                    hive,
+                    &key_path,
+                    &value_name,
+                    &segment,
+                    &reg_dir,
+                    &item_stem,
+                    should_backup,
+                    broadcast,
+                    worker_client,
+                )
+                .map(|snap_path| {
+                    manifest.items[idx].quarantine_path = snap_path;
+                    manifest.items[idx].external_quarantine = false;
+                })
+            }
+            LeftoverLocation::SharedDllRef {
+                hive,
+                view,
+                key_path,
+                value_name,
+                ..
+            } => backup_and_decrement_shared_dll(
+                &user_ctx,
+                hive,
+                view,
+                &key_path,
+                &value_name,
+                &reg_dir,
+                &item_stem,
+                should_backup,
+                worker_client,
+            )
+            .map(|opt_art| {
+                manifest.items[idx].reg_backup = opt_art;
+            }),
         };
 
         match step_res {
@@ -856,141 +945,197 @@ fn restore_selected_indices(
         let target_label = item_snapshot.location.display_path();
         let item_id = item_snapshot.id.clone();
 
-        match &item_snapshot.location {
-            LeftoverLocation::Path(_) => {
-                match restore_fs_item(
-                    &item_snapshot,
+        let unified_res: Result<UnifiedRestoreOutcome, QuarantineError> = match &item_snapshot
+            .location
+        {
+            LeftoverLocation::Path(_) => restore_fs_item(
+                &item_snapshot,
+                opts.conflict_policy,
+                opts.simulate_cross_volume,
+                client,
+            )
+            .map(|out| match out {
+                FsRestoreOutcome::Restored {
+                    used_cross_volume_copy,
+                } => {
+                    let mode_desc = if used_cross_volume_copy {
+                        "跨卷复制并校验还原"
+                    } else {
+                        "同卷移动还原"
+                    };
+                    UnifiedRestoreOutcome::Restored(format!("已成功还原（{mode_desc}）"))
+                }
+                FsRestoreOutcome::Skipped { reason } => UnifiedRestoreOutcome::Skipped(reason),
+                FsRestoreOutcome::Conflict { target, detail } => {
+                    UnifiedRestoreOutcome::Conflict { target, detail }
+                }
+            }),
+            LeftoverLocation::Registry { .. } => match &item_snapshot.reg_backup {
+                None => Err(QuarantineError::RegistryRestore(
+                    "缺少注册表备份索引，无法还原".to_owned(),
+                )),
+                Some(art) => {
+                    let res = if art.is_single_value {
+                        restore_registry_value(
+                            &manifest.user_ctx,
+                            art,
+                            opts.conflict_policy,
+                            client,
+                        )
+                    } else {
+                        restore_registry_key(&manifest.user_ctx, art, opts.conflict_policy, client)
+                    };
+                    res.map(|r| reg_outcome_to_unified(r, "已还原注册表"))
+                }
+            },
+            LeftoverLocation::Service { .. } => match &item_snapshot.quarantine_path {
+                None => Err(QuarantineError::RegistryRestore(
+                    "缺少服务快照文件 (.svc.json)，无法还原服务配置".to_owned(),
+                )),
+                Some(snap_path) => crate::leftovers::services::restore_service_from_snapshot(
+                    &manifest.user_ctx,
+                    snap_path,
                     opts.conflict_policy,
-                    opts.simulate_cross_volume,
                     client,
-                ) {
-                    Ok(FsRestoreOutcome::Restored {
-                        used_cross_volume_copy,
-                    }) => {
-                        manifest.items[idx].status = ItemExecStatus::Restored;
-                        manifest.items[idx].error_message = None;
-                        restored_count += 1;
-                        let mode_desc = if used_cross_volume_copy {
-                            "跨卷复制并校验还原"
-                        } else {
-                            "同卷移动还原"
-                        };
-                        outcomes.push(ItemRestoreOutcome {
-                            item_id,
-                            target: target_label,
-                            restored: true,
-                            skipped: false,
-                            message: format!("已成功还原（{mode_desc}）"),
-                        });
+                )
+                .map(|r| reg_outcome_to_unified(r, "已还原服务注册表配置（需要重启系统后生效）")),
+            },
+            LeftoverLocation::ScheduledTask { .. } => match &item_snapshot.quarantine_path {
+                None => Err(QuarantineError::InvalidArgument(
+                    "缺少计划任务备份 XML 快照 (.task.json)，无法还原".to_owned(),
+                )),
+                Some(snap_path) => crate::leftovers::tasks::restore_task_from_snapshot(
+                    snap_path,
+                    opts.conflict_policy,
+                    client,
+                )
+                .map(|out| match out {
+                    crate::leftovers::tasks::TaskRestoreOutcome::Restored { method } => {
+                        UnifiedRestoreOutcome::Restored(format!("已还原计划任务（{method}）"))
                     }
-                    Ok(FsRestoreOutcome::Skipped { reason }) => {
-                        skipped_count += 1;
-                        outcomes.push(ItemRestoreOutcome {
-                            item_id,
-                            target: target_label,
-                            restored: false,
-                            skipped: true,
-                            message: reason,
-                        });
+                    crate::leftovers::tasks::TaskRestoreOutcome::Skipped { reason } => {
+                        UnifiedRestoreOutcome::Skipped(reason)
                     }
-                    Ok(FsRestoreOutcome::Conflict { target, detail }) => {
-                        conflicts.push(RestoreConflict {
-                            item_id: item_id.clone(),
-                            target,
-                            detail: detail.clone(),
-                        });
-                        skipped_count += 1;
-                        outcomes.push(ItemRestoreOutcome {
-                            item_id,
-                            target: target_label,
-                            restored: false,
-                            skipped: true,
-                            message: detail,
-                        });
+                    crate::leftovers::tasks::TaskRestoreOutcome::Conflict { target, detail } => {
+                        UnifiedRestoreOutcome::Conflict { target, detail }
                     }
-                    Err(err) => {
-                        failed_count += 1;
-                        let msg = err.to_string();
-                        manifest.items[idx].error_message = Some(format!("还原失败：{msg}"));
-                        outcomes.push(ItemRestoreOutcome {
-                            item_id,
-                            target: target_label,
-                            restored: false,
-                            skipped: false,
-                            message: msg,
-                        });
+                }),
+            },
+            LeftoverLocation::FirewallRule { .. } => match &item_snapshot.quarantine_path {
+                None => Err(QuarantineError::InvalidArgument(
+                    "缺少防火墙规则备份快照 (.fw.json)，无法还原".to_owned(),
+                )),
+                Some(snap_path) => crate::leftovers::firewall::restore_firewall_rule_from_snapshot(
+                    snap_path,
+                    opts.conflict_policy,
+                    client,
+                )
+                .map(|out| match out {
+                    crate::leftovers::firewall::FirewallRestoreOutcome::Restored { method } => {
+                        UnifiedRestoreOutcome::Restored(format!("已还原防火墙规则（{method}）"))
+                    }
+                    crate::leftovers::firewall::FirewallRestoreOutcome::Skipped { reason } => {
+                        UnifiedRestoreOutcome::Skipped(reason)
+                    }
+                    crate::leftovers::firewall::FirewallRestoreOutcome::Conflict {
+                        target,
+                        detail,
+                    } => UnifiedRestoreOutcome::Conflict { target, detail },
+                }),
+            },
+            LeftoverLocation::EnvPathSegment { key_path, .. } => {
+                match &item_snapshot.quarantine_path {
+                    None => Err(QuarantineError::InvalidArgument(
+                        "缺少 PATH 环境变量快照 (.envpath.json)，无法还原".to_owned(),
+                    )),
+                    Some(snap_path) => {
+                        let broadcast = !key_path
+                            .to_ascii_lowercase()
+                            .starts_with(r"software\fastuninstallertest\");
+                        crate::leftovers::env_path::restore_env_path_from_snapshot(
+                            &manifest.user_ctx,
+                            snap_path,
+                            opts.conflict_policy,
+                            broadcast,
+                            client,
+                        )
+                        .map(|out| match out {
+                            crate::leftovers::env_path::EnvPathRestoreOutcome::Restored {
+                                method,
+                            } => UnifiedRestoreOutcome::Restored(format!(
+                                "已还原环境变量 PATH 分段（{method}）"
+                            )),
+                            crate::leftovers::env_path::EnvPathRestoreOutcome::Skipped {
+                                reason,
+                            } => UnifiedRestoreOutcome::Skipped(reason),
+                            crate::leftovers::env_path::EnvPathRestoreOutcome::Conflict {
+                                target,
+                                detail,
+                            } => UnifiedRestoreOutcome::Conflict { target, detail },
+                        })
                     }
                 }
             }
-            LeftoverLocation::Registry { .. } => {
-                let Some(art) = &item_snapshot.reg_backup else {
-                    failed_count += 1;
-                    let msg = "缺少注册表备份索引，无法还原".to_owned();
-                    outcomes.push(ItemRestoreOutcome {
-                        item_id,
-                        target: target_label,
-                        restored: false,
-                        skipped: false,
-                        message: msg,
-                    });
-                    continue;
-                };
-                let reg_res = if art.is_single_value {
-                    restore_registry_value(&manifest.user_ctx, art, opts.conflict_policy, client)
-                } else {
-                    restore_registry_key(&manifest.user_ctx, art, opts.conflict_policy, client)
-                };
-                match reg_res {
-                    Ok(super::reg_hive::RegRestoreOutcome::Restored { method }) => {
-                        manifest.items[idx].status = ItemExecStatus::Restored;
-                        manifest.items[idx].error_message = None;
-                        restored_count += 1;
-                        outcomes.push(ItemRestoreOutcome {
-                            item_id,
-                            target: target_label,
-                            restored: true,
-                            skipped: false,
-                            message: format!("已还原注册表（{method}）"),
-                        });
-                    }
-                    Ok(super::reg_hive::RegRestoreOutcome::Skipped { reason }) => {
-                        skipped_count += 1;
-                        outcomes.push(ItemRestoreOutcome {
-                            item_id,
-                            target: target_label,
-                            restored: false,
-                            skipped: true,
-                            message: reason,
-                        });
-                    }
-                    Ok(super::reg_hive::RegRestoreOutcome::Conflict { target, detail }) => {
-                        conflicts.push(RestoreConflict {
-                            item_id: item_id.clone(),
-                            target,
-                            detail: detail.clone(),
-                        });
-                        skipped_count += 1;
-                        outcomes.push(ItemRestoreOutcome {
-                            item_id,
-                            target: target_label,
-                            restored: false,
-                            skipped: true,
-                            message: detail,
-                        });
-                    }
-                    Err(err) => {
-                        failed_count += 1;
-                        let msg = err.to_string();
-                        manifest.items[idx].error_message = Some(format!("还原失败：{msg}"));
-                        outcomes.push(ItemRestoreOutcome {
-                            item_id,
-                            target: target_label,
-                            restored: false,
-                            skipped: false,
-                            message: msg,
-                        });
-                    }
+            LeftoverLocation::SharedDllRef { .. } => match &item_snapshot.reg_backup {
+                None => Err(QuarantineError::RegistryRestore(
+                    "缺少 SharedDLLs 引用计数备份快照，无法还原".to_owned(),
+                )),
+                Some(art) => {
+                    restore_shared_dll_ref(&manifest.user_ctx, art, opts.conflict_policy, client)
+                        .map(|r| reg_outcome_to_unified(r, "已还原 SharedDLLs 引用计数"))
                 }
+            },
+        };
+
+        match unified_res {
+            Ok(UnifiedRestoreOutcome::Restored(message)) => {
+                manifest.items[idx].status = ItemExecStatus::Restored;
+                manifest.items[idx].error_message = None;
+                restored_count += 1;
+                outcomes.push(ItemRestoreOutcome {
+                    item_id,
+                    target: target_label,
+                    restored: true,
+                    skipped: false,
+                    message,
+                });
+            }
+            Ok(UnifiedRestoreOutcome::Skipped(reason)) => {
+                skipped_count += 1;
+                outcomes.push(ItemRestoreOutcome {
+                    item_id,
+                    target: target_label,
+                    restored: false,
+                    skipped: true,
+                    message: reason,
+                });
+            }
+            Ok(UnifiedRestoreOutcome::Conflict { target, detail }) => {
+                conflicts.push(RestoreConflict {
+                    item_id: item_id.clone(),
+                    target,
+                    detail: detail.clone(),
+                });
+                skipped_count += 1;
+                outcomes.push(ItemRestoreOutcome {
+                    item_id,
+                    target: target_label,
+                    restored: false,
+                    skipped: true,
+                    message: detail,
+                });
+            }
+            Err(err) => {
+                failed_count += 1;
+                let msg = err.to_string();
+                manifest.items[idx].error_message = Some(format!("还原失败：{msg}"));
+                outcomes.push(ItemRestoreOutcome {
+                    item_id,
+                    target: target_label,
+                    restored: false,
+                    skipped: false,
+                    message: msg,
+                });
             }
         }
 
@@ -1019,6 +1164,24 @@ fn restore_selected_indices(
     })
 }
 
+enum UnifiedRestoreOutcome {
+    Restored(String),
+    Skipped(String),
+    Conflict { target: String, detail: String },
+}
+
+fn reg_outcome_to_unified(outcome: RegRestoreOutcome, prefix: &str) -> UnifiedRestoreOutcome {
+    match outcome {
+        RegRestoreOutcome::Restored { method } => {
+            UnifiedRestoreOutcome::Restored(format!("{prefix}（{method}）"))
+        }
+        RegRestoreOutcome::Skipped { reason } => UnifiedRestoreOutcome::Skipped(reason),
+        RegRestoreOutcome::Conflict { target, detail } => {
+            UnifiedRestoreOutcome::Conflict { target, detail }
+        }
+    }
+}
+
 fn check_item_restore_conflict(
     user_ctx: &UserContext,
     item: &QuarantinedItem,
@@ -1045,6 +1208,68 @@ fn check_item_restore_conflict(
                     item_id: item.id.clone(),
                     target: item.location.display_path(),
                     detail: "目标注册表键或值已被重新创建".to_owned(),
+                }));
+            }
+            Ok(None)
+        }
+        LeftoverLocation::Service { name, .. } => {
+            let scm_exists =
+                crate::leftovers::services::check_service_exists(name).unwrap_or(false);
+            let reg_exists = match &item.reg_backup {
+                Some(art) => registry_target_exists(user_ctx, art)?,
+                None => false,
+            };
+            if scm_exists || reg_exists {
+                return Ok(Some(RestoreConflict {
+                    item_id: item.id.clone(),
+                    target: item.location.display_path(),
+                    detail: "目标服务或其注册表配置键已存在（覆盖将需要重启生效）".to_owned(),
+                }));
+            }
+            Ok(None)
+        }
+        LeftoverLocation::ScheduledTask { task_path, .. } => {
+            if crate::leftovers::tasks::check_task_exists_local(task_path).unwrap_or(false) {
+                return Ok(Some(RestoreConflict {
+                    item_id: item.id.clone(),
+                    target: item.location.display_path(),
+                    detail: "目标计划任务已重新存在".to_owned(),
+                }));
+            }
+            Ok(None)
+        }
+        LeftoverLocation::FirewallRule { name, .. } => {
+            if crate::leftovers::firewall::check_firewall_rule_exists_local(name).unwrap_or(false) {
+                return Ok(Some(RestoreConflict {
+                    item_id: item.id.clone(),
+                    target: item.location.display_path(),
+                    detail: "同名防火墙规则已存在".to_owned(),
+                }));
+            }
+            Ok(None)
+        }
+        LeftoverLocation::EnvPathSegment { .. } => {
+            let Some(snap_path) = &item.quarantine_path else {
+                return Ok(None);
+            };
+            if crate::leftovers::env_path::check_env_segment_exists(user_ctx, snap_path)? {
+                return Ok(Some(RestoreConflict {
+                    item_id: item.id.clone(),
+                    target: item.location.display_path(),
+                    detail: "目标 PATH 分段已存在于当前环境变量中".to_owned(),
+                }));
+            }
+            Ok(None)
+        }
+        LeftoverLocation::SharedDllRef { .. } => {
+            let Some(art) = &item.reg_backup else {
+                return Ok(None);
+            };
+            if let Some(detail) = check_shared_dll_restore_conflict(user_ctx, art)? {
+                return Ok(Some(RestoreConflict {
+                    item_id: item.id.clone(),
+                    target: item.location.display_path(),
+                    detail,
                 }));
             }
             Ok(None)

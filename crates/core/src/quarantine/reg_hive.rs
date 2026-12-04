@@ -43,7 +43,7 @@ use crate::ipc::protocol::{
 };
 use crate::ipc::{
     OwnedHandle, enable_single_privilege, validate_and_normalize_reg_path,
-    validate_and_normalize_reg_value_parent,
+    validate_and_normalize_reg_value_parent, validate_and_normalize_service_name,
 };
 
 use super::tx::ConflictPolicy;
@@ -190,7 +190,8 @@ pub fn backup_registry_key(
 
     // 1) 始终写入结构化 JSON 快照（100% 无损保留全部 REG_* 类型与字节）
     let snapshot_file = backup_dir.join(format!("{stem}.snapshot.json"));
-    let json_bytes = serde_json::to_vec_pretty(&tree)?;
+    let json_bytes = serde_json::to_vec_pretty(&tree)
+        .map_err(|e| crate::ipc::IpcError::Serialize(e.to_string()))?;
     fs::write(to_win32_long_path(&snapshot_file), json_bytes)?;
 
     // 2) 始终生成 UTF-16 LE 带 BOM 的标准 Windows Registry Editor Version 5.00 `.reg` 文件
@@ -789,7 +790,10 @@ pub(crate) fn write_utf16le_bom_file(path: &Path, text: &str) -> Result<(), Quar
     Ok(())
 }
 
-fn capture_key_recursive(key: &Key, depth: usize) -> Result<RegKeySnapshot, QuarantineError> {
+pub(crate) fn capture_key_recursive(
+    key: &Key,
+    depth: usize,
+) -> Result<RegKeySnapshot, QuarantineError> {
     if depth >= MAX_REG_TREE_DEPTH {
         return Err(QuarantineError::RegistryBackup(format!(
             "注册表嵌套深度超过上限（{MAX_REG_TREE_DEPTH} 层），已中止防止环路"
@@ -1094,7 +1098,7 @@ pub(crate) fn write_ipc_entries_local(
     Ok((keys_written, values_written))
 }
 
-fn flatten_tree_to_ipc_entries(node: &RegKeySnapshot) -> Vec<IpcRegKeyEntry> {
+pub(crate) fn flatten_tree_to_ipc_entries(node: &RegKeySnapshot) -> Vec<IpcRegKeyEntry> {
     let mut out = Vec::new();
     collect_ipc_entries(node, "", &mut out);
     out
@@ -1123,7 +1127,7 @@ fn collect_ipc_entries(node: &RegKeySnapshot, rel: &str, out: &mut Vec<IpcRegKey
     }
 }
 
-fn set_raw_reg_value(key: &Key, val: &RegValueSnapshot) -> Result<(), QuarantineError> {
+pub(crate) fn set_raw_reg_value(key: &Key, val: &RegValueSnapshot) -> Result<(), QuarantineError> {
     let name_h = HSTRING::from(val.name.as_str());
     let data = if val.raw_bytes.is_empty() {
         Some(&[][..])
@@ -1147,7 +1151,7 @@ fn set_raw_reg_value(key: &Key, val: &RegValueSnapshot) -> Result<(), Quarantine
     }
 }
 
-fn check_reg_key_exists(
+pub(crate) fn check_reg_key_exists(
     user_ctx: &UserContext,
     hive: RegistryHive,
     view: RegistryView,
@@ -1359,4 +1363,691 @@ fn format_display_key(hive: RegistryHive, view: RegistryView, subkey: &str) -> S
 
 fn display_value_name(name: &str) -> &str {
     if name.is_empty() { "(默认)" } else { name }
+}
+
+/// 供提权 Worker 处理 [`Request::BackupServiceRegistry`]。
+pub fn worker_exec_backup_service_registry(
+    user_ctx: &UserContext,
+    service_name: &str,
+    output_hive_path: &str,
+    reg_text_path: &str,
+    tree_snapshot_path: &str,
+    dry_run: bool,
+) -> Result<Response, crate::ipc::IpcError> {
+    let (_clean, norm_path) = validate_and_normalize_service_name(service_name)?;
+    if dry_run {
+        let exists = crate::ipc::check_registry_key_exists(
+            user_ctx,
+            RegistryHive::Hklm,
+            RegistryView::Native64,
+            &norm_path,
+        )?;
+        return Ok(Response::BackupServiceRegistryResult {
+            saved_hive: false,
+            saved_reg_text: false,
+            dry_run: true,
+            message: format!("[演练模式] 将备份服务键 HKLM\\{norm_path}（存在={exists}）"),
+        });
+    }
+
+    let snap_path = Path::new(tree_snapshot_path);
+    let reg_path = Path::new(reg_text_path);
+    let hive_path = Path::new(output_hive_path);
+    if let Some(p) = snap_path.parent() {
+        fs::create_dir_all(to_win32_long_path(p))?;
+    }
+    if let Some(p) = reg_path.parent() {
+        fs::create_dir_all(to_win32_long_path(p))?;
+    }
+    if let Some(p) = hive_path.parent() {
+        fs::create_dir_all(to_win32_long_path(p))?;
+    }
+
+    let key = open_reg_key_with_ctx(
+        user_ctx,
+        RegistryHive::Hklm,
+        RegistryView::Native64,
+        &norm_path,
+        false,
+        false,
+    )
+    .map_err(|err| crate::ipc::IpcError::Win32 {
+        context: "RegOpenKeyExW(service)",
+        code: err.code().0 as u32,
+        message: err.message(),
+    })?;
+    let root = capture_key_recursive(&key, 0).map_err(|e| crate::ipc::IpcError::Win32 {
+        context: "capture_service_registry",
+        code: 0,
+        message: e.to_string(),
+    })?;
+    drop(key);
+
+    let tree = RegTreeSnapshot {
+        hive: RegistryHive::Hklm,
+        view: RegistryView::Native64,
+        key_path: norm_path.clone(),
+        root,
+    };
+    let json_bytes = serde_json::to_vec_pretty(&tree)
+        .map_err(|e| crate::ipc::IpcError::Serialize(e.to_string()))?;
+    fs::write(to_win32_long_path(snap_path), json_bytes)?;
+
+    let reg_text = format_reg_v5_text(&tree);
+    write_utf16le_bom_file(reg_path, &reg_text).map_err(|e| crate::ipc::IpcError::Win32 {
+        context: "write_service_reg_text",
+        code: 0,
+        message: e.to_string(),
+    })?;
+
+    let hive_res = save_binary_hive_local(
+        user_ctx,
+        RegistryHive::Hklm,
+        RegistryView::Native64,
+        &norm_path,
+        hive_path,
+    );
+    let (saved_hive, msg) = match hive_res {
+        Ok(()) => (true, format!("已完整导出服务键 Hive 与文本：{norm_path}")),
+        Err(reason) => (
+            false,
+            format!("已导出服务键 JSON 与 .reg（.hiv 跳过：{reason}）"),
+        ),
+    };
+
+    Ok(Response::BackupServiceRegistryResult {
+        saved_hive,
+        saved_reg_text: true,
+        dry_run: false,
+        message: msg,
+    })
+}
+
+/// 供提权 Worker 处理 [`Request::RestoreServiceRegistry`]。
+pub fn worker_exec_restore_service_registry(
+    user_ctx: &UserContext,
+    service_name: &str,
+    hive_path: Option<&str>,
+    entries: &[IpcRegKeyEntry],
+    overwrite: bool,
+    dry_run: bool,
+) -> Result<Response, crate::ipc::IpcError> {
+    let (clean_name, norm_path) = validate_and_normalize_service_name(service_name)?;
+    let exists = crate::ipc::check_registry_key_exists(
+        user_ctx,
+        RegistryHive::Hklm,
+        RegistryView::Native64,
+        &norm_path,
+    )?;
+
+    if dry_run {
+        return Ok(Response::ServiceOpResult {
+            succeeded: true,
+            marked_for_reboot: false,
+            message: format!(
+                "[演练模式] 将还原服务注册表键 HKLM\\{norm_path}（当前存在={exists}）"
+            ),
+        });
+    }
+
+    if exists && !overwrite {
+        return Ok(Response::ServiceOpResult {
+            succeeded: false,
+            marked_for_reboot: false,
+            message: format!("服务注册表键已存在且未授权覆盖：HKLM\\{norm_path}"),
+        });
+    }
+
+    if let Some(hp) = hive_path
+        && Path::new(hp).is_file()
+        && restore_binary_hive_local(
+            user_ctx,
+            RegistryHive::Hklm,
+            RegistryView::Native64,
+            &norm_path,
+            Path::new(hp),
+            overwrite,
+        )
+        .is_ok()
+    {
+        return Ok(Response::ServiceOpResult {
+            succeeded: true,
+            marked_for_reboot: true,
+            message: format!("RegRestoreKeyW 已还原服务注册表 {norm_path}（需重启生效）"),
+        });
+    }
+
+    if exists
+        && overwrite
+        && let Ok(parent) = open_reg_key_with_ctx(
+            user_ctx,
+            RegistryHive::Hklm,
+            RegistryView::Native64,
+            r"SYSTEM\CurrentControlSet\Services",
+            true,
+            false,
+        )
+    {
+        let _ = parent.remove_tree(&clean_name);
+    }
+
+    match write_ipc_entries_local(
+        user_ctx,
+        RegistryHive::Hklm,
+        RegistryView::Native64,
+        &norm_path,
+        entries,
+    ) {
+        Ok((keys, vals)) => Ok(Response::ServiceOpResult {
+            succeeded: true,
+            marked_for_reboot: true,
+            message: format!("写入 {keys} 个服务子键与 {vals} 个值（需重启系统生效）"),
+        }),
+        Err(err) => Ok(Response::ServiceOpResult {
+            succeeded: false,
+            marked_for_reboot: false,
+            message: err.to_string(),
+        }),
+    }
+}
+
+/// 专用于系统服务场景：备份 `HKLM\SYSTEM\CurrentControlSet\Services\<service_name>` 完整键树
+/// （包含 JSON 结构化快照、`.reg` 文本与可选二进制 `.hiv`；非提权进程有 Worker 时通过 `BackupServiceRegistry` 完成）。
+pub(crate) fn backup_service_registry_key(
+    user_ctx: &UserContext,
+    service_name: &str,
+    backup_dir: &Path,
+    stem: &str,
+    client: Option<&ElevatedClient>,
+) -> Result<RegBackupArtifact, QuarantineError> {
+    let (clean_name, norm_path) = validate_and_normalize_service_name(service_name)
+        .map_err(|e| QuarantineError::RegistryBackup(e.to_string()))?;
+
+    fs::create_dir_all(backup_dir)?;
+
+    let snapshot_file = backup_dir.join(format!("{stem}.snapshot.json"));
+    let reg_file = backup_dir.join(format!("{stem}.reg"));
+    let hive_candidate = backup_dir.join(format!("{stem}.hiv"));
+
+    if !is_current_process_elevated()
+        && let Some(c) = client
+    {
+        let resp = c
+            .call(Request::BackupServiceRegistry {
+                service_name: clean_name,
+                output_hive_path: hive_candidate.display().to_string(),
+                reg_text_path: reg_file.display().to_string(),
+                tree_snapshot_path: snapshot_file.display().to_string(),
+                dry_run: false,
+            })
+            .map_err(map_ipc_err)?;
+        return match resp {
+            Response::BackupServiceRegistryResult {
+                saved_hive,
+                saved_reg_text,
+                message,
+                ..
+            } => {
+                if !saved_reg_text && !snapshot_file.is_file() {
+                    return Err(QuarantineError::RegistryBackup(format!(
+                        "Worker 备份服务注册表失败：{message}"
+                    )));
+                }
+                Ok(RegBackupArtifact {
+                    is_single_value: false,
+                    hive: RegistryHive::Hklm,
+                    view: RegistryView::Native64,
+                    key_path: norm_path,
+                    value_name: None,
+                    hive_file: if saved_hive && hive_candidate.is_file() {
+                        Some(hive_candidate)
+                    } else {
+                        None
+                    },
+                    hive_error: if saved_hive { None } else { Some(message) },
+                    reg_file,
+                    snapshot_file,
+                })
+            }
+            other => Err(QuarantineError::RegistryBackup(format!(
+                "Worker 备份服务注册表返回非预期响应：{other:?}"
+            ))),
+        };
+    }
+
+    let key = open_reg_key_with_ctx(
+        user_ctx,
+        RegistryHive::Hklm,
+        RegistryView::Native64,
+        &norm_path,
+        false,
+        false,
+    )
+    .map_err(|err| {
+        if is_access_denied_code(err.code().0 as u32) {
+            QuarantineError::AccessDenied {
+                path: PathBuf::from(format!("HKLM\\{norm_path}")),
+                message: format!("无权读取服务注册表键 {norm_path}：{}", err.message()),
+            }
+        } else {
+            QuarantineError::RegistryBackup(format!(
+                "打开服务注册表键 {norm_path} 失败（{:#010x}）：{}",
+                err.code().0,
+                err.message()
+            ))
+        }
+    })?;
+
+    let root_snapshot = capture_key_recursive(&key, 0)?;
+    drop(key);
+
+    let tree = RegTreeSnapshot {
+        hive: RegistryHive::Hklm,
+        view: RegistryView::Native64,
+        key_path: norm_path.clone(),
+        root: root_snapshot,
+    };
+
+    let json_bytes = serde_json::to_vec_pretty(&tree)
+        .map_err(|e| crate::ipc::IpcError::Serialize(e.to_string()))?;
+    fs::write(to_win32_long_path(&snapshot_file), json_bytes)?;
+
+    let reg_text = format_reg_v5_text(&tree);
+    write_utf16le_bom_file(&reg_file, &reg_text)?;
+
+    let (hive_file, hive_error) = match save_binary_hive_local(
+        user_ctx,
+        RegistryHive::Hklm,
+        RegistryView::Native64,
+        &norm_path,
+        &hive_candidate,
+    ) {
+        Ok(()) => (Some(hive_candidate), None),
+        Err(reason) => (None, Some(reason)),
+    };
+
+    Ok(RegBackupArtifact {
+        is_single_value: false,
+        hive: RegistryHive::Hklm,
+        view: RegistryView::Native64,
+        key_path: norm_path,
+        value_name: None,
+        hive_file,
+        hive_error,
+        reg_file,
+        snapshot_file,
+    })
+}
+
+/// 专用于系统服务场景：从备份产物还原 `HKLM\SYSTEM\CurrentControlSet\Services\<service_name>`（提示需要重启生效）。
+pub(crate) fn restore_service_registry_key(
+    user_ctx: &UserContext,
+    service_name: &str,
+    artifact: &RegBackupArtifact,
+    conflict_policy: ConflictPolicy,
+    client: Option<&ElevatedClient>,
+) -> Result<RegRestoreOutcome, QuarantineError> {
+    let (clean_name, norm_path) = validate_and_normalize_service_name(service_name)
+        .map_err(|e| QuarantineError::RegistryRestore(e.to_string()))?;
+
+    let target_display = format_display_key(RegistryHive::Hklm, RegistryView::Native64, &norm_path);
+    let exists = check_reg_key_exists(
+        user_ctx,
+        RegistryHive::Hklm,
+        RegistryView::Native64,
+        &norm_path,
+    )? || crate::leftovers::services::check_service_exists(&clean_name)
+        .unwrap_or(false);
+
+    if exists {
+        match conflict_policy {
+            ConflictPolicy::Skip => {
+                return Ok(RegRestoreOutcome::Skipped {
+                    reason: format!("服务注册表键 {target_display} 已存在，按跳过策略保留"),
+                });
+            }
+            ConflictPolicy::Ask => {
+                return Ok(RegRestoreOutcome::Conflict {
+                    target: target_display,
+                    detail: "目标服务或其注册表键已存在，需要确认是否覆盖".to_owned(),
+                });
+            }
+            ConflictPolicy::Overwrite => {}
+        }
+    }
+
+    let snapshot_bytes = fs::read(to_win32_long_path(&artifact.snapshot_file))?;
+    let tree: RegTreeSnapshot = serde_json::from_slice(&snapshot_bytes)?;
+
+    if !is_current_process_elevated() {
+        let Some(c) = client else {
+            return Err(QuarantineError::ElevationRequired(format!(
+                "还原系统服务注册表 {target_display} 需要管理员权限"
+            )));
+        };
+        let entries = flatten_tree_to_ipc_entries(&tree.root);
+        let resp = c
+            .call(Request::RestoreServiceRegistry {
+                service_name: clean_name,
+                hive_path: artifact
+                    .hive_file
+                    .as_ref()
+                    .filter(|p| p.is_file())
+                    .map(|p| p.display().to_string()),
+                entries,
+                overwrite: conflict_policy == ConflictPolicy::Overwrite,
+                dry_run: false,
+            })
+            .map_err(map_ipc_err)?;
+        return match resp {
+            Response::ServiceOpResult {
+                succeeded: true,
+                message,
+                ..
+            } => Ok(RegRestoreOutcome::Restored {
+                method: format!("{message}（需要重启系统后生效）"),
+            }),
+            Response::ServiceOpResult { message, .. } => Err(QuarantineError::RegistryRestore(
+                format!("Worker 还原服务注册表失败：{message}"),
+            )),
+            other => Err(QuarantineError::RegistryRestore(format!(
+                "Worker 还原服务注册表返回非预期响应：{other:?}"
+            ))),
+        };
+    }
+
+    restore_service_registry_local(
+        user_ctx,
+        &clean_name,
+        &norm_path,
+        artifact.hive_file.as_deref(),
+        &flatten_tree_to_ipc_entries(&tree.root),
+        exists && conflict_policy == ConflictPolicy::Overwrite,
+    )
+}
+
+pub(crate) fn restore_service_registry_local(
+    user_ctx: &UserContext,
+    clean_service_name: &str,
+    norm_path: &str,
+    hive_path: Option<&Path>,
+    entries: &[IpcRegKeyEntry],
+    overwrite_existing: bool,
+) -> Result<RegRestoreOutcome, QuarantineError> {
+    if let Some(hp) = hive_path
+        && hp.is_file()
+        && restore_binary_hive_local(
+            user_ctx,
+            RegistryHive::Hklm,
+            RegistryView::Native64,
+            norm_path,
+            hp,
+            overwrite_existing,
+        )
+        .is_ok()
+    {
+        return Ok(RegRestoreOutcome::Restored {
+            method: "RegRestoreKeyW 服务二进制 Hive 还原（需要重启系统后生效）".to_owned(),
+        });
+    }
+
+    if overwrite_existing
+        && let Ok(parent) = open_reg_key_with_ctx(
+            user_ctx,
+            RegistryHive::Hklm,
+            RegistryView::Native64,
+            r"SYSTEM\CurrentControlSet\Services",
+            true,
+            false,
+        )
+    {
+        let _ = parent.remove_tree(clean_service_name);
+    }
+
+    write_ipc_entries_local(
+        user_ctx,
+        RegistryHive::Hklm,
+        RegistryView::Native64,
+        norm_path,
+        entries,
+    )?;
+
+    Ok(RegRestoreOutcome::Restored {
+        method: "服务注册表键树结构化写回（需要重启系统后生效）".to_owned(),
+    })
+}
+
+fn decode_dword_value_bytes(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() >= 4 {
+        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    } else {
+        None
+    }
+}
+
+/// 清理 `SharedDLLs` 条目：先备份原 `REG_DWORD` 值；若当前计数 > 1 则安全减一，若 `<= 1` 则删除该单值。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn backup_and_decrement_shared_dll(
+    user_ctx: &UserContext,
+    hive: RegistryHive,
+    view: RegistryView,
+    raw_key_path: &str,
+    value_name: &str,
+    backup_dir: &Path,
+    stem: &str,
+    should_backup: bool,
+    client: Option<&ElevatedClient>,
+) -> Result<Option<RegBackupArtifact>, QuarantineError> {
+    let norm_path = validate_and_normalize_reg_value_parent(hive, raw_key_path)
+        .map_err(|e| QuarantineError::RegistryBackup(e.to_string()))?;
+
+    let live_key = match open_reg_key_with_ctx(user_ctx, hive, view, &norm_path, false, false) {
+        Ok(k) => k,
+        Err(err) if is_not_found_code(err.code().0 as u32) => return Ok(None),
+        Err(err) => {
+            return Err(QuarantineError::RegistryBackup(format!(
+                "读取 SharedDLLs 键 {norm_path} 失败：{}",
+                err.message()
+            )));
+        }
+    };
+
+    let live_val = match live_key.get_value(value_name) {
+        Ok(v) => v,
+        Err(err) if is_not_found_code(err.code().0 as u32) => return Ok(None),
+        Err(err) => {
+            return Err(QuarantineError::RegistryBackup(format!(
+                "读取 SharedDLLs 值 \"{value_name}\" 失败：{}",
+                err.message()
+            )));
+        }
+    };
+    let live_count = decode_dword_value_bytes(&live_val).unwrap_or(1);
+    drop(live_key);
+
+    let artifact = if should_backup {
+        Some(backup_registry_value(
+            user_ctx, hive, view, &norm_path, value_name, backup_dir, stem,
+        )?)
+    } else {
+        None
+    };
+
+    if live_count <= 1 {
+        delete_registry_value_direct(user_ctx, hive, view, &norm_path, value_name, client)?;
+        return Ok(artifact);
+    }
+
+    let new_count = live_count - 1;
+    let new_bytes = new_count.to_le_bytes().to_vec();
+    let reg_type = REG_DWORD.0;
+
+    if hive == RegistryHive::Hklm && !is_current_process_elevated() {
+        let Some(c) = client else {
+            return Err(QuarantineError::ElevationRequired(format!(
+                "修改 HKLM SharedDLLs 引用计数 \"{value_name}\" 需要管理员权限"
+            )));
+        };
+        let resp = c
+            .call(Request::PrivilegedRegWrite {
+                hive,
+                view,
+                key_path: norm_path,
+                entries: vec![IpcRegKeyEntry {
+                    subkey_rel: String::new(),
+                    values: vec![IpcRegValue {
+                        name: value_name.to_owned(),
+                        reg_type,
+                        raw_bytes: new_bytes,
+                    }],
+                }],
+                clear_existing_tree: false,
+                dry_run: false,
+            })
+            .map_err(map_ipc_err)?;
+        match resp {
+            Response::PrivilegedRegWriteResult { .. } => {}
+            other => {
+                return Err(QuarantineError::Win32 {
+                    context: "Worker PrivilegedRegWrite(SharedDLLs)",
+                    code: 0,
+                    message: format!("非预期响应：{other:?}"),
+                });
+            }
+        }
+    } else {
+        let write_key = open_reg_key_with_ctx(user_ctx, hive, view, &norm_path, true, false)
+            .map_err(|err| {
+                if is_access_denied_code(err.code().0 as u32) {
+                    QuarantineError::AccessDenied {
+                        path: PathBuf::from(format!("{hive:?}\\{norm_path}")),
+                        message: format!("无权写入 SharedDLLs 键 {norm_path}：{}", err.message()),
+                    }
+                } else {
+                    QuarantineError::Win32 {
+                        context: "open SharedDLLs write",
+                        code: err.code().0 as u32,
+                        message: err.message(),
+                    }
+                }
+            })?;
+        set_raw_reg_value(
+            &write_key,
+            &RegValueSnapshot {
+                name: value_name.to_owned(),
+                reg_type,
+                raw_bytes: new_bytes,
+            },
+        )?;
+    }
+
+    Ok(artifact)
+}
+
+/// 还原 `SharedDLLs` 减一备份：将原引用计数 DWORD 写回（若当前计数与预期减一后值不一致则按冲突策略处理）。
+pub(crate) fn restore_shared_dll_ref(
+    user_ctx: &UserContext,
+    artifact: &RegBackupArtifact,
+    conflict_policy: ConflictPolicy,
+    client: Option<&ElevatedClient>,
+) -> Result<RegRestoreOutcome, QuarantineError> {
+    let snapshot_bytes = fs::read(to_win32_long_path(&artifact.snapshot_file))?;
+    let single: RegSingleValueBackup = serde_json::from_slice(&snapshot_bytes)?;
+    let orig_count = decode_dword_value_bytes(&single.value.raw_bytes).unwrap_or(1);
+    let expected_decremented = orig_count.saturating_sub(1);
+
+    if let Some(curr_count) = read_live_shared_dll_dword(
+        user_ctx,
+        single.hive,
+        single.view,
+        &single.key_path,
+        &single.value.name,
+    )? {
+        if curr_count == orig_count {
+            return Ok(RegRestoreOutcome::Restored {
+                method: format!("SharedDLLs 引用计数已恢复为原值 ({orig_count})"),
+            });
+        }
+        if curr_count != expected_decremented {
+            let target = format!(
+                "{} -> {}",
+                format_display_key(single.hive, single.view, &single.key_path),
+                single.value.name
+            );
+            match conflict_policy {
+                ConflictPolicy::Skip => {
+                    return Ok(RegRestoreOutcome::Skipped {
+                        reason: format!(
+                            "SharedDLLs 当前计数为 {curr_count}（预期 {expected_decremented}），按跳过策略保留"
+                        ),
+                    });
+                }
+                ConflictPolicy::Ask => {
+                    return Ok(RegRestoreOutcome::Conflict {
+                        target,
+                        detail: format!(
+                            "SharedDLLs 当前计数为 {curr_count}（清理后应为 {expected_decremented}，备份原值为 {orig_count}），需要确认是否覆盖"
+                        ),
+                    });
+                }
+                ConflictPolicy::Overwrite => {}
+            }
+        }
+    }
+
+    restore_registry_value(user_ctx, artifact, ConflictPolicy::Overwrite, client)
+}
+
+pub(crate) fn check_shared_dll_restore_conflict(
+    user_ctx: &UserContext,
+    artifact: &RegBackupArtifact,
+) -> Result<Option<String>, QuarantineError> {
+    let snapshot_bytes = fs::read(to_win32_long_path(&artifact.snapshot_file))?;
+    let single: RegSingleValueBackup = serde_json::from_slice(&snapshot_bytes)?;
+    let orig_count = decode_dword_value_bytes(&single.value.raw_bytes).unwrap_or(1);
+    let expected_decremented = orig_count.saturating_sub(1);
+
+    if let Some(curr) = read_live_shared_dll_dword(
+        user_ctx,
+        single.hive,
+        single.view,
+        &single.key_path,
+        &single.value.name,
+    )? && curr != expected_decremented
+        && curr != orig_count
+    {
+        return Ok(Some(format!(
+            "当前 SharedDLLs 引用计数为 {curr}（预期为 {expected_decremented}，备份原值为 {orig_count}）"
+        )));
+    }
+    Ok(None)
+}
+
+fn read_live_shared_dll_dword(
+    user_ctx: &UserContext,
+    hive: RegistryHive,
+    view: RegistryView,
+    key_path: &str,
+    value_name: &str,
+) -> Result<Option<u32>, QuarantineError> {
+    let key = match open_reg_key_with_ctx(user_ctx, hive, view, key_path, false, false) {
+        Ok(k) => k,
+        Err(err) if is_not_found_code(err.code().0 as u32) => return Ok(None),
+        Err(err) => {
+            return Err(QuarantineError::Win32 {
+                context: "read SharedDLLs",
+                code: err.code().0 as u32,
+                message: err.message(),
+            });
+        }
+    };
+    match key.get_value(value_name) {
+        Ok(v) => Ok(decode_dword_value_bytes(&v)),
+        Err(err) if is_not_found_code(err.code().0 as u32) => Ok(None),
+        Err(err) => Err(QuarantineError::Win32 {
+            context: "read SharedDLLs value",
+            code: err.code().0 as u32,
+            message: err.message(),
+        }),
+    }
 }

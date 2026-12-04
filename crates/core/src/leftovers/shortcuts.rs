@@ -15,10 +15,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    CoUninitialize, IPersistFile, STGM_READ,
+    CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
 };
 use windows::Win32::UI::Shell::{IShellLinkW, SLGP_RAWPATH, ShellLink};
 use windows::core::{HSTRING, Interface};
@@ -26,6 +24,7 @@ use windows::core::{HSTRING, Interface};
 use crate::model::{Evidence, InstalledApp, LeftoverItem, LeftoverKind, LeftoverLocation};
 use crate::uninstall::expand_env;
 
+use super::com_util::ComApartmentGuard;
 use super::files::enumerate_dir;
 use super::{
     MatchTerms, ScanContext, ShortcutSearchDir, is_path_equal_or_under, is_unsafe_substring_anchor,
@@ -54,43 +53,6 @@ struct ParsedShortcut {
     icon_path: Option<PathBuf>,
     arguments: String,
     local_url_target: Option<PathBuf>,
-}
-
-/// COM STA 套间的 RAII 包装，析构时自动配对调用 `CoUninitialize`。
-struct ComApartmentGuard {
-    should_uninit: bool,
-}
-
-impl ComApartmentGuard {
-    fn init_sta() -> Result<Self, String> {
-        // SAFETY: 在专用线程中初始化单线程套间，返回 `S_OK`/`S_FALSE` 时标记需在 Drop 中 `CoUninitialize`。
-        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        if hr == S_OK || hr == S_FALSE {
-            Ok(Self {
-                should_uninit: true,
-            })
-        } else if hr == RPC_E_CHANGED_MODE {
-            Ok(Self {
-                should_uninit: false,
-            })
-        } else {
-            Err(format!(
-                "CoInitializeEx 失败（HRESULT {:#010x}）",
-                hr.0 as u32
-            ))
-        }
-    }
-}
-
-impl Drop for ComApartmentGuard {
-    fn drop(&mut self) {
-        if self.should_uninit {
-            // SAFETY: 当前线程曾由 `CoInitializeEx` 成功初始化，与之配对调用 `CoUninitialize`。
-            unsafe {
-                CoUninitialize();
-            }
-        }
-    }
 }
 
 /// 扫描所有配置的快捷方式目录中的 `.lnk` 与 `.url` 文件。

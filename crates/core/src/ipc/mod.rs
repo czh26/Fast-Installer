@@ -476,14 +476,35 @@ pub(crate) fn validate_and_normalize_reg_value_parent(
     let norm = segments.join("\\");
     let lower = norm.to_ascii_lowercase();
 
-    // 允许操作 Run / RunOnce 等受保护容器键内的单个值，但仍拒绝系统关键或底层内核分支。
-    let allowed_value_container = matches!(
-        lower.as_str(),
-        "software\\microsoft\\windows\\currentversion\\run"
-            | "software\\microsoft\\windows\\currentversion\\runonce"
-            | "software\\wow6432node\\microsoft\\windows\\currentversion\\run"
-            | "software\\wow6432node\\microsoft\\windows\\currentversion\\runonce"
-    );
+    // 允许操作 Run / RunOnce / SharedDLLs / MUICache / AppCompatFlags / OpenWithProgids / `.ext` 默认值等受保护容器键内的单个值，但仍拒绝系统关键或底层内核分支。
+    let lower_unwrapped = lower.replace("\\wow6432node\\", "\\");
+    let is_open_with_progids = lower.ends_with("\\openwithprogids")
+        && (lower_unwrapped.starts_with("software\\classes\\.")
+            || lower_unwrapped.starts_with(
+                "software\\microsoft\\windows\\currentversion\\explorer\\fileexts\\.",
+            ));
+    let is_classes_dot_ext_self = lower_unwrapped
+        .strip_prefix("software\\classes\\")
+        .is_some_and(|rest| rest.starts_with('.') && !rest.contains('\\'));
+    let is_upgrade_code_leaf = lower_unwrapped
+        .strip_prefix("software\\classes\\installer\\upgradecodes\\")
+        .is_some_and(|rest| rest.len() == 32 && rest.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    let allowed_value_container = is_open_with_progids
+        || is_classes_dot_ext_self
+        || is_upgrade_code_leaf
+        || matches!(
+            lower_unwrapped.as_str(),
+            "software\\microsoft\\windows\\currentversion\\run"
+                | "software\\microsoft\\windows\\currentversion\\runonce"
+                | "software\\registeredapplications"
+                | "software\\microsoft\\windows\\currentversion\\shareddlls"
+                | "software\\microsoft\\windows\\currentversion\\installer\\folders"
+                | "software\\microsoft\\windows nt\\currentversion\\appcompatflags\\compatibility assistant\\store"
+                | "software\\microsoft\\windows nt\\currentversion\\appcompatflags\\layers"
+                | "software\\classes\\local settings\\software\\microsoft\\windows\\shell\\muicache"
+                | "software\\microsoft\\windows\\shellnoroam\\muicache"
+        );
 
     if !allowed_value_container && is_protected_registry_path(hive, &lower) {
         return Err(IpcError::ProtectedTarget(format!(
@@ -502,7 +523,14 @@ fn is_protected_registry_path(hive: RegistryHive, lower: &str) -> bool {
         "software\\classes\\folder",
         "software\\classes\\exefile",
         "software\\classes\\clsid",
+        "software\\classes\\typelib",
+        "software\\classes\\interface",
+        "software\\classes\\installer",
+        "software\\classes\\installer\\products",
+        "software\\classes\\installer\\features",
+        "software\\classes\\installer\\upgradecodes",
         "software\\microsoft",
+        "software\\microsoft\\installer",
         "software\\microsoft\\windows",
         "software\\microsoft\\windows nt",
         "software\\microsoft\\windows\\currentversion",
@@ -510,13 +538,56 @@ fn is_protected_registry_path(hive: RegistryHive, lower: &str) -> bool {
         "software\\microsoft\\windows\\currentversion\\run",
         "software\\microsoft\\windows\\currentversion\\runonce",
         "software\\microsoft\\windows\\currentversion\\app paths",
+        "software\\microsoft\\windows\\currentversion\\shareddlls",
+        "software\\microsoft\\windows\\currentversion\\installer",
+        "software\\microsoft\\windows\\currentversion\\installer\\folders",
+        "software\\microsoft\\windows\\currentversion\\installer\\userdata",
+        "software\\microsoft\\windows\\currentversion\\explorer\\fileexts",
+        "software\\classes\\local settings\\software\\microsoft\\windows\\shell\\muicache",
+        "software\\microsoft\\windows\\shellnoroam\\muicache",
         "software\\policies",
         "software\\wow6432node",
         "software\\clients",
         "software\\registeredapplications",
     ];
-    if EXACT_PROTECTED.contains(&lower) {
+    let lower_unwrapped = lower.replace("\\wow6432node\\", "\\");
+    if EXACT_PROTECTED.contains(&lower) || EXACT_PROTECTED.contains(&lower_unwrapped.as_str()) {
         return true;
+    }
+
+    // 严禁整键删除任何 `Classes\.ext` / `Explorer\FileExts\.ext` 键或其 `OpenWithProgids`/`OpenWithList` 容器
+    if let Some(classes_rel) = lower_unwrapped.strip_prefix("software\\classes\\")
+        && classes_rel.starts_with('.')
+    {
+        let parts = classes_rel.split('\\').count();
+        if parts == 1
+            || (parts == 2
+                && (classes_rel.ends_with("\\openwithprogids")
+                    || classes_rel.ends_with("\\openwithlist")))
+        {
+            return true;
+        }
+    }
+    if let Some(fe_rel) = lower_unwrapped
+        .strip_prefix("software\\microsoft\\windows\\currentversion\\explorer\\fileexts\\")
+        && fe_rel.starts_with('.')
+    {
+        let parts = fe_rel.split('\\').count();
+        if parts == 1
+            || (parts == 2
+                && (fe_rel.ends_with("\\openwithprogids") || fe_rel.ends_with("\\openwithlist")))
+        {
+            return true;
+        }
+    }
+    // 禁止删除 `Installer\UserData\<SID>` 或 `Installer\UserData\<SID>\Products` 容器本身
+    if let Some(ud_rel) = lower_unwrapped
+        .strip_prefix("software\\microsoft\\windows\\currentversion\\installer\\userdata\\")
+    {
+        let parts: Vec<&str> = ud_rel.split('\\').collect();
+        if parts.len() == 1 || (parts.len() == 2 && parts[1] == "products") {
+            return true;
+        }
     }
 
     const COMMON_PROTECTED_PREFIXES: &[&str] = &[
@@ -549,6 +620,105 @@ fn is_protected_registry_path(hive: RegistryHive, lower: &str) -> bool {
     }
 
     false
+}
+
+/// 专用于「服务管理」场景校验单个服务名并生成对应的 `SYSTEM\CurrentControlSet\Services\<name>` 键路径。
+/// 普通 `DeleteRegistryKey` 仍然禁止触碰 `HKLM\SYSTEM\*`。
+pub(crate) fn validate_and_normalize_service_name(
+    raw_service_name: &str,
+) -> Result<(String, String), IpcError> {
+    let trimmed = raw_service_name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.contains('/')
+        || trimmed.contains('\0')
+        || trimmed == "."
+        || trimmed == ".."
+    {
+        return Err(IpcError::InvalidArgument(format!(
+            "非法的 Windows 服务名：{raw_service_name}"
+        )));
+    }
+    const CRITICAL_SERVICES: &[&str] = &[
+        "wuauserv",
+        "bits",
+        "eventlog",
+        "rpcss",
+        "rpceptmapper",
+        "dcomlaunch",
+        "lsm",
+        "plugplay",
+        "power",
+        "dhcp",
+        "dnscache",
+        "lanmanserver",
+        "lanmanworkstation",
+        "netlogon",
+        "samss",
+        "schedule",
+        "winmgmt",
+        "wscsvc",
+        "windefend",
+        "mpssvc",
+        "bfe",
+        "trustedinstaller",
+        "cryptsvc",
+        "w32time",
+        "audiosrv",
+        "audioendpointbuilder",
+        "sppsvc",
+        "themes",
+        "tcpip",
+        "afd",
+        "ntfs",
+        "disk",
+        "volmgr",
+        "partmgr",
+        "mountmgr",
+        "pci",
+        "acpi",
+    ];
+    if CRITICAL_SERVICES.contains(&trimmed.to_ascii_lowercase().as_str()) {
+        return Err(IpcError::ProtectedTarget(format!(
+            "禁止备份删除系统关键服务：{trimmed}"
+        )));
+    }
+    let key_path = format!(r"SYSTEM\CurrentControlSet\Services\{trimmed}");
+    Ok((trimmed.to_owned(), key_path))
+}
+
+/// 专用于 `ModifyEnvPath` 校验允许操作的环境变量注册表位置。
+pub(crate) fn validate_env_path_reg_target(
+    hive: RegistryHive,
+    raw_key_path: &str,
+    raw_value_name: &str,
+) -> Result<String, IpcError> {
+    if !raw_value_name.trim().eq_ignore_ascii_case("Path") {
+        return Err(IpcError::ProtectedTarget(format!(
+            "仅允许操作 Path 环境变量值，拒绝：{raw_value_name}"
+        )));
+    }
+    let trimmed = raw_key_path.trim().trim_matches('\\');
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\0') {
+        return Err(IpcError::InvalidArgument(format!(
+            "环境变量注册表路径非法：{raw_key_path}"
+        )));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let allowed = match hive {
+        RegistryHive::Hkcu => {
+            lower == "environment" || lower.starts_with("software\\fastuninstallertest\\")
+        }
+        RegistryHive::Hklm => {
+            lower == "system\\currentcontrolset\\control\\session manager\\environment"
+        }
+    };
+    if !allowed {
+        return Err(IpcError::ProtectedTarget(format!(
+            "禁止修改非受控环境变量键：{hive:?}\\{trimmed}"
+        )));
+    }
+    Ok(trimmed.to_owned())
 }
 
 #[cfg(test)]
