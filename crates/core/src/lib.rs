@@ -97,8 +97,16 @@ pub use sources::{
     uninstall_uwp_package, uninstall_uwp_package_with_progress,
 };
 pub use uninstall::{
-    CommandSpec, CompletionFallback, RunOptions, RunOutcome, UninstallCompletionStatus,
-    UninstallError, is_msi_installer_busy, run_and_wait_tree,
+    BatchAppCleanupOutcome, BatchAppCleanupSelection, BatchAppLeftovers, BatchBackend,
+    BatchItemStatus, BatchLockerAction, BatchLockerPolicy, BatchLockerResolver, BatchQueueConfig,
+    BatchQueueControl, BatchQueueEvent, BatchQueueItem, BatchQueueReport, BatchUninstallMode,
+    CommandSpec, CompletionFallback, DirSignatures, INTERACTIVE_UNINSTALL_PROMPT, InstallerKind,
+    PeFingerprint, RealBatchBackend, RunOptions, RunOutcome, UninstallCompletionStatus,
+    UninstallError, detect, detect_from_signals, execute_batch_leftover_cleanups,
+    extract_pe_fingerprint, extract_pe_fingerprint_from_bytes, inspect_dir_signatures,
+    is_msi_installer_busy, is_product_code_guid, map_uninstall_outcome, run_and_wait_tree,
+    run_batch_queue, run_batch_queue_with_backend, run_local_process_tree, silent_command,
+    silent_command_with_pe,
 };
 pub use unlock::{
     Locker, LockerAppType, ShutdownFailure, ShutdownReport, UnlockError, find_lockers,

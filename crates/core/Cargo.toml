@@ -9,6 +9,7 @@ license.workspace = true
 bitflags = { version = "2", features = ["serde"] }
 ib-pinyin = "0.3"
 nucleo-matcher = "0.3"
+pelite = { version = "0.10.0", default-features = false, features = ["std"] }
 png = "0.18.1"
 postcard = { version = "1", features = ["use-std"] }
 rayon = "1.12.0"

@@ -10,7 +10,7 @@
 use std::ffi::c_void;
 use std::fs;
 use std::mem::size_of;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -115,6 +115,10 @@ pub struct CommandSpec {
     pub uninstall_scope: Option<Scope>,
     /// 目标软件的安装目录（用于进程树退出后探测 1.5s 写入静默期）。
     pub install_location: Option<String>,
+    /// 若静默卸载参数会抑制卸载器自复制（例如 NSIS `/S _?=<dir>`），
+    /// 该字段标明卸载器本体在磁盘上留存的文件路径，后续残留扫描必须将其纳入清理候选。
+    #[serde(default)]
+    pub residual_uninstaller: Option<PathBuf>,
 }
 
 impl CommandSpec {
@@ -143,7 +147,16 @@ impl CommandSpec {
             uninstall_registry_path,
             uninstall_scope: app.scope,
             install_location,
+            residual_uninstaller: None,
         })
+    }
+
+    /// 构造将直接传给 `CreateProcessW` 的最终完整命令行字符串。
+    ///
+    /// 仅对包含空白字符且未带双引号的 `file` 加上外层双引号；`params` 保持原样拼接在末尾，
+    /// 确保类似 NSIS `_?=C:\Program Files\Demo` 的无引号尾参不会被破坏。
+    pub fn format_command_line(&self) -> String {
+        build_command_line(&self.file, &self.params)
     }
 }
 
@@ -888,7 +901,7 @@ fn wait_for_dir_quiet(dir: &Path, cancel: Option<&AtomicBool>) -> bool {
     false
 }
 
-fn sleep_interruptible(total: Duration, cancel: Option<&AtomicBool>) -> bool {
+pub(crate) fn sleep_interruptible(total: Duration, cancel: Option<&AtomicBool>) -> bool {
     let start = Instant::now();
     while start.elapsed() < total {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
