@@ -6,6 +6,7 @@ import { BatchLeftoverGroupUi, BatchQueueDialog, BatchQueueItemUi } from "./batc
 import { SettingsDrawer } from "./settings_drawer.slint";
 import { UndoDrawer, UndoItemRowUi, UndoTxRowUi } from "./undo_drawer.slint";
 import { ForceCleanDialog, ForceCleanPreviewUi } from "./force_clean_dialog.slint";
+import { HunterDialog } from "./hunter_dialog.slint";
 import { TraceArchiveRowUi, TraceDialog, TraceFileRowUi, TraceRegRowUi } from "./trace_dialog.slint";
 import { StartupRowUi, StartupView } from "./startup_view.slint";
 import { ContextMenuRowUi, ContextMenuView } from "./context_menu_view.slint";
@@ -281,6 +282,28 @@ export component AppWindow inherits Window {
     in property <int> export-visible-count: 0;
     in property <int> export-total-count: 0;
     in property <bool> export-busy: false;
+
+    // ---- 猎人模式（P3-4B 全屏准星窗口拾取与处置）----
+    in-out property <bool> hunter-dialog-open: false;
+    in property <bool> hunter-is-picking: false;
+    in property <bool> hunter-is-ending-process: false;
+    in property <int> hunter-result-kind: 0;
+    in property <string> hunter-badge-text: "";
+    in property <string> hunter-title-text: "猎人模式（窗口准星拾取）";
+    in property <string> hunter-status-message: "";
+    in property <int> hunter-pid: 0;
+    in property <string> hunter-exe-path: "";
+    in property <string> hunter-target-dir: "";
+    in property <string> hunter-window-title: "";
+    in property <string> hunter-matched-source-label: "";
+    in property <string> hunter-matched-app-name: "";
+    in property <int> hunter-matched-app-index: -1;
+    in property <bool> hunter-can-locate-and-uninstall: false;
+    in property <bool> hunter-can-force-clean: false;
+    in property <bool> hunter-can-open-dir: false;
+    in property <bool> hunter-can-end-process: false;
+    in property <bool> hunter-needs-force-kill-confirm: false;
+    in property <string> hunter-action-feedback: "";
 
     public pure function is-system-dark() -> bool {
         return Palette.color-scheme == ColorScheme.dark;
@@ -631,6 +654,15 @@ export component AppWindow inherits Window {
     callback cm-delete-requested(string);
     callback cm-cleanup-broken-requested();
     callback cm-row-selected(int);
+    callback hunter-pick-requested();
+    callback hunter-repick-requested();
+    callback hunter-locate-app-requested();
+    callback hunter-uninstall-app-requested();
+    callback hunter-force-clean-requested();
+    callback hunter-open-dir-requested();
+    callback hunter-end-process-requested();
+    callback hunter-force-kill-process-requested();
+    callback hunter-close-requested();
 
     VerticalBox {
         spacing: 8px;
@@ -770,6 +802,15 @@ export component AppWindow inherits Window {
                 clicked => {
                     root.ctx-menu-visible = false;
                     root.trace-open-requested();
+                }
+            }
+
+            Button {
+                text: root.hunter-is-picking ? "正在拾取…" : "⊕ 猎人模式";
+                enabled: !root.busy && !root.hunter-is-picking;
+                clicked => {
+                    root.ctx-menu-visible = false;
+                    root.hunter-pick-requested();
                 }
             }
 
@@ -2228,6 +2269,57 @@ export component AppWindow inherits Window {
         }
         close-requested => {
             root.trace-close-requested();
+        }
+    }
+
+    // 猎人模式（P3-4B 全屏准星窗口拾取与安全处置弹窗）
+    HunterDialog {
+        width: 100%;
+        height: 100%;
+        dialog-open <=> root.hunter-dialog-open;
+        is-picking: root.hunter-is-picking;
+        is-ending-process: root.hunter-is-ending-process;
+        result-kind: root.hunter-result-kind;
+        badge-text: root.hunter-badge-text;
+        title-text: root.hunter-title-text;
+        status-message: root.hunter-status-message;
+        pid: root.hunter-pid;
+        exe-path: root.hunter-exe-path;
+        target-dir: root.hunter-target-dir;
+        window-title: root.hunter-window-title;
+        matched-source-label: root.hunter-matched-source-label;
+        matched-app-name: root.hunter-matched-app-name;
+        matched-app-index: root.hunter-matched-app-index;
+        can-locate-and-uninstall: root.hunter-can-locate-and-uninstall;
+        can-force-clean: root.hunter-can-force-clean;
+        can-open-dir: root.hunter-can-open-dir;
+        can-end-process: root.hunter-can-end-process;
+        needs-force-kill-confirm: root.hunter-needs-force-kill-confirm;
+        action-feedback: root.hunter-action-feedback;
+
+        repick-requested => {
+            root.hunter-repick-requested();
+        }
+        locate-app-requested => {
+            root.hunter-locate-app-requested();
+        }
+        uninstall-app-requested => {
+            root.hunter-uninstall-app-requested();
+        }
+        force-clean-requested => {
+            root.hunter-force-clean-requested();
+        }
+        open-dir-requested => {
+            root.hunter-open-dir-requested();
+        }
+        end-process-requested => {
+            root.hunter-end-process-requested();
+        }
+        force-kill-process-requested => {
+            root.hunter-force-kill-process-requested();
+        }
+        close-requested => {
+            root.hunter-close-requested();
         }
     }
 }

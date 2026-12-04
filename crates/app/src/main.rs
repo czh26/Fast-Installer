@@ -6,6 +6,7 @@ mod cli;
 mod drag_drop;
 mod enrich_worker;
 mod force_clean_ui;
+mod hunter;
 mod i18n;
 mod startup_ui;
 mod trace_ui;
@@ -210,6 +211,8 @@ struct State {
     force_clean_controller: Arc<Mutex<force_clean_ui::ForceCleanController>>,
     /// Install & Trace 安装追踪向导控制器（P3-1 `TraceDialog`）。
     trace_controller: Arc<Mutex<trace_ui::TraceDialogController>>,
+    /// 猎人模式（P3-4B `HunterDialog`）准星拾取与处置控制器。
+    hunter_controller: Arc<Mutex<hunter::HunterController>>,
     /// 启动命令行 `--locate "<path>"` 待首轮扫描完成后执行的目标定位路径。
     pending_locate_path: Option<PathBuf>,
     /// 主窗口 `WM_DROPFILES` 拖放子类化注册凭证（持有一生直到主窗口退出）。
@@ -279,6 +282,7 @@ impl Default for State {
                 force_clean_ui::ForceCleanController::new(),
             )),
             trace_controller: Arc::new(Mutex::new(trace_ui::TraceDialogController::new())),
+            hunter_controller: Arc::new(Mutex::new(hunter::HunterController::new())),
             pending_locate_path: None,
             drop_target_reg: None,
             active_unlock_window: None,
@@ -2653,6 +2657,115 @@ fn apply_drop_locate_action(ui: &AppWindow, action: drag_drop::DropLocateAction)
             spawn_force_clean_inspect(ui, preview_path, true);
         }
     }
+}
+
+fn apply_hunter_snapshot(ui: &AppWindow, snap: &hunter::HunterDialogSnapshot) {
+    ui.set_hunter_dialog_open(snap.dialog_open);
+    ui.set_hunter_is_picking(snap.is_picking);
+    ui.set_hunter_is_ending_process(snap.is_ending_process);
+    ui.set_hunter_result_kind(snap.result_kind);
+    ui.set_hunter_badge_text(snap.badge_text.clone().into());
+    ui.set_hunter_title_text(snap.title_text.clone().into());
+    ui.set_hunter_status_message(snap.status_message.clone().into());
+    ui.set_hunter_pid(snap.pid);
+    ui.set_hunter_exe_path(snap.exe_path.clone().into());
+    ui.set_hunter_target_dir(snap.target_dir.clone().into());
+    ui.set_hunter_window_title(snap.window_title.clone().into());
+    ui.set_hunter_matched_source_label(snap.matched_source_label.clone().into());
+    ui.set_hunter_matched_app_name(snap.matched_app_name.clone().into());
+    ui.set_hunter_matched_app_index(snap.matched_app_index);
+    ui.set_hunter_can_locate_and_uninstall(snap.can_locate_and_uninstall);
+    ui.set_hunter_can_force_clean(snap.can_force_clean);
+    ui.set_hunter_can_open_dir(snap.can_open_dir);
+    ui.set_hunter_can_end_process(snap.can_end_process);
+    ui.set_hunter_needs_force_kill_confirm(snap.needs_force_kill_confirm);
+    ui.set_hunter_action_feedback(snap.action_feedback.clone().into());
+}
+
+fn update_hunter_in_memory<F>(ui: &AppWindow, f: F)
+where
+    F: FnOnce(&mut hunter::HunterController) -> hunter::HunterDialogSnapshot,
+{
+    let snap = with_state(|st| {
+        let mut guard = st
+            .hunter_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
+    });
+    apply_hunter_snapshot(ui, &snap);
+}
+
+fn start_hunter_pick_session(ui: &AppWindow) {
+    let apps = with_state(|st| st.apps.clone());
+    let owner_hwnd = drag_drop::find_main_window_on_current_thread().map(|h| h.0 as isize);
+    update_hunter_in_memory(ui, |ctrl| ctrl.open_picking());
+    ui.set_status_text("已进入猎人模式：请点击或松开目标程序窗口，按 Esc 或右键取消".into());
+
+    let weak = ui.as_weak();
+    hunter::spawn_hunter_picker(
+        apps,
+        hunter::HunterPickerOptions::for_owner(owner_hwnd),
+        move |res| {
+            let _ = weak.upgrade_in_event_loop(move |ui| match res {
+                Ok(outcome) => {
+                    let matched_instr = match &outcome.status {
+                        hunter::HunterPickStatus::MatchedApp { instruction, .. } => {
+                            Some(instruction.clone())
+                        }
+                        _ => None,
+                    };
+                    update_hunter_in_memory(&ui, |ctrl| ctrl.apply_outcome(outcome));
+                    if let Some(instr) = matched_instr {
+                        ui.set_main_nav_tab(0);
+                        apply_ui_locate_instruction(&ui, instr);
+                    } else {
+                        let status = ui.get_hunter_status_message().to_string();
+                        if !status.is_empty() {
+                            ui.set_status_text(status.into());
+                        }
+                    }
+                }
+                Err(err) => {
+                    update_hunter_in_memory(&ui, |ctrl| ctrl.apply_error(&err));
+                    ui.set_status_text(format!("猎人模式启动失败：{err}").into());
+                }
+            });
+        },
+    );
+}
+
+fn spawn_hunter_end_process(ui: &AppWindow, force_kill: bool) {
+    let target = with_state(|st| {
+        let guard = st
+            .hunter_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .target_process_for_end()
+            .map(|t| (t, st.elevated_client.clone()))
+    });
+    let Some(((pid, exe_path), client)) = target else {
+        return;
+    };
+    update_hunter_in_memory(ui, |ctrl| ctrl.mark_ending_process(force_kill));
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let res = hunter::end_hunter_target_process_with_options(
+            pid,
+            &exe_path,
+            force_kill,
+            false,
+            Some(client.as_ref()),
+        );
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            update_hunter_in_memory(&ui, |ctrl| ctrl.apply_end_process_result(res));
+            let feedback = ui.get_hunter_action_feedback().to_string();
+            if !feedback.is_empty() {
+                ui.set_status_text(feedback.into());
+            }
+        });
+    });
 }
 
 fn apply_trace_snapshot(ui: &AppWindow, snap: &trace_ui::TraceDialogSnapshot) {
@@ -5572,6 +5685,112 @@ fn main() -> Result<(), slint::PlatformError> {
             let _ = ctrl.close();
             ctrl.snapshot()
         });
+    });
+
+    // 猎人模式（P3-4B 准星窗口拾取与定位处置）回调
+    let weak = ui.as_weak();
+    ui.on_hunter_pick_requested(move || {
+        let ui = weak.unwrap();
+        start_hunter_pick_session(&ui);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_hunter_repick_requested(move || {
+        let ui = weak.unwrap();
+        start_hunter_pick_session(&ui);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_hunter_locate_app_requested(move || {
+        let ui = weak.unwrap();
+        let instr = with_state(|st| {
+            let mut guard = st
+                .hunter_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let found = guard.matched_instruction().cloned();
+            let snap = guard.close();
+            (found, snap)
+        });
+        apply_hunter_snapshot(&ui, &instr.1);
+        if let Some(loc) = instr.0 {
+            ui.set_main_nav_tab(0);
+            apply_ui_locate_instruction(&ui, loc);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_hunter_uninstall_app_requested(move || {
+        let ui = weak.unwrap();
+        let (target_app, snap) = with_state(|st| {
+            let mut guard = st
+                .hunter_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let app = guard
+                .matched_instruction()
+                .and_then(|instr| st.apps.get(instr.app_index).cloned());
+            let snap = guard.close();
+            (app, snap)
+        });
+        apply_hunter_snapshot(&ui, &snap);
+        if let Some(app) = target_app {
+            ui.set_main_nav_tab(0);
+            spawn_uninstall_precheck(&ui, app);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_hunter_force_clean_requested(move || {
+        let ui = weak.unwrap();
+        let (prefill, snap) = with_state(|st| {
+            let mut guard = st
+                .hunter_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let pre = guard.force_clean_prefill().cloned();
+            let snap = guard.close();
+            (pre, snap)
+        });
+        apply_hunter_snapshot(&ui, &snap);
+        if let Some(prompt) = prefill {
+            let preview_path = prompt.prefill_path.display().to_string();
+            update_force_clean_in_memory(&ui, |ctrl| ctrl.open_from_drop_prompt(&prompt));
+            spawn_force_clean_inspect(&ui, preview_path, true);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_hunter_open_dir_requested(move || {
+        let ui = weak.unwrap();
+        let dir = with_state(|st| {
+            let guard = st
+                .hunter_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.target_dir_to_open().map(Path::to_path_buf)
+        });
+        if let Some(path) = dir {
+            open_dir_in_explorer(&ui, path);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_hunter_end_process_requested(move || {
+        let ui = weak.unwrap();
+        spawn_hunter_end_process(&ui, false);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_hunter_force_kill_process_requested(move || {
+        let ui = weak.unwrap();
+        spawn_hunter_end_process(&ui, true);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_hunter_close_requested(move || {
+        let ui = weak.unwrap();
+        update_hunter_in_memory(&ui, |ctrl| ctrl.close());
     });
 
     ui.show()?;
