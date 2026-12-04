@@ -8,6 +8,11 @@ pub mod client;
 pub mod pipe;
 pub mod protocol;
 
+pub use crate::unlock::{
+    worker_exec_unlock_close_handle, worker_exec_unlock_deep_probe, worker_exec_unlock_end_process,
+    worker_exec_unlock_move_or_rename, worker_exec_unlock_rename_on_reboot,
+    worker_exec_unlock_restart_explorer,
+};
 pub use client::ElevatedClient;
 pub use protocol::{
     IpcFileOpMode, IpcRegKeyEntry, IpcRegValue, IpcUsnFileEvent, IpcUsnFileId, IpcVolumeUsnCursor,
@@ -852,5 +857,86 @@ mod tests {
                 "路径 {path} 返回了非预期错误：{err}"
             );
         }
+    }
+
+    #[test]
+    fn unlock_ipc_handlers_enforce_safety_and_dry_run_semantics() {
+        let user_ctx = UserContext::capture_current().expect("采集用户上下文失败");
+
+        // 1) UnlockCloseHandle / UnlockEndProcess 绝不可触碰 System PID 4 或 csrss.exe
+        let err_sys_handle =
+            worker_exec_unlock_close_handle(4, 0x10, false).expect_err("必须拒绝关闭 PID 4 的句柄");
+        assert!(matches!(err_sys_handle, IpcError::ProtectedTarget(_)));
+
+        let err_sys_end =
+            worker_exec_unlock_end_process(4, 0, true, false).expect_err("必须拒绝强杀 PID 4");
+        assert!(matches!(err_sys_end, IpcError::ProtectedTarget(_)));
+
+        // 2) UnlockRenameOnReboot / UnlockMoveOrRename 拒绝受保护目录并支持 dry_run
+        let err_protected_move = worker_exec_unlock_move_or_rename(
+            &user_ctx,
+            &user_ctx.desktop,
+            r"C:\Temp\moved_desktop",
+            false,
+            true,
+        )
+        .expect_err("必须拒绝移动桌面根目录");
+        assert!(matches!(err_protected_move, IpcError::ProtectedTarget(_)));
+
+        let temp_file = std::env::temp_dir().join("fu_ipc_unlock_dry_src.tmp");
+        let temp_dst = std::env::temp_dir().join("fu_ipc_unlock_dry_dst.tmp");
+        let ren_dry = worker_exec_unlock_rename_on_reboot(
+            &user_ctx,
+            &temp_file.to_string_lossy(),
+            &temp_dst.to_string_lossy(),
+            false,
+            true,
+        )
+        .expect("重启重命名 dry_run 应成功");
+        assert!(matches!(
+            ren_dry,
+            Response::UnlockActionResult {
+                succeeded: false,
+                dry_run: true,
+                ..
+            }
+        ));
+
+        let move_dry = worker_exec_unlock_move_or_rename(
+            &user_ctx,
+            &temp_file.to_string_lossy(),
+            &temp_dst.to_string_lossy(),
+            false,
+            true,
+        )
+        .expect("提权移动 dry_run 应成功");
+        assert!(matches!(
+            move_dry,
+            Response::UnlockMoveResult {
+                succeeded: false,
+                dry_run: true,
+                ..
+            }
+        ));
+
+        // 3) UnlockRestartExplorer dry_run 不真正重启桌面外壳
+        let exp_dry =
+            worker_exec_unlock_restart_explorer(true).expect("重启资源管理器 dry_run 应成功");
+        assert!(matches!(
+            exp_dry,
+            Response::UnlockActionResult {
+                succeeded: false,
+                dry_run: true,
+                ..
+            }
+        ));
+
+        // 4) UnlockDeepProbe 支持对临时目录执行探测并跳过自身 PID
+        let probe_res = worker_exec_unlock_deep_probe(
+            &[std::env::temp_dir().to_string_lossy().into_owned()],
+            &[std::process::id()],
+        )
+        .expect("UnlockDeepProbe 应成功返回");
+        assert!(matches!(probe_res, Response::UnlockDeepProbeResult { .. }));
     }
 }

@@ -361,6 +361,7 @@ export component LeftoverDialog inherits Rectangle {
     callback schedule-reboot-requested();
     callback open-undo-center-requested();
     callback open-log-location-requested();
+    callback open-unlocker-requested();
 
     private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
     private property <int> total-rows-count:
@@ -890,7 +891,7 @@ export component LeftoverDialog inherits Rectangle {
                         }
                     }
 
-                    if root.result-can-schedule-reboot || root.result-reboot-status != "" : Rectangle {
+                    if root.result-failed-count > 0 || root.result-can-schedule-reboot || root.result-reboot-status != "" : Rectangle {
                         border-radius: 6px;
                         border-width: 1px;
                         border-color: root.dark ? #F59E0B80 : #FCD34D;
@@ -904,11 +905,19 @@ export component LeftoverDialog inherits Rectangle {
                                 horizontal-stretch: 1;
                                 text: root.result-reboot-status != ""
                                     ? root.result-reboot-status
-                                    : "部分文件正被进程占用或拒绝访问，可登记 Windows 重启后自动清理（MoveFileEx）。";
+                                    : "部分文件正被进程占用或拒绝访问，可直接查看占用并解锁，或登记重启后自动清理（MoveFileEx）。";
                                 font-size: 11.5px;
                                 color: root.dark ? #FDE68A : #92400E;
                                 wrap: word-wrap;
                                 vertical-alignment: center;
+                            }
+
+                            if root.result-failed-count > 0 : Button {
+                                text: "查看占用并解锁";
+                                enabled: !root.result-reboot-busy;
+                                clicked => {
+                                    root.open-unlocker-requested();
+                                }
                             }
 
                             if root.result-can-schedule-reboot : Button {

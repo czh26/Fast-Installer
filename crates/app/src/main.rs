@@ -9,6 +9,7 @@ mod force_clean_ui;
 mod i18n;
 mod trace_ui;
 mod undo_ui;
+mod unlock_ui;
 mod worker;
 
 use std::cell::RefCell;
@@ -210,6 +211,8 @@ struct State {
     pending_locate_path: Option<PathBuf>,
     /// 主窗口 `WM_DROPFILES` 拖放子类化注册凭证（持有一生直到主窗口退出）。
     drop_target_reg: Option<drag_drop::DropTargetRegistration>,
+    /// 主程序内部「查看占用并解锁」复用窗口句柄（保活以防止局部变量提前析构关闭窗口）。
+    active_unlock_window: Option<unlock_ui::slint_ui::UnlockWindow>,
     /// 持久化应用设置（主题、语言框架、隔离区保留策略、批量还原点）。
     settings: AppSettings,
     /// 窗口初始创建时从操作系统检测到的默认深浅色状态（用于切换「跟随系统」）。
@@ -260,6 +263,7 @@ impl Default for State {
             trace_controller: Arc::new(Mutex::new(trace_ui::TraceDialogController::new())),
             pending_locate_path: None,
             drop_target_reg: None,
+            active_unlock_window: None,
             settings,
             system_is_dark: false,
         }
@@ -3359,6 +3363,14 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
 
+    if let Some(unlock_res) = unlock_ui::try_handle_unlock_args(std::env::args_os().skip(1)) {
+        if let Err(err) = unlock_res {
+            eprintln!("[unlock] {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     if let Some(cli_exit) = cli::maybe_run_from_args() {
         std::process::exit(cli_exit);
     }
@@ -3773,6 +3785,39 @@ fn main() -> Result<(), slint::PlatformError> {
         let log_dir = default_log_dir();
         let _ = std::fs::create_dir_all(&log_dir);
         open_dir_in_explorer(&ui, log_dir);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_leftover_open_unlocker(move || {
+        let ui = weak.unwrap();
+        let (paths, client) = with_state(|st| {
+            let paths: Vec<PathBuf> = st
+                .active_cleanup_result
+                .as_ref()
+                .map(|res| {
+                    res.failed_items
+                        .iter()
+                        .filter_map(|item| item.path.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            (paths, st.elevated_client.clone())
+        });
+        if paths.is_empty() {
+            ui.set_status_text("当前失败项中没有可解除占用的磁盘文件或目录路径".into());
+            return;
+        }
+        match unlock_ui::open_unlock_window_for_paths(paths, Some(client)) {
+            Ok(win) => {
+                with_state(|st| {
+                    st.active_unlock_window = Some(win);
+                });
+                ui.set_status_text("已打开「解除文件占用」窗口检测锁定位点".into());
+            }
+            Err(err) => {
+                ui.set_status_text(format!("打开解除占用窗口失败：{err}").into());
+            }
+        }
     });
 
     // 缺失卸载器引导弹窗回调
@@ -4301,6 +4346,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_settings_data_dir_text(data_dir().display().to_string().into());
         ui.set_settings_log_dir_text(default_log_dir().display().to_string().into());
         sync_settings_to_ui(&ui, &settings);
+        ui.set_settings_unlock_menu_enabled(unlock_ui::is_explorer_context_menu_enabled());
         ui.set_settings_status_message("".into());
         ui.set_settings_drawer_visible(true);
     });
@@ -4399,6 +4445,30 @@ fn main() -> Result<(), slint::PlatformError> {
         let dir = default_log_dir();
         let _ = std::fs::create_dir_all(&dir);
         open_dir_in_explorer(&ui, dir);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_settings_toggle_unlock_menu(move |enabled| {
+        let ui = weak.unwrap();
+        match unlock_ui::set_explorer_context_menu_enabled(enabled) {
+            Ok(status) => {
+                ui.set_settings_unlock_menu_enabled(status.is_fully_registered());
+                let msg = if status.is_fully_registered() {
+                    "已将「解除文件占用」添加到当前用户 Explorer 右键菜单（无需管理员权限）"
+                } else {
+                    "已从当前用户 Explorer 右键菜单移除「解除文件占用」"
+                };
+                ui.set_settings_status_message(msg.into());
+                ui.set_status_text(msg.into());
+            }
+            Err(err) => {
+                let actual = unlock_ui::is_explorer_context_menu_enabled();
+                ui.set_settings_unlock_menu_enabled(actual);
+                let msg = format!("更新 Explorer 右键菜单失败：{err}");
+                ui.set_settings_status_message(msg.clone().into());
+                ui.set_status_text(msg.into());
+            }
+        }
     });
 
     // 按文件夹 / .exe 强制清理（P2-3 ForceCleanDialog）

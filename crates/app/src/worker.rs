@@ -12,6 +12,9 @@ use uninstaller_core::ipc::protocol::{read_frame, write_frame};
 use uninstaller_core::ipc::{
     IpcError, PROTOCOL_VERSION, Request, RequestEnvelope, Response, ResponseEnvelope, UserContext,
     enable_worker_privileges, execute_delete_registry_key, spawn_parent_watchdog,
+    worker_exec_unlock_close_handle, worker_exec_unlock_deep_probe, worker_exec_unlock_end_process,
+    worker_exec_unlock_move_or_rename, worker_exec_unlock_rename_on_reboot,
+    worker_exec_unlock_restart_explorer,
 };
 #[cfg(debug_assertions)]
 use uninstaller_core::quarantine::worker_exec_debug_setup_test_objects;
@@ -510,6 +513,52 @@ fn dispatch_request(user_ctx: UserContext, payload: Request) -> Response {
             cursors,
             max_records_per_volume,
         } => worker_exec_read_usn_delta(&cursors, max_records_per_volume),
+        Request::UnlockDeepProbe { paths, skip_pids } => {
+            map_worker_res(worker_exec_unlock_deep_probe(&paths, &skip_pids))
+        }
+        Request::UnlockCloseHandle {
+            pid,
+            handle_value,
+            dry_run,
+        } => map_worker_res(worker_exec_unlock_close_handle(pid, handle_value, dry_run)),
+        Request::UnlockEndProcess {
+            pid,
+            creation_time,
+            force_kill,
+            dry_run,
+        } => map_worker_res(worker_exec_unlock_end_process(
+            pid,
+            creation_time,
+            force_kill,
+            dry_run,
+        )),
+        Request::UnlockRenameOnReboot {
+            from_path,
+            to_path,
+            replace_existing,
+            dry_run,
+        } => map_worker_res(worker_exec_unlock_rename_on_reboot(
+            &user_ctx,
+            &from_path,
+            &to_path,
+            replace_existing,
+            dry_run,
+        )),
+        Request::UnlockMoveOrRename {
+            from_path,
+            to_path,
+            replace_existing,
+            dry_run,
+        } => map_worker_res(worker_exec_unlock_move_or_rename(
+            &user_ctx,
+            &from_path,
+            &to_path,
+            replace_existing,
+            dry_run,
+        )),
+        Request::UnlockRestartExplorer { dry_run } => {
+            map_worker_res(worker_exec_unlock_restart_explorer(dry_run))
+        }
         #[cfg(debug_assertions)]
         Request::DebugSetupTestObjects {
             install_dir,

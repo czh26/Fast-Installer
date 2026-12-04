@@ -236,6 +236,7 @@ export component AppWindow inherits Window {
     in-out property <int> settings-retention-days: 14;
     in-out property <int> settings-max-gb: 5;
     in-out property <bool> settings-restore-point-before-batch: false;
+    in-out property <bool> settings-unlock-menu-enabled: false;
     in property <string> settings-status-message: "";
 
     // ---- 导出报告弹窗 ----
@@ -503,6 +504,7 @@ export component AppWindow inherits Window {
     callback leftover-schedule-reboot();
     callback leftover-open-undo-center();
     callback leftover-open-log-location();
+    callback leftover-open-unlocker();
     callback broken-uninstaller-force-scan();
     callback broken-uninstaller-open-force-clean();
     callback broken-uninstaller-cancel();
@@ -574,6 +576,7 @@ export component AppWindow inherits Window {
     callback settings-close-requested();
     callback settings-open-data-dir-requested();
     callback settings-open-log-dir-requested();
+    callback settings-toggle-unlock-menu(bool);
 
     VerticalBox {
         spacing: 8px;
@@ -1625,6 +1628,9 @@ export component AppWindow inherits Window {
         open-log-location-requested => {
             root.leftover-open-log-location();
         }
+        open-unlocker-requested => {
+            root.leftover-open-unlocker();
+        }
     }
 
     // 撤销中心 / 事务隔离区抽屉模态弹窗
@@ -1876,6 +1882,7 @@ export component AppWindow inherits Window {
         retention-days <=> root.settings-retention-days;
         max-gb <=> root.settings-max-gb;
         restore-point-before-batch <=> root.settings-restore-point-before-batch;
+        explorer-unlock-menu-enabled <=> root.settings-unlock-menu-enabled;
         status-message: root.settings-status-message;
 
         close-requested => {
@@ -1902,6 +1909,9 @@ export component AppWindow inherits Window {
         }
         copy-data-dir-requested(txt) => {
             root.copy-text(txt);
+        }
+        toggle-explorer-unlock-menu(enabled) => {
+            root.settings-toggle-unlock-menu(enabled);
         }
     }
 

@@ -1,0 +1,577 @@
+import { Button, HorizontalBox, LineEdit, Palette, ScrollView, VerticalBox } from "std-widgets.slint";
+
+// lock-kind-code 约定（与 crates/app/src/unlock_ui.rs 常量严格对齐）：
+// 0 = FileHandle（文件句柄）
+// 1 = LoadedModule（已加载模块）
+// 2 = MemoryMapped（内存映射）
+// 3 = RestartManager（RM 检测）
+export struct UnlockRowUi {
+    entry-id: string,
+    pid: int,
+    process-name: string,
+    exe-path: string,
+    lock-kind-label: string,
+    lock-kind-code: int,
+    handle-hex: string,
+    locked-file: string,
+    can-close-handle: bool,
+    can-end-process: bool,
+    is-critical: bool,
+    critical-reason: string,
+    is-explorer: bool,
+}
+
+component LockKindBadge inherits Rectangle {
+    in property <string> label;
+    in property <int> kind-code;
+    in property <string> handle-hex;
+    in property <bool> is-critical;
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    height: 22px;
+    min-width: 82px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: root.is-critical
+        ? (root.dark ? #EF444466 : #DC262655)
+        : (root.kind-code == 0
+            ? (root.dark ? #F59E0B66 : #D9770655)
+            : (root.kind-code == 1 || root.kind-code == 2
+                ? (root.dark ? #A855F766 : #7C3AED55)
+                : (root.dark ? #60A5FA55 : #2563EB44)));
+    background: root.is-critical
+        ? (root.dark ? #450A0A : #FEF2F2)
+        : (root.kind-code == 0
+            ? (root.dark ? #451A03 : #FFFBEB)
+            : (root.kind-code == 1 || root.kind-code == 2
+                ? (root.dark ? #3B0764 : #F5F3FF)
+                : (root.dark ? #1E293B : #EFF6FF)));
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 4px;
+
+        Text {
+            text: root.handle-hex != ""
+                ? "\{root.label} \{root.handle-hex}"
+                : root.label;
+            font-size: 11px;
+            font-weight: 600;
+            color: root.is-critical
+                ? (root.dark ? #FCA5A5 : #B91C1C)
+                : (root.kind-code == 0
+                    ? (root.dark ? #FCD34D : #B45309)
+                    : (root.kind-code == 1 || root.kind-code == 2
+                        ? (root.dark ? #D8B4FE : #6D28D9)
+                        : (root.dark ? #93C5FD : #1D4ED8)));
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component UnlockLockerRow inherits Rectangle {
+    in property <UnlockRowUi> item;
+    in property <bool> busy: false;
+
+    callback close-handle-clicked(string);
+    callback end-process-clicked(string);
+    callback copy-path-clicked(string);
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    min-height: root.item.is-critical ? 92px : 74px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: root.item.is-critical
+        ? (root.dark ? #991B1B : #FECACA)
+        : (root.item.is-explorer
+            ? (root.dark ? #2563EB66 : #93C5FD)
+            : (root.dark ? #3F3F46 : #E5E7EB));
+    background: root.item.is-critical
+        ? (root.dark ? #2A1215 : #FFF5F5)
+        : (root.dark ? #1F2024 : #FFFFFF);
+
+    HorizontalLayout {
+        padding: 10px;
+        spacing: 10px;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 4px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+
+                if root.item.is-critical : Text {
+                    text: "🔒";
+                    font-size: 13px;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: root.item.process-name != "" ? root.item.process-name : "未知进程";
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: root.item.is-critical
+                        ? (root.dark ? #A1A1AA : #6B7280)
+                        : (root.dark ? #F4F4F5 : #111827);
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: "PID \{root.item.pid}";
+                    font-size: 12px;
+                    color: root.dark ? #A1A1AA : #6B7280;
+                    vertical-alignment: center;
+                }
+
+                LockKindBadge {
+                    label: root.item.lock-kind-label;
+                    kind-code: root.item.lock-kind-code;
+                    handle-hex: root.item.handle-hex;
+                    is-critical: root.item.is-critical;
+                }
+
+                if root.item.is-explorer && !root.item.is-critical : Rectangle {
+                    height: 22px;
+                    border-radius: 4px;
+                    background: root.dark ? #1E3A8A : #DBEAFE;
+                    HorizontalLayout {
+                        padding-left: 7px;
+                        padding-right: 7px;
+                        Text {
+                            text: "桌面外壳（建议重启 Explorer）";
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: root.dark ? #BFDBFE : #1D4ED8;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                Text {
+                    text: root.item.exe-path != ""
+                        ? "进程路径：\{root.item.exe-path}"
+                        : "进程路径：（无权限读取或内核进程）";
+                    font-size: 11px;
+                    color: root.dark ? #A1A1AA : #4B5563;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+            }
+
+            Text {
+                text: "占用目标：\{root.item.locked-file}";
+                font-size: 11px;
+                color: root.dark ? #9CA3AF : #6B7280;
+                overflow: elide;
+            }
+
+            if root.item.is-critical : Text {
+                text: root.item.critical-reason;
+                font-size: 11px;
+                font-weight: 600;
+                color: root.dark ? #FCA5A5 : #B91C1C;
+                wrap: word-wrap;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 6px;
+            min-width: 196px;
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: end;
+
+                Button {
+                    text: root.item.is-critical ? "🔒 已受保护" : "关闭句柄";
+                    enabled: !root.busy && root.item.can-close-handle && !root.item.is-critical;
+                    clicked => {
+                        root.close-handle-clicked(root.item.entry-id);
+                    }
+                }
+
+                Button {
+                    text: "结束进程";
+                    enabled: !root.busy && root.item.can-end-process && !root.item.is-critical;
+                    clicked => {
+                        root.end-process-clicked(root.item.entry-id);
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                if root.item.exe-path != "" : Button {
+                    text: "复制进程路径";
+                    enabled: !root.busy;
+                    clicked => {
+                        root.copy-path-clicked(root.item.exe-path);
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component UnlockPanel inherits Rectangle {
+    in property <string> target-summary: "";
+    in property <[string]> target-paths;
+    in property <int> target-count: 0;
+    in property <bool> multi-select-merging: false;
+    in property <bool> scanning: false;
+    in property <bool> deep-scanning: false;
+    in property <bool> action-busy: false;
+    in property <bool> deep-scan-included: false;
+    in property <bool> has-explorer-locker: false;
+    in property <bool> has-critical-locker: false;
+    in property <int> closeable-count: 0;
+    in property <string> status-message: "正在初始化占用扫描…";
+    in property <string> warning-banner: "";
+    in property <string> probe-stats-text: "";
+    in property <[UnlockRowUi]> rows;
+    in-out property <string> rename-dest-text: "";
+    in property <bool> show-close-button: true;
+
+    in property <bool> confirm-visible: false;
+    in property <string> confirm-title: "";
+    in property <string> confirm-message: "";
+    in property <string> confirm-button-label: "确定执行";
+    in property <bool> confirm-danger: true;
+
+    callback refresh-requested();
+    callback deep-scan-requested();
+    callback close-all-requested();
+    callback close-handle-row-requested(string);
+    callback end-process-row-requested(string);
+    callback delete-on-reboot-requested();
+    callback unlock-and-delete-requested();
+    callback unlock-and-rename-requested(string);
+    callback restart-explorer-requested();
+    callback confirm-accepted();
+    callback confirm-cancelled();
+    callback close-requested();
+    callback copy-path-requested(string);
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    private property <bool> ui-busy: root.scanning || root.deep-scanning || root.action-busy;
+
+    background: root.dark ? #141518 : #F3F4F6;
+
+    VerticalBox {
+        padding: 14px;
+        spacing: 10px;
+
+        // 顶部目标路径与操作栏
+        Rectangle {
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: root.dark ? #2E3038 : #E5E7EB;
+            background: root.dark ? #1C1D22 : #FFFFFF;
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 3px;
+
+                        Text {
+                            text: "解除文件/目录占用（共 \{root.target-count} 个目标）";
+                            font-size: 15px;
+                            font-weight: 700;
+                            color: root.dark ? #F4F4F5 : #111827;
+                        }
+
+                        Text {
+                            text: root.target-summary != "" ? root.target-summary : "未指定目标路径";
+                            font-size: 12px;
+                            color: root.dark ? #D4D4D8 : #374151;
+                            overflow: elide;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+
+                        Button {
+                            text: root.scanning ? "扫描中…" : "刷新";
+                            enabled: !root.ui-busy && root.target-count > 0;
+                            clicked => { root.refresh-requested(); }
+                        }
+
+                        Button {
+                            text: root.deep-scanning ? "深度扫描中…" : "深度扫描（需要管理员）";
+                            primary: !root.deep-scan-included;
+                            enabled: !root.ui-busy && root.target-count > 0;
+                            clicked => { root.deep-scan-requested(); }
+                        }
+
+                        if root.show-close-button : Button {
+                            text: "关闭";
+                            clicked => { root.close-requested(); }
+                        }
+                    }
+                }
+
+                // 多选 250ms 管道合并提示 / 状态 / 探针统计
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    if root.multi-select-merging : Rectangle {
+                        height: 22px;
+                        border-radius: 4px;
+                        background: root.dark ? #1E3A8A : #DBEAFE;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            Text {
+                                text: "正在聚合资源管理器多选路径（250ms）…";
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: root.dark ? #BFDBFE : #1D4ED8;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: root.status-message;
+                        font-size: 12px;
+                        color: root.dark ? #A1A1AA : #4B5563;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if root.probe-stats-text != "" : Text {
+                    text: root.probe-stats-text;
+                    font-size: 11px;
+                    color: root.dark ? #9CA3AF : #6B7280;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // 警告横幅 / 关键系统进程红字护栏提示
+        if root.warning-banner != "" || root.has-critical-locker : Rectangle {
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: root.has-critical-locker
+                ? (root.dark ? #991B1B : #FCA5A5)
+                : (root.dark ? #92400E : #FCD34D);
+            background: root.has-critical-locker
+                ? (root.dark ? #3B0D11 : #FEF2F2)
+                : (root.dark ? #3B2506 : #FFFBEB);
+
+            VerticalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 4px;
+
+                if root.has-critical-locker : Text {
+                    text: "⚠ 检测到系统关键进程占用（🔒 灰色条目）：禁止强制关闭句柄或结束进程，请优先使用「安排重启后删除」。";
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: root.dark ? #FCA5A5 : #B91C1C;
+                    wrap: word-wrap;
+                }
+
+                if root.warning-banner != "" : Text {
+                    text: root.warning-banner;
+                    font-size: 11px;
+                    color: root.has-critical-locker
+                        ? (root.dark ? #FECACA : #991B1B)
+                        : (root.dark ? #FCD34D : #92400E);
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // 主体：占用进程与句柄列表
+        Rectangle {
+            vertical-stretch: 1;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: root.dark ? #2E3038 : #E5E7EB;
+            background: root.dark ? #18191D : #FAFAFA;
+
+            if root.rows.length == 0 : VerticalLayout {
+                alignment: center;
+                padding: 24px;
+                spacing: 6px;
+
+                Text {
+                    text: root.scanning || root.deep-scanning
+                        ? "正在扫描占用进程与句柄…"
+                        : "当前快速探测未发现明显占用（若仍被拒绝删除，可点击右上角「深度扫描（需要管理员）」穿透内核句柄与内存映射）。";
+                    font-size: 13px;
+                    color: root.dark ? #A1A1AA : #4B5563;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                if root.target-paths.length > 1 : Text {
+                    text: "多选目标数：\{root.target-paths.length}";
+                    font-size: 11px;
+                    color: root.dark ? #71717A : #6B7280;
+                    horizontal-alignment: center;
+                }
+            }
+
+            if root.rows.length > 0 : ScrollView {
+                VerticalLayout {
+                    alignment: start;
+                    padding: 10px;
+                    spacing: 8px;
+
+                    for entry in root.rows : UnlockLockerRow {
+                        item: entry;
+                        busy: root.ui-busy;
+                        close-handle-clicked(id) => { root.close-handle-row-requested(id); }
+                        end-process-clicked(id) => { root.end-process-row-requested(id); }
+                        copy-path-clicked(p) => { root.copy-path-requested(p); }
+                    }
+                }
+            }
+        }
+
+        // 底部连带动作与重命名/移动栏
+        Rectangle {
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: root.dark ? #2E3038 : #E5E7EB;
+            background: root.dark ? #1C1D22 : #FFFFFF;
+
+            VerticalLayout {
+                padding: 10px;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    Button {
+                        text: "全部关闭 (\{root.closeable-count})";
+                        enabled: !root.ui-busy && root.closeable-count > 0;
+                        clicked => { root.close-all-requested(); }
+                    }
+
+                    Button {
+                        text: "解锁并移入隔离区删除";
+                        primary: true;
+                        enabled: !root.ui-busy && root.target-count > 0;
+                        clicked => { root.unlock-and-delete-requested(); }
+                    }
+
+                    Button {
+                        text: "安排重启后删除";
+                        enabled: !root.ui-busy && root.target-count > 0;
+                        clicked => { root.delete-on-reboot-requested(); }
+                    }
+
+                    Button {
+                        text: root.has-explorer-locker ? "⚠ 重启资源管理器" : "重启资源管理器";
+                        primary: root.has-explorer-locker;
+                        enabled: !root.ui-busy;
+                        clicked => { root.restart-explorer-requested(); }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        text <=> root.rename-dest-text;
+                        placeholder-text: "输入新文件名（如 new_name.dll）或完整移动目标路径，仅单目标可用…";
+                        enabled: !root.ui-busy && root.target-count == 1;
+                    }
+
+                    Button {
+                        text: "解锁并重命名/移动";
+                        enabled: !root.ui-busy && root.target-count == 1 && root.rename-dest-text != "";
+                        clicked => { root.unlock-and-rename-requested(root.rename-dest-text); }
+                    }
+                }
+            }
+        }
+    }
+
+    // 二次风险确认弹层（DUPLICATE_CLOSE_SOURCE / TerminateProcess / 隔离区删除等）
+    if root.confirm-visible : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #00000088;
+
+        TouchArea {
+            // 拦截背景点击，避免误触下方列表按钮
+        }
+
+        Rectangle {
+            width: min(500px, parent.width - 48px);
+            height: confirm-box.preferred-height;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: root.confirm-danger
+                ? (root.dark ? #DC2626 : #EF4444)
+                : (root.dark ? #3F3F46 : #D1D5DB);
+            background: root.dark ? #1F2026 : #FFFFFF;
+
+            confirm-box := VerticalBox {
+                padding: 18px;
+                spacing: 12px;
+
+                Text {
+                    text: root.confirm-title;
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: root.confirm-danger
+                        ? (root.dark ? #FCA5A5 : #B91C1C)
+                        : (root.dark ? #F4F4F5 : #111827);
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    text: root.confirm-message;
+                    font-size: 12px;
+                    color: root.dark ? #D4D4D8 : #374151;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+
+                    Button {
+                        text: "取消";
+                        clicked => { root.confirm-cancelled(); }
+                    }
+
+                    Button {
+                        text: root.confirm-button-label;
+                        primary: true;
+                        clicked => { root.confirm-accepted(); }
+                    }
+                }
+            }
+        }
+    }
+}

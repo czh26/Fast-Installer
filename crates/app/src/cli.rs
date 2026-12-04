@@ -320,6 +320,7 @@ pub fn maybe_run_from_args_list(args: &[OsString]) -> Option<i32> {
     }
     if crate::drag_drop::parse_locate_arg(args.iter().skip(1).map(|a| a.to_string_lossy()))
         .is_some()
+        || crate::unlock_ui::parse_unlock_args(args.iter().skip(1)).is_some()
     {
         return None;
     }
@@ -3417,6 +3418,16 @@ mod tests {
             OsString::from("uninstaller.exe"),
             OsString::from("--locate"),
             OsString::from("C:\\Apps\\Demo\\demo.exe"),
+        ];
+        assert_eq!(maybe_run_from_args_list(&args), None);
+    }
+
+    #[test]
+    fn unlock_command_falls_through_to_fast_path() {
+        let args = vec![
+            OsString::from("uninstaller.exe"),
+            OsString::from("unlock"),
+            OsString::from("C:\\Temp\\locked.dll"),
         ];
         assert_eq!(maybe_run_from_args_list(&args), None);
     }

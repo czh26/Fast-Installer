@@ -104,6 +104,7 @@ export component SettingsDrawer inherits Rectangle {
     in-out property <int> retention-days: 14;
     in-out property <int> max-gb: 5;
     in-out property <bool> restore-point-before-batch: false;
+    in-out property <bool> explorer-unlock-menu-enabled: false;
     in property <string> status-message: "";
 
     callback close-requested();
@@ -114,6 +115,7 @@ export component SettingsDrawer inherits Rectangle {
     callback open-data-dir-requested();
     callback open-log-dir-requested();
     callback copy-data-dir-requested(string);
+    callback toggle-explorer-unlock-menu(bool);
 
     private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
 
@@ -572,6 +574,41 @@ export component SettingsDrawer inherits Rectangle {
 
                                 Text {
                                     text: @tr("说明：仅在后台异步调用 SRSetRestorePointW，若系统保护未开启或处于 Windows 24 小时冷却期将静默跳过，绝不阻塞卸载队列。");
+                                    font-size: 11px;
+                                    color: root.dark ? #9CA3AF : #6B7280;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // 资源管理器集成（免提权 HKCU 静态右键菜单）
+                        Rectangle {
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Palette.border;
+                            background: root.dark ? #FFFFFF06 : #F8FAFC;
+
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 6px;
+
+                                Text {
+                                    text: @tr("资源管理器右键菜单集成（免提权 HKCU）");
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                    color: Palette.foreground;
+                                }
+
+                                CheckBox {
+                                    text: @tr("添加到资源管理器右键菜单（解除占用）");
+                                    checked <=> root.explorer-unlock-menu-enabled;
+                                    toggled => {
+                                        root.toggle-explorer-unlock-menu(self.checked);
+                                    }
+                                }
+
+                                Text {
+                                    text: @tr("说明：仅写入当前用户 HKCU\\Software\\Classes\\*\\shell\\FastUnlock 与 Directory\\shell\\FastUnlock，无需管理员权限；多选文件时自动 250ms 合并到同一解除占用窗口。");
                                     font-size: 11px;
                                     color: root.dark ? #9CA3AF : #6B7280;
                                     wrap: word-wrap;
