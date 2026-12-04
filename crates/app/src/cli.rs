@@ -5,11 +5,11 @@
 //! 2. 无参数启动时返回 `None`，继续初始化 Slint 桌面主窗口；
 //! 3. 携带任意子命令或全局参数时通过 [`ConsoleAttachGuard`] 附着父控制台并在退出前释放，严格映射退出码：
 //!    - `0`: 成功
-//!    - `1`: 一般 / 系统错误
+//!    - `1`: 一般错误（系统调用/执行失败、未找到目标、安全策略阻止或部分失败）
 //!    - `2`: 参数或命令用法错误（含匹配到多个候选软件）
-//!    - `3`: 未找到目标软件或隔离事务
-//!    - `4`: 权限不足或缺少确认（非交互终端未传 `--yes` / 用户取消 / 提权被拒）
-//!    - `5`: 安全策略阻止或部分失败
+//!    - `3`: 需要重启（例如 MSI 返回 `3010`/`1641`）
+//!    - `4`: 用户取消（交互拒绝确认或非交互终端缺少 `--yes`）
+//!    - `5`: 权限不足（提权被拒绝或访问被系统拒绝）
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -55,25 +55,25 @@ use windows::Win32::System::Console::{
 
 /// 退出码：执行成功。
 pub const EXIT_OK: i32 = 0;
-/// 退出码：一般或系统错误。
+/// 退出码：一般或系统错误（含未找到目标、安全策略阻止或部分失败）。
 pub const EXIT_GENERAL_ERROR: i32 = 1;
 /// 退出码：参数或命令用法错误（含匹配到多个候选软件）。
 pub const EXIT_INVALID_ARGS: i32 = 2;
-/// 退出码：未找到目标软件或隔离事务。
-pub const EXIT_NOT_FOUND: i32 = 3;
-/// 退出码：权限不足或缺少确认（非交互终端未传 `--yes` / 用户取消 / 提权被拒）。
-pub const EXIT_AUTH_OR_CONFIRM_REQUIRED: i32 = 4;
-/// 退出码：安全策略阻止或部分失败。
-pub const EXIT_BLOCKED_OR_PARTIAL_FAILURE: i32 = 5;
+/// 退出码：卸载完成但需要重启以完成清理（如 MSI 3010 / 1641）。
+pub const EXIT_REBOOT_REQUIRED: i32 = 3;
+/// 退出码：用户取消或非交互终端缺少 `--yes` 确认。
+pub const EXIT_CANCELLED: i32 = 4;
+/// 退出码：权限不足或 UAC 提权被拒绝。
+pub const EXIT_PERMISSION_DENIED: i32 = 5;
 
 const EXIT_CODES_HELP: &str = "\
 退出码约定:
   0  成功
-  1  一般 / 系统错误（I/O 读写、执行失败或系统调用异常）
-  2  参数或命令用法错误（含匹配到多个候选软件，请指定精确标识）
-  3  未找到目标软件或隔离事务
-  4  权限不足或缺少确认（非交互终端未传 --yes / 用户取消 / 提权被拒）
-  5  安全策略阻止或部分失败（受保护目标、禁止盲猜静默参数或部分清理失败）";
+  1  一般错误（系统/执行错误、未找到目标、安全策略阻止或部分失败）
+  2  参数错误或匹配到多个候选软件（请指定精确标识）
+  3  需要重启（例如卸载程序返回 3010/1641 需要重启生效）
+  4  用户取消（交互拒绝确认或非交互终端未传 --yes）
+  5  权限不足（提权被拒绝或系统访问被拒绝）";
 
 /// Fast Uninstaller 命令行接口（无参数启动时打开图形界面）。
 #[derive(Debug, Parser)]
@@ -196,7 +196,7 @@ pub struct LeftoversArgs {
 }
 
 /// `remove` / `uninstall` 子命令参数。
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct RemoveArgs {
     /// 目标软件名称、注册表路径、`package_id` 或 `key_name`。
     pub target: String,
@@ -951,7 +951,7 @@ fn cmd_info<W1: Write, W2: Write>(args: &InfoArgs, out: &mut W1, err: &mut W2) -
         }
         TargetMatch::NotFound => emit_cli_error(
             args.json,
-            EXIT_NOT_FOUND,
+            EXIT_GENERAL_ERROR,
             &format!("未找到匹配「{}」的已安装软件。", args.target),
             out,
             err,
@@ -1039,7 +1039,7 @@ pub fn execute_leftovers_with<B: LeftoversBackend, W1: Write, W2: Write>(
         TargetMatch::NotFound => {
             return emit_cli_error(
                 args.json,
-                EXIT_NOT_FOUND,
+                EXIT_GENERAL_ERROR,
                 &format!("未找到匹配「{}」的已安装软件。", args.target),
                 out,
                 err,
@@ -1334,14 +1334,14 @@ impl RemoveBackend for RealRemoveBackend {
             Ok(out) => out,
             Err(UninstallError::ElevationRequired)
             | Err(UninstallError::Ipc(IpcError::ElevationCancelled)) => {
-                return Err(EXIT_AUTH_OR_CONFIRM_REQUIRED);
+                return Err(EXIT_PERMISSION_DENIED);
             }
             Err(UninstallError::Win32 { code, .. })
             | Err(UninstallError::Ipc(IpcError::Win32 { code, .. }))
             | Err(UninstallError::Ipc(IpcError::RemoteError { code, .. }))
                 if code == 5 || code == 740 =>
             {
-                return Err(EXIT_AUTH_OR_CONFIRM_REQUIRED);
+                return Err(EXIT_PERMISSION_DENIED);
             }
             Err(_) => return Err(EXIT_GENERAL_ERROR),
         };
@@ -1375,7 +1375,7 @@ impl RemoveBackend for RealRemoveBackend {
                 SourceError::UwpRemoveFailed { code, .. }
                     if code == 0x8007_0005 || (code & 0xFFFF) == 5 =>
                 {
-                    EXIT_AUTH_OR_CONFIRM_REQUIRED
+                    EXIT_PERMISSION_DENIED
                 }
                 _ => EXIT_GENERAL_ERROR,
             })
@@ -1402,7 +1402,7 @@ impl RemoveBackend for RealRemoveBackend {
     ) -> Result<(usize, usize, u64, String), i32> {
         let approved = evaluated
             .approve_by_ids(selected_ids)
-            .map_err(|_| EXIT_BLOCKED_OR_PARTIAL_FAILURE)?;
+            .map_err(|_| EXIT_GENERAL_ERROR)?;
         let plan = CleanupPlan::from_approved(app.clone(), approved);
         let opts = CleanupOptions {
             delete_mode: DeleteMode::Quarantine,
@@ -1414,10 +1414,7 @@ impl RemoveBackend for RealRemoveBackend {
             Err(QuarantineError::ElevationRequired(_))
             | Err(QuarantineError::ElevationCancelled)
             | Err(QuarantineError::AccessDenied { .. }) => {
-                return Err(EXIT_AUTH_OR_CONFIRM_REQUIRED);
-            }
-            Err(QuarantineError::Safety(_)) => {
-                return Err(EXIT_BLOCKED_OR_PARTIAL_FAILURE);
+                return Err(EXIT_PERMISSION_DENIED);
             }
             Err(_) => return Err(EXIT_GENERAL_ERROR),
         };
@@ -1515,7 +1512,7 @@ pub fn execute_remove_with<B: RemoveBackend, R: BufRead, W1: Write, W2: Write>(
         TargetMatch::NotFound => {
             return emit_cli_error(
                 args.json,
-                EXIT_NOT_FOUND,
+                EXIT_GENERAL_ERROR,
                 &format!("未找到匹配「{}」的已安装软件。", args.target),
                 out,
                 err,
@@ -1534,7 +1531,7 @@ pub fn execute_remove_with<B: RemoveBackend, R: BufRead, W1: Write, W2: Write>(
     if let UninstallPreflight::Blocked { reason } = &preflight {
         return emit_cli_error(
             args.json,
-            EXIT_BLOCKED_OR_PARTIAL_FAILURE,
+            EXIT_GENERAL_ERROR,
             &format!("安全策略已阻止卸载「{app_name}」：{reason}"),
             out,
             err,
@@ -1567,7 +1564,7 @@ pub fn execute_remove_with<B: RemoveBackend, R: BufRead, W1: Write, W2: Write>(
     {
         return emit_cli_error(
             args.json,
-            EXIT_BLOCKED_OR_PARTIAL_FAILURE,
+            EXIT_GENERAL_ERROR,
             &format!(
                 "「{app_name}」为 {} 安装器且未提供静默卸载参数，安全策略禁止盲传 /S。",
                 kind.label()
@@ -1581,7 +1578,7 @@ pub fn execute_remove_with<B: RemoveBackend, R: BufRead, W1: Write, W2: Write>(
         if !interactive {
             return emit_cli_error(
                 args.json,
-                EXIT_AUTH_OR_CONFIRM_REQUIRED,
+                EXIT_CANCELLED,
                 &format!(
                     "拒绝在非交互终端下无 `--yes` 执行真实卸载「{app_name}」（可先使用 `--dry-run` 演练）。"
                 ),
@@ -1594,13 +1591,7 @@ pub fn execute_remove_with<B: RemoveBackend, R: BufRead, W1: Write, W2: Write>(
         let _ = writeln!(out, "  安装目录: {}", non_dash(&app.install_location));
         let _ = writeln!(out, "  注册表键: {}", non_dash(&app.registry_path));
         if !confirm_prompt(reader, out, "确认继续卸载该软件？[y/N]: ") {
-            return emit_cli_error(
-                args.json,
-                EXIT_AUTH_OR_CONFIRM_REQUIRED,
-                "用户取消卸载操作。",
-                out,
-                err,
-            );
+            return emit_cli_error(args.json, EXIT_CANCELLED, "用户取消卸载操作。", out, err);
         }
     }
 
@@ -1609,7 +1600,7 @@ pub fn execute_remove_with<B: RemoveBackend, R: BufRead, W1: Write, W2: Write>(
         UninstallPreflight::Blocked { reason } => {
             return emit_cli_error(
                 args.json,
-                EXIT_BLOCKED_OR_PARTIAL_FAILURE,
+                EXIT_GENERAL_ERROR,
                 &format!("安全策略已阻止卸载「{app_name}」：{reason}"),
                 out,
                 err,
@@ -1664,7 +1655,7 @@ pub fn execute_remove_with<B: RemoveBackend, R: BufRead, W1: Write, W2: Write>(
                     None => {
                         return emit_cli_error(
                             args.json,
-                            EXIT_BLOCKED_OR_PARTIAL_FAILURE,
+                            EXIT_GENERAL_ERROR,
                             &format!(
                                 "「{app_name}」为 {} 安装器且未提供静默卸载参数，安全策略禁止盲传 /S。",
                                 kind.label()
@@ -1708,7 +1699,7 @@ pub fn execute_remove_with<B: RemoveBackend, R: BufRead, W1: Write, W2: Write>(
                         {
                             return emit_cli_error(
                                 args.json,
-                                EXIT_AUTH_OR_CONFIRM_REQUIRED,
+                                EXIT_CANCELLED,
                                 "已取消残留扫描。",
                                 out,
                                 err,
@@ -1781,7 +1772,7 @@ pub fn execute_remove_with<B: RemoveBackend, R: BufRead, W1: Write, W2: Write>(
             if !proceed {
                 return emit_cli_error(
                     args.json,
-                    EXIT_AUTH_OR_CONFIRM_REQUIRED,
+                    EXIT_CANCELLED,
                     "已取消残留清理（原卸载动作已完成）。",
                     out,
                     err,
@@ -1815,7 +1806,9 @@ pub fn execute_remove_with<B: RemoveBackend, R: BufRead, W1: Write, W2: Write>(
     }
 
     let final_code = if cleanup_failed > 0 {
-        EXIT_BLOCKED_OR_PARTIAL_FAILURE
+        EXIT_GENERAL_ERROR
+    } else if needs_reboot {
+        EXIT_REBOOT_REQUIRED
     } else {
         EXIT_OK
     };
@@ -1823,7 +1816,7 @@ pub fn execute_remove_with<B: RemoveBackend, R: BufRead, W1: Write, W2: Write>(
     if args.json {
         let entry = ReportEntry::from_app(app).with_installer_kind(kind);
         let payload = RemoveJsonOutput {
-            ok: final_code == EXIT_OK,
+            ok: final_code == EXIT_OK || final_code == EXIT_REBOOT_REQUIRED,
             exit_code: final_code,
             dry_run: false,
             app: JsonAppItem::from_entry(&entry),
@@ -2132,17 +2125,11 @@ struct UndoTxSummaryJson {
 
 fn map_quarantine_error_exit(err: &QuarantineError) -> i32 {
     match err {
-        QuarantineError::TransactionNotFound(_) | QuarantineError::ItemNotFound { .. } => {
-            EXIT_NOT_FOUND
-        }
         QuarantineError::InvalidArgument(_) => EXIT_INVALID_ARGS,
         QuarantineError::ElevationRequired(_)
         | QuarantineError::ElevationCancelled
         | QuarantineError::AccessDenied { .. }
-        | QuarantineError::Ipc(IpcError::ElevationCancelled) => EXIT_AUTH_OR_CONFIRM_REQUIRED,
-        QuarantineError::Safety(_) | QuarantineError::Conflict { .. } => {
-            EXIT_BLOCKED_OR_PARTIAL_FAILURE
-        }
+        | QuarantineError::Ipc(IpcError::ElevationCancelled) => EXIT_PERMISSION_DENIED,
         _ => EXIT_GENERAL_ERROR,
     }
 }
@@ -2286,7 +2273,7 @@ pub fn cmd_undo<W1: Write, W2: Write>(
             match res {
                 Ok(rep) => {
                     let code = if rep.aborted_due_to_conflicts || rep.failed_count > 0 {
-                        EXIT_BLOCKED_OR_PARTIAL_FAILURE
+                        EXIT_GENERAL_ERROR
                     } else {
                         EXIT_OK
                     };
@@ -2529,6 +2516,7 @@ mod tests {
         cleanup_ids_executed: RefCell<Vec<String>>,
         blocked_reason: Option<String>,
         cleanup_fail_count: usize,
+        standard_result: Result<(u32, bool, Option<String>), i32>,
     }
 
     impl MockRemoveBackend {
@@ -2539,6 +2527,7 @@ mod tests {
                 cleanup_ids_executed: RefCell::new(Vec::new()),
                 blocked_reason: None,
                 cleanup_fail_count: 0,
+                standard_result: Ok((0, false, None)),
             }
         }
     }
@@ -2581,7 +2570,7 @@ mod tests {
             _spec: &CommandSpec,
         ) -> Result<(u32, bool, Option<String>), i32> {
             *self.uninstall_ran.borrow_mut() = true;
-            Ok((0, false, None))
+            self.standard_result.clone()
         }
 
         fn run_uwp_uninstall(&self, _package_full_name: &str) -> Result<String, i32> {
@@ -2684,11 +2673,11 @@ mod tests {
         Cli::command().write_long_help(&mut help_buf).unwrap();
         let help_text = String::from_utf8(help_buf).unwrap();
         assert!(help_text.contains("0  成功"));
-        assert!(help_text.contains("1  一般 / 系统错误"));
-        assert!(help_text.contains("2  参数或命令用法错误"));
-        assert!(help_text.contains("3  未找到目标软件或隔离事务"));
-        assert!(help_text.contains("4  权限不足或缺少确认"));
-        assert!(help_text.contains("5  安全策略阻止或部分失败"));
+        assert!(help_text.contains("1  一般错误"));
+        assert!(help_text.contains("2  参数错误或匹配到多个候选软件"));
+        assert!(help_text.contains("3  需要重启"));
+        assert!(help_text.contains("4  用户取消"));
+        assert!(help_text.contains("5  权限不足"));
 
         // 无参数走 GUI（返回 None）
         assert!(maybe_run_from_args_list(&[OsString::from("uninstaller.exe")]).is_none());
@@ -2864,7 +2853,7 @@ mod tests {
         assert_eq!(json_err["exit_code"], EXIT_INVALID_ARGS);
         assert_eq!(json_err["candidates"].as_array().unwrap().len(), 2);
 
-        // 2) 未找到目标软件 -> 退出码 3
+        // 2) 未找到目标软件 -> 退出码 1 (EXIT_GENERAL_ERROR)
         let nf_args = RemoveArgs {
             target: "CompletelyMissingApp".into(),
             ..args
@@ -2881,10 +2870,10 @@ mod tests {
             &mut nf_out,
             &mut nf_err,
         );
-        assert_eq!(nf_code, EXIT_NOT_FOUND);
+        assert_eq!(nf_code, EXIT_GENERAL_ERROR);
         let nf_json: serde_json::Value =
             serde_json::from_str(&String::from_utf8(nf_out).unwrap()).unwrap();
-        assert_eq!(nf_json["exit_code"], EXIT_NOT_FOUND);
+        assert_eq!(nf_json["exit_code"], EXIT_GENERAL_ERROR);
 
         // 通过唯一精确注册表路径可以精确定位单一实例
         assert_eq!(
@@ -2921,21 +2910,21 @@ mod tests {
             &mut out,
             &mut err,
         );
-        assert_eq!(code, EXIT_AUTH_OR_CONFIRM_REQUIRED);
+        assert_eq!(code, EXIT_CANCELLED);
         assert!(!*backend.uninstall_ran.borrow());
         assert!(backend.cleanup_ids_executed.borrow().is_empty());
         let json_val: serde_json::Value =
             serde_json::from_str(&String::from_utf8(out).unwrap()).unwrap();
         assert_eq!(json_val["ok"], false);
-        assert_eq!(json_val["exit_code"], EXIT_AUTH_OR_CONFIRM_REQUIRED);
+        assert_eq!(json_val["exit_code"], EXIT_CANCELLED);
     }
 
     #[test]
-    fn policy_blocked_and_partial_failure_return_exit_code_5() {
+    fn policy_blocked_partial_failure_reboot_and_permission_return_spec_exit_codes() {
         let (mut app, evaluated) = sample_evaluated_with_personal();
         let apps = vec![app.clone()];
 
-        // 1) 安全策略阻断 preflight -> 退出码 5
+        // 1) 安全策略阻断 preflight -> 退出码 1 (EXIT_GENERAL_ERROR)
         let mut blocked_backend = MockRemoveBackend::new(evaluated.clone());
         blocked_backend.blocked_reason = Some("命中受保护系统组件白名单".to_owned());
         let yes_args = RemoveArgs {
@@ -2958,9 +2947,9 @@ mod tests {
             &mut Vec::new(),
             &mut Vec::new(),
         );
-        assert_eq!(code_blocked, EXIT_BLOCKED_OR_PARTIAL_FAILURE);
+        assert_eq!(code_blocked, EXIT_GENERAL_ERROR);
 
-        // 2) Unknown 安装器强制 --silent -> 退出码 5（禁止盲传 /S）
+        // 2) Unknown 安装器强制 --silent -> 退出码 1（禁止盲传 /S）
         app.uninstall_string = r"C:\Apps\unknown_installer.exe".into();
         let unknown_apps = vec![app];
         let unknown_backend = MockRemoveBackend::new(evaluated.clone());
@@ -2974,11 +2963,11 @@ mod tests {
             &mut Vec::new(),
             &mut Vec::new(),
         );
-        assert_eq!(code_unknown_silent, EXIT_BLOCKED_OR_PARTIAL_FAILURE);
+        assert_eq!(code_unknown_silent, EXIT_GENERAL_ERROR);
         assert!(!*unknown_backend.uninstall_ran.borrow());
 
-        // 3) 残留清理部分失败（fail_cnt > 0）-> 退出码 5
-        let mut partial_backend = MockRemoveBackend::new(evaluated);
+        // 3) 残留清理部分失败（fail_cnt > 0）-> 退出码 1
+        let mut partial_backend = MockRemoveBackend::new(evaluated.clone());
         partial_backend.cleanup_fail_count = 1;
         let code_partial = execute_remove_with(
             &apps,
@@ -2990,7 +2979,49 @@ mod tests {
             &mut Vec::new(),
             &mut Vec::new(),
         );
-        assert_eq!(code_partial, EXIT_BLOCKED_OR_PARTIAL_FAILURE);
+        assert_eq!(code_partial, EXIT_GENERAL_ERROR);
+
+        // 4) 需要重启（如 MSI 3010）-> 退出码 3 (EXIT_REBOOT_REQUIRED)
+        let mut reboot_backend = MockRemoveBackend::new(evaluated.clone());
+        reboot_backend.standard_result = Ok((MSI_EXIT_REBOOT_REQUIRED, true, None));
+        let mut reboot_out = Vec::new();
+        let code_reboot = execute_remove_with(
+            &apps,
+            &RemoveArgs {
+                deep: false,
+                json: true,
+                ..yes_args.clone()
+            },
+            &reboot_backend,
+            RetentionPolicy::default(),
+            false,
+            &mut Cursor::new(Vec::<u8>::new()),
+            &mut reboot_out,
+            &mut Vec::new(),
+        );
+        assert_eq!(code_reboot, EXIT_REBOOT_REQUIRED);
+        let reboot_json: serde_json::Value =
+            serde_json::from_str(&String::from_utf8(reboot_out).unwrap()).unwrap();
+        assert_eq!(reboot_json["exit_code"], EXIT_REBOOT_REQUIRED);
+        assert_eq!(reboot_json["needs_reboot"], true);
+
+        // 5) 权限不足 / UAC 拒绝 -> 退出码 5 (EXIT_PERMISSION_DENIED)
+        let mut perm_backend = MockRemoveBackend::new(evaluated);
+        perm_backend.standard_result = Err(EXIT_PERMISSION_DENIED);
+        let code_perm = execute_remove_with(
+            &apps,
+            &RemoveArgs {
+                deep: false,
+                ..yes_args
+            },
+            &perm_backend,
+            RetentionPolicy::default(),
+            false,
+            &mut Cursor::new(Vec::<u8>::new()),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        assert_eq!(code_perm, EXIT_PERMISSION_DENIED);
     }
 
     #[test]
@@ -3021,7 +3052,7 @@ mod tests {
         assert_eq!(parsed["summary"]["personal_data"], 1);
         assert_eq!(parsed["summary"]["medium_suspected"], 1);
 
-        // 2) 未找到 -> 退出码 3
+        // 2) 未找到 -> 退出码 1 (EXIT_GENERAL_ERROR)
         let code_nf = execute_leftovers_with(
             &apps,
             &LeftoversArgs {
@@ -3032,7 +3063,7 @@ mod tests {
             &mut Vec::new(),
             &mut Vec::new(),
         );
-        assert_eq!(code_nf, EXIT_NOT_FOUND);
+        assert_eq!(code_nf, EXIT_GENERAL_ERROR);
     }
 
     #[test]
@@ -3184,7 +3215,7 @@ mod tests {
             json: false,
         };
 
-        // 1) 在第一次确认取消时返回 EXIT_AUTH_OR_CONFIRM_REQUIRED (4)
+        // 1) 在第一次确认取消时返回 EXIT_CANCELLED (4)
         let backend_cancel = MockRemoveBackend::new(evaluated.clone());
         let mut out_cancel = Vec::new();
         let mut err_cancel = Vec::new();
@@ -3198,10 +3229,10 @@ mod tests {
             &mut out_cancel,
             &mut err_cancel,
         );
-        assert_eq!(code_cancel, EXIT_AUTH_OR_CONFIRM_REQUIRED);
+        assert_eq!(code_cancel, EXIT_CANCELLED);
         assert!(!*backend_cancel.uninstall_ran.borrow());
 
-        // 2) 确认卸载但在残留清单确认时拒绝 -> 打印残留清单并返回 EXIT_AUTH_OR_CONFIRM_REQUIRED (4)
+        // 2) 确认卸载但在残留清单确认时拒绝 -> 打印残留清单并返回 EXIT_CANCELLED (4)
         let backend_decline_deep = MockRemoveBackend::new(evaluated.clone());
         let mut out_dec = Vec::new();
         let mut err_dec = Vec::new();
@@ -3215,7 +3246,7 @@ mod tests {
             &mut out_dec,
             &mut err_dec,
         );
-        assert_eq!(code_dec, EXIT_AUTH_OR_CONFIRM_REQUIRED);
+        assert_eq!(code_dec, EXIT_CANCELLED);
         assert!(*backend_decline_deep.uninstall_ran.borrow());
         assert!(
             backend_decline_deep
@@ -3343,7 +3374,7 @@ mod tests {
         assert_eq!(code_purge, EXIT_OK);
         assert!(list_transactions_in(&q_root).unwrap().is_empty());
 
-        // 4) 不存在的事务 ID -> 退出码 3 (EXIT_NOT_FOUND)
+        // 4) 不存在的事务 ID -> 退出码 1 (EXIT_GENERAL_ERROR)
         let code_missing_restore = cmd_undo(
             &UndoArgs {
                 action: UndoSubcommand::Restore {
@@ -3358,7 +3389,7 @@ mod tests {
             &mut Vec::new(),
             &mut Vec::new(),
         );
-        assert_eq!(code_missing_restore, EXIT_NOT_FOUND);
+        assert_eq!(code_missing_restore, EXIT_GENERAL_ERROR);
 
         let code_missing_purge = cmd_undo(
             &UndoArgs {
@@ -3372,6 +3403,6 @@ mod tests {
             &mut Vec::new(),
             &mut Vec::new(),
         );
-        assert_eq!(code_missing_purge, EXIT_NOT_FOUND);
+        assert_eq!(code_missing_purge, EXIT_GENERAL_ERROR);
     }
 }
