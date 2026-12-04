@@ -7,6 +7,8 @@ import { SettingsDrawer } from "./settings_drawer.slint";
 import { UndoDrawer, UndoItemRowUi, UndoTxRowUi } from "./undo_drawer.slint";
 import { ForceCleanDialog, ForceCleanPreviewUi } from "./force_clean_dialog.slint";
 import { TraceArchiveRowUi, TraceDialog, TraceFileRowUi, TraceRegRowUi } from "./trace_dialog.slint";
+import { StartupRowUi, StartupView } from "./startup_view.slint";
+import { ContextMenuRowUi, ContextMenuView } from "./context_menu_view.slint";
 
 export {
     AppRowUi,
@@ -14,7 +16,9 @@ export {
     BatchLeftoverGroupUi,
     BatchQueueItemUi,
     CleanupFailedRowUi,
+    ContextMenuRowUi,
     LeftoverRowUi,
+    StartupRowUi,
     UndoItemRowUi,
     UndoTxRowUi,
 }
@@ -237,7 +241,37 @@ export component AppWindow inherits Window {
     in-out property <int> settings-max-gb: 5;
     in-out property <bool> settings-restore-point-before-batch: false;
     in-out property <bool> settings-unlock-menu-enabled: false;
+    in-out property <bool> settings-tray-monitor-enabled: false;
     in property <string> settings-status-message: "";
+
+    // ---- 顶层导航与 P3-3 启动项 / 右键菜单 ----
+    in-out property <int> main-nav-tab: 0; // 0=软件卸载, 1=启动项, 2=右键菜单
+    in property <[StartupRowUi]> startup-rows: [];
+    in-out property <string> startup-search-text: "";
+    in-out property <int> startup-filter-index: 0;
+    in-out property <int> startup-selected-index: -1;
+    in property <bool> startup-loading: false;
+    in property <int> startup-total-count: 0;
+    in property <int> startup-enabled-count: 0;
+    in property <int> startup-broken-count: 0;
+    in property <string> startup-detail-title: "";
+    in property <string> startup-detail-command: "";
+    in property <string> startup-detail-target-path: "";
+    in property <string> startup-detail-signature: "";
+    in property <string> startup-status-text: "";
+
+    in property <[ContextMenuRowUi]> cm-rows: [];
+    in-out property <string> cm-search-text: "";
+    in-out property <int> cm-filter-index: 0;
+    in-out property <int> cm-selected-index: -1;
+    in property <bool> cm-loading: false;
+    in property <int> cm-total-count: 0;
+    in property <int> cm-enabled-count: 0;
+    in property <int> cm-broken-count: 0;
+    in property <string> cm-detail-title: "";
+    in property <string> cm-detail-reg-path: "";
+    in property <string> cm-detail-target: "";
+    in property <string> cm-status-text: "";
 
     // ---- 导出报告弹窗 ----
     in-out property <bool> export-dialog-visible: false;
@@ -577,9 +611,93 @@ export component AppWindow inherits Window {
     callback settings-open-data-dir-requested();
     callback settings-open-log-dir-requested();
     callback settings-toggle-unlock-menu(bool);
+    callback settings-toggle-tray-monitor(bool);
+    callback main-nav-tab-changed(int);
+    callback startup-refresh-requested();
+    callback startup-filter-changed(int);
+    callback startup-search-changed(string);
+    callback startup-toggle-enabled-requested(string, bool);
+    callback startup-delete-requested(string);
+    callback startup-locate-target-requested(string);
+    callback startup-row-selected(int);
+    callback cm-refresh-requested();
+    callback cm-filter-changed(int);
+    callback cm-search-changed(string);
+    callback cm-toggle-enabled-requested(string, bool);
+    callback cm-delete-requested(string);
+    callback cm-cleanup-broken-requested();
+    callback cm-row-selected(int);
 
     VerticalBox {
         spacing: 8px;
+
+        // 0. 顶层功能视图切换栏（软件卸载 / 启动项 / 右键菜单）
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: stretch;
+
+            CategoryTab {
+                label: "软件卸载";
+                count: root.count-apps + root.count-system + root.count-hidden + root.count-broken + root.count-store + root.count-portable;
+                active: root.main-nav-tab == 0;
+                clicked => {
+                    root.ctx-menu-visible = false;
+                    root.main-nav-tab = 0;
+                    root.main-nav-tab-changed(0);
+                }
+            }
+
+            CategoryTab {
+                label: "启动项管理";
+                count: root.startup-total-count;
+                active: root.main-nav-tab == 1;
+                clicked => {
+                    root.ctx-menu-visible = false;
+                    root.main-nav-tab = 1;
+                    root.main-nav-tab-changed(1);
+                }
+            }
+
+            CategoryTab {
+                label: "右键菜单管理";
+                count: root.cm-total-count;
+                active: root.main-nav-tab == 2;
+                clicked => {
+                    root.ctx-menu-visible = false;
+                    root.main-nav-tab = 2;
+                    root.main-nav-tab-changed(2);
+                }
+            }
+
+            Rectangle { horizontal-stretch: 1; }
+
+            if root.main-nav-tab != 0 : HorizontalLayout {
+                spacing: 6px;
+
+                Button {
+                    text: "撤销中心";
+                    clicked => {
+                        root.undo-open-requested();
+                    }
+                }
+
+                Button {
+                    text: "设置";
+                    clicked => {
+                        root.settings-open-requested();
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+
+            VerticalLayout {
+                visible: root.main-nav-tab == 0;
+                width: 100%;
+                height: 100%;
+                spacing: 8px;
 
         // 1. 顶部工具栏
         HorizontalBox {
@@ -1015,6 +1133,61 @@ export component AppWindow inherits Window {
                         root.cancel-uninstall-wait();
                     }
                 }
+            }
+        }
+        } // end main-nav-tab == 0
+
+            if root.main-nav-tab == 1 : StartupView {
+                width: 100%;
+                height: 100%;
+                rows: root.startup-rows;
+                search-text <=> root.startup-search-text;
+                filter-index <=> root.startup-filter-index;
+                selected-index <=> root.startup-selected-index;
+                loading: root.startup-loading;
+                total-count: root.startup-total-count;
+                enabled-count: root.startup-enabled-count;
+                broken-count: root.startup-broken-count;
+                detail-title: root.startup-detail-title;
+                detail-command: root.startup-detail-command;
+                detail-target-path: root.startup-detail-target-path;
+                detail-signature: root.startup-detail-signature;
+                status-text: root.startup-status-text;
+
+                refresh-requested => { root.startup-refresh-requested(); }
+                filter-changed(idx) => { root.startup-filter-changed(idx); }
+                search-changed(txt) => { root.startup-search-changed(txt); }
+                toggle-enabled-requested(id, enabled) => { root.startup-toggle-enabled-requested(id, enabled); }
+                delete-requested(id) => { root.startup-delete-requested(id); }
+                locate-target-requested(id) => { root.startup-locate-target-requested(id); }
+                copy-text-requested(txt) => { root.copy-text(txt); }
+                row-selected(idx) => { root.startup-row-selected(idx); }
+            }
+
+            if root.main-nav-tab == 2 : ContextMenuView {
+                width: 100%;
+                height: 100%;
+                rows: root.cm-rows;
+                search-text <=> root.cm-search-text;
+                filter-index <=> root.cm-filter-index;
+                selected-index <=> root.cm-selected-index;
+                loading: root.cm-loading;
+                total-count: root.cm-total-count;
+                enabled-count: root.cm-enabled-count;
+                broken-count: root.cm-broken-count;
+                detail-title: root.cm-detail-title;
+                detail-reg-path: root.cm-detail-reg-path;
+                detail-target: root.cm-detail-target;
+                status-text: root.cm-status-text;
+
+                refresh-requested => { root.cm-refresh-requested(); }
+                filter-changed(idx) => { root.cm-filter-changed(idx); }
+                search-changed(txt) => { root.cm-search-changed(txt); }
+                toggle-enabled-requested(id, enabled) => { root.cm-toggle-enabled-requested(id, enabled); }
+                delete-requested(id) => { root.cm-delete-requested(id); }
+                cleanup-broken-requested => { root.cm-cleanup-broken-requested(); }
+                copy-text-requested(txt) => { root.copy-text(txt); }
+                row-selected(idx) => { root.cm-row-selected(idx); }
             }
         }
 
@@ -1883,6 +2056,7 @@ export component AppWindow inherits Window {
         max-gb <=> root.settings-max-gb;
         restore-point-before-batch <=> root.settings-restore-point-before-batch;
         explorer-unlock-menu-enabled <=> root.settings-unlock-menu-enabled;
+        startup-tray-monitor-enabled <=> root.settings-tray-monitor-enabled;
         status-message: root.settings-status-message;
 
         close-requested => {
@@ -1912,6 +2086,9 @@ export component AppWindow inherits Window {
         }
         toggle-explorer-unlock-menu(enabled) => {
             root.settings-toggle-unlock-menu(enabled);
+        }
+        toggle-startup-tray-monitor(enabled) => {
+            root.settings-toggle-tray-monitor(enabled);
         }
     }
 

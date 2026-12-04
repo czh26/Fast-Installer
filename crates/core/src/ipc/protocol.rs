@@ -390,6 +390,41 @@ pub enum Request {
     },
     /// 提权通过 Restart Manager 重启资源管理器
     UnlockRestartExplorer { dry_run: bool },
+    /// 提权设置 `StartupApproved` 12 字节启用/禁用标志（兼容任务管理器）
+    StartupSetApproved {
+        hive: RegistryHive,
+        view: RegistryView,
+        key_path: String,
+        value_name: String,
+        enabled: bool,
+        dry_run: bool,
+    },
+    /// 提权启用或禁用计划任务（`IRegisteredTask::put_Enabled`）
+    StartupSetTaskEnabled {
+        task_path: String,
+        enabled: bool,
+        dry_run: bool,
+    },
+    /// 提权调整系统服务自启动类型（自动 <-> 手动）
+    StartupSetServiceStartType {
+        service_name: String,
+        start_type: u32,
+        delayed_auto_start: bool,
+        dry_run: bool,
+    },
+    /// 提权写入或移除静态右键菜单项的 `LegacyDisable` 标记
+    ContextMenuSetLegacyDisable {
+        hive: RegistryHive,
+        key_path: String,
+        disabled: bool,
+        dry_run: bool,
+    },
+    /// 提权写入或移除 `Shell Extensions\Blocked` 中的 COM 右键处理器 CLSID
+    ContextMenuSetExtensionBlocked {
+        clsid: String,
+        blocked: bool,
+        dry_run: bool,
+    },
     /// Debug 专用：创建或清理名为 `FastUninstallerTest_*` 的管理员手测系统对象
     #[cfg(debug_assertions)]
     DebugSetupTestObjects {
@@ -541,6 +576,8 @@ pub enum Response {
         dry_run: bool,
         message: String,
     },
+    /// 对启动项及右键菜单管理相关提权请求的统一执行结果
+    StartupOpResult { succeeded: bool, message: String },
     /// Debug 专用测试对象操作结果
     #[cfg(debug_assertions)]
     DebugTestObjectsResult {
@@ -885,6 +922,37 @@ mod tests {
                 dry_run: true,
             },
             Request::UnlockRestartExplorer { dry_run: true },
+            Request::StartupSetApproved {
+                hive: RegistryHive::Hklm,
+                view: RegistryView::Native64,
+                key_path: r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+                    .to_owned(),
+                value_name: "DemoApp".to_owned(),
+                enabled: false,
+                dry_run: true,
+            },
+            Request::StartupSetTaskEnabled {
+                task_path: r"\DemoVendor\DemoTask".to_owned(),
+                enabled: true,
+                dry_run: true,
+            },
+            Request::StartupSetServiceStartType {
+                service_name: "DemoSvc".to_owned(),
+                start_type: 3,
+                delayed_auto_start: false,
+                dry_run: true,
+            },
+            Request::ContextMenuSetLegacyDisable {
+                hive: RegistryHive::Hklm,
+                key_path: r"SOFTWARE\Classes\*\shell\DemoVerb".to_owned(),
+                disabled: true,
+                dry_run: true,
+            },
+            Request::ContextMenuSetExtensionBlocked {
+                clsid: "{11111111-2222-3333-4444-555555555555}".to_owned(),
+                blocked: true,
+                dry_run: true,
+            },
             Request::Shutdown,
         ];
 
@@ -1054,6 +1122,10 @@ mod tests {
                 access_denied: false,
                 dry_run: false,
                 message: "已重命名".to_owned(),
+            },
+            Response::StartupOpResult {
+                succeeded: true,
+                message: "已更新启动项状态".to_owned(),
             },
             Response::Ack,
             Response::Error {

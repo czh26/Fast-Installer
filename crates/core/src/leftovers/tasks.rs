@@ -222,7 +222,7 @@ pub(crate) fn scan_tasks(
     output
 }
 
-fn connect_task_service() -> Result<(ComApartmentGuard, ITaskService), String> {
+pub(crate) fn connect_task_service() -> Result<(ComApartmentGuard, ITaskService), String> {
     let guard = ComApartmentGuard::init_sta()?;
     // SAFETY: 当前线程已初始化 COM 套间，`TaskScheduler` CLSID 为系统内置组件，返回接口自动 `Release`。
     let service: ITaskService =
@@ -739,12 +739,12 @@ fn ensure_task_folder(
     Ok(cur)
 }
 
-fn is_task_not_found_hr(hr: u32) -> bool {
+pub(crate) fn is_task_not_found_hr(hr: u32) -> bool {
     let low = hr & 0xFFFF;
     low == ERROR_FILE_NOT_FOUND.0 || low == windows::Win32::Foundation::ERROR_PATH_NOT_FOUND.0
 }
 
-fn is_access_denied_hr(hr: u32) -> bool {
+pub(crate) fn is_access_denied_hr(hr: u32) -> bool {
     hr == E_ACCESSDENIED.0 as u32 || (hr & 0xFFFF) == 5
 }
 

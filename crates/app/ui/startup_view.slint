@@ -1,0 +1,488 @@
+import { Button, LineEdit, ListView, Palette, VerticalBox, HorizontalBox } from "std-widgets.slint";
+
+export struct StartupRowUi {
+    row-id: string,
+    name: string,
+    command: string,
+    target-path: string,
+    source-label: string,
+    source-kind-index: int, // 0=Registry, 1=Folder, 2=Task, 3=Service
+    signature-text: string,
+    associated-app: string,
+    enabled: bool,
+    target-exists: bool,
+    needs-elevation: bool,
+    can-toggle: bool,
+}
+
+component StartupFilterPill inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    height: 28px;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: root.active ? Palette.accent-background : Palette.border;
+    background: root.active
+        ? (root.dark ? #1E3A5F : #E0EFFE)
+        : (touch.has-hover ? (root.dark ? #FFFFFF0D : #00000008) : transparent);
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+
+        Text {
+            text: root.label;
+            font-size: 12px;
+            font-weight: root.active ? 600 : 400;
+            color: root.active
+                ? (root.dark ? #93C5FD : #005A9E)
+                : Palette.foreground;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component StartupView inherits Rectangle {
+    in property <[StartupRowUi]> rows: [];
+    in-out property <string> search-text: "";
+    in-out property <int> filter-index: 0;
+    in-out property <int> selected-index: -1;
+    in property <bool> loading: false;
+    in property <int> total-count: 0;
+    in property <int> enabled-count: 0;
+    in property <int> broken-count: 0;
+    in property <string> detail-title: "";
+    in property <string> detail-command: "";
+    in property <string> detail-target-path: "";
+    in property <string> detail-signature: "";
+    in property <string> status-text: "";
+
+    callback refresh-requested();
+    callback filter-changed(int);
+    callback search-changed(string);
+    callback toggle-enabled-requested(string, bool);
+    callback delete-requested(string);
+    callback locate-target-requested(string);
+    callback copy-text-requested(string);
+    callback row-selected(int);
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    VerticalBox {
+        padding: 0;
+        spacing: 8px;
+
+        // 1. 工具栏
+        HorizontalBox {
+            padding: 0;
+            spacing: 8px;
+
+            LineEdit {
+                horizontal-stretch: 1;
+                text <=> root.search-text;
+                placeholder-text: "搜索 启动项名称 / 命令行 / 发布者 / 关联软件…";
+                edited(txt) => {
+                    root.search-changed(txt);
+                }
+            }
+
+            Text {
+                text: "共 " + root.total-count + " 项 · 已启用 " + root.enabled-count + " · 断链 " + root.broken-count;
+                vertical-alignment: center;
+                font-size: 12px;
+                color: root.dark ? #9CA3AF : #6B7280;
+            }
+
+            Button {
+                text: root.loading ? "扫描中…" : "刷新启动项";
+                primary: true;
+                enabled: !root.loading;
+                clicked => {
+                    root.refresh-requested();
+                }
+            }
+        }
+
+        // 2. 分类与状态筛选胶囊
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+
+            StartupFilterPill {
+                label: "全部";
+                active: root.filter-index == 0;
+                clicked => {
+                    root.filter-index = 0;
+                    root.filter-changed(0);
+                }
+            }
+
+            StartupFilterPill {
+                label: "注册表 Run/RunOnce";
+                active: root.filter-index == 1;
+                clicked => {
+                    root.filter-index = 1;
+                    root.filter-changed(1);
+                }
+            }
+
+            StartupFilterPill {
+                label: "启动文件夹";
+                active: root.filter-index == 2;
+                clicked => {
+                    root.filter-index = 2;
+                    root.filter-changed(2);
+                }
+            }
+
+            StartupFilterPill {
+                label: "计划任务 (Logon/Boot)";
+                active: root.filter-index == 3;
+                clicked => {
+                    root.filter-index = 3;
+                    root.filter-changed(3);
+                }
+            }
+
+            StartupFilterPill {
+                label: "第三方服务";
+                active: root.filter-index == 4;
+                clicked => {
+                    root.filter-index = 4;
+                    root.filter-changed(4);
+                }
+            }
+
+            StartupFilterPill {
+                label: "仅已启用";
+                active: root.filter-index == 5;
+                clicked => {
+                    root.filter-index = 5;
+                    root.filter-changed(5);
+                }
+            }
+
+            StartupFilterPill {
+                label: "仅断链失效 (" + root.broken-count + ")";
+                active: root.filter-index == 6;
+                clicked => {
+                    root.filter-index = 6;
+                    root.filter-changed(6);
+                }
+            }
+        }
+
+        // 3. 启动项列表卡片
+        Rectangle {
+            vertical-stretch: 1;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Palette.border;
+            background: root.dark ? #1E2028 : #FFFFFF;
+
+            VerticalLayout {
+                // 表头
+                Rectangle {
+                    height: 34px;
+                    background: root.dark ? #262933 : #F3F4F6;
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 8px;
+
+                        Text {
+                            width: 200px;
+                            text: "名称 / 来源";
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            color: Palette.foreground;
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "启动命令 / 目标文件";
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            color: Palette.foreground;
+                        }
+
+                        Text {
+                            width: 190px;
+                            text: "数字签名 / 关联软件";
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            color: Palette.foreground;
+                        }
+
+                        Text {
+                            width: 210px;
+                            text: "操作（可逆 / 隔离删除）";
+                            font-size: 12px;
+                            font-weight: 600;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            color: Palette.foreground;
+                        }
+                    }
+                }
+
+                if root.rows.length == 0 : Rectangle {
+                    vertical-stretch: 1;
+
+                    Text {
+                        text: root.loading ? "正在枚举本机启动项与验证签名…" : "当前筛选条件下无匹配启动项";
+                        font-size: 13px;
+                        color: root.dark ? #9CA3AF : #6B7280;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if root.rows.length > 0 : ListView {
+                    vertical-stretch: 1;
+
+                    for row[idx] in root.rows : Rectangle {
+                        height: 54px;
+                        background: idx == root.selected-index
+                            ? (root.dark ? #2D3240 : #E8F1FC)
+                            : (row-touch.has-hover
+                                ? (root.dark ? #FFFFFF08 : #F3F6FA)
+                                : (Math.mod(idx, 2) == 1 ? (root.dark ? #FFFFFF03 : #FAFAFB) : transparent));
+
+                        row-touch := TouchArea {
+                            clicked => {
+                                root.selected-index = idx;
+                                root.row-selected(idx);
+                            }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 8px;
+
+                            // 名称与来源标签
+                            VerticalLayout {
+                                width: 200px;
+                                alignment: center;
+                                spacing: 2px;
+
+                                HorizontalLayout {
+                                    spacing: 4px;
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: row.name;
+                                        font-size: 12.5px;
+                                        font-weight: 600;
+                                        overflow: elide;
+                                        color: row.enabled ? Palette.foreground : (root.dark ? #9CA3AF : #6B7280);
+                                    }
+
+                                    if !row.target-exists : Rectangle {
+                                        width: 34px;
+                                        height: 16px;
+                                        border-radius: 3px;
+                                        background: root.dark ? #7F1D1D : #FEE2E2;
+
+                                        Text {
+                                            text: "断链";
+                                            font-size: 10px;
+                                            font-weight: 700;
+                                            color: root.dark ? #FCA5A5 : #B91C1C;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    if row.needs-elevation : Rectangle {
+                                        width: 40px;
+                                        height: 16px;
+                                        border-radius: 3px;
+                                        background: root.dark ? #78350F : #FEF3C7;
+
+                                        Text {
+                                            text: "管理员";
+                                            font-size: 10px;
+                                            font-weight: 700;
+                                            color: root.dark ? #FCD34D : #92400E;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    text: row.source-label;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                    color: root.dark ? #9CA3AF : #6B7280;
+                                }
+                            }
+
+                            // 命令行与目标路径
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 2px;
+
+                                Text {
+                                    text: row.command;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                    color: Palette.foreground;
+                                }
+
+                                Text {
+                                    text: row.target-path != "" ? row.target-path : "无独立目标文件路径";
+                                    font-size: 11px;
+                                    overflow: elide;
+                                    color: row.target-exists
+                                        ? (root.dark ? #9CA3AF : #6B7280)
+                                        : (root.dark ? #F87171 : #DC2626);
+                                }
+                            }
+
+                            // 签名与关联软件
+                            VerticalLayout {
+                                width: 190px;
+                                alignment: center;
+                                spacing: 2px;
+
+                                Text {
+                                    text: row.signature-text;
+                                    font-size: 11.5px;
+                                    overflow: elide;
+                                    color: Palette.foreground;
+                                }
+
+                                Text {
+                                    text: row.associated-app != "" ? "关联：" + row.associated-app : "关联：未知/独立程序";
+                                    font-size: 11px;
+                                    overflow: elide;
+                                    color: root.dark ? #9CA3AF : #6B7280;
+                                }
+                            }
+
+                            // 操作按钮列
+                            HorizontalLayout {
+                                width: 210px;
+                                alignment: end;
+                                spacing: 6px;
+                                padding-top: 12px;
+                                padding-bottom: 12px;
+
+                                Button {
+                                    width: 72px;
+                                    text: !row.can-toggle ? "一次性" : (row.enabled ? "已启用" : "已禁用");
+                                    enabled: !root.loading && row.can-toggle;
+                                    primary: row.enabled && row.can-toggle;
+                                    clicked => {
+                                        root.toggle-enabled-requested(row.row-id, !row.enabled);
+                                    }
+                                }
+
+                                Button {
+                                    width: 56px;
+                                    text: "定位";
+                                    enabled: row.target-exists;
+                                    clicked => {
+                                        root.locate-target-requested(row.row-id);
+                                    }
+                                }
+
+                                Button {
+                                    width: 66px;
+                                    text: "隔离删";
+                                    enabled: !root.loading;
+                                    clicked => {
+                                        root.delete-requested(row.row-id);
+                                    }
+                                }
+                            }
+                        }
+
+                        // 底部分割线
+                        Rectangle {
+                            y: parent.height - 1px;
+                            height: 1px;
+                            background: root.dark ? #FFFFFF0D : #0000000D;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. 选中项命令行完整详情栏
+        if root.detail-title != "" : Rectangle {
+            height: 62px;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Palette.border;
+            background: root.dark ? #FFFFFF06 : #F8FAFC;
+
+            HorizontalBox {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 8px;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+
+                    Text {
+                        text: root.detail-title + " · " + root.detail-signature;
+                        font-size: 12px;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: "命令：" + root.detail-command;
+                        font-size: 11.5px;
+                        overflow: elide;
+                        color: root.dark ? #D1D5DB : #374151;
+                    }
+
+                    Text {
+                        text: "目标：" + (root.detail-target-path != "" ? root.detail-target-path : "（无）");
+                        font-size: 11px;
+                        overflow: elide;
+                        color: root.dark ? #9CA3AF : #6B7280;
+                    }
+                }
+
+                Button {
+                    text: "复制命令";
+                    clicked => {
+                        root.copy-text-requested(root.detail-command);
+                    }
+                }
+            }
+        }
+
+        if root.status-text != "" : Text {
+            text: root.status-text;
+            font-size: 11.5px;
+            color: root.dark ? #93C5FD : #005A9E;
+            overflow: elide;
+        }
+    }
+}

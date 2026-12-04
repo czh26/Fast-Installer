@@ -26,6 +26,11 @@ use uninstaller_core::quarantine::{
     worker_exec_restore_service_registry, worker_exec_restore_task,
     worker_exec_schedule_delete_on_reboot,
 };
+use uninstaller_core::startup::{
+    StartupError, worker_exec_context_menu_set_extension_blocked,
+    worker_exec_context_menu_set_legacy_disable, worker_exec_startup_set_approved,
+    worker_exec_startup_set_service_start_type, worker_exec_startup_set_task_enabled,
+};
 use uninstaller_core::trace::{worker_exec_query_usn_cursors, worker_exec_read_usn_delta};
 use uninstaller_core::uninstall::runner::{
     CommandSpec, IPC_ERR_CODE_MSI_BUSY, RunOptions, UninstallError, is_msi_command,
@@ -559,6 +564,55 @@ fn dispatch_request(user_ctx: UserContext, payload: Request) -> Response {
         Request::UnlockRestartExplorer { dry_run } => {
             map_worker_res(worker_exec_unlock_restart_explorer(dry_run))
         }
+        Request::StartupSetApproved {
+            hive,
+            view,
+            key_path,
+            value_name,
+            enabled,
+            dry_run,
+        } => map_startup_worker_res(worker_exec_startup_set_approved(
+            &user_ctx,
+            hive,
+            view,
+            &key_path,
+            &value_name,
+            enabled,
+            dry_run,
+        )),
+        Request::StartupSetTaskEnabled {
+            task_path,
+            enabled,
+            dry_run,
+        } => map_startup_worker_res(worker_exec_startup_set_task_enabled(
+            &task_path, enabled, dry_run,
+        )),
+        Request::StartupSetServiceStartType {
+            service_name,
+            start_type,
+            delayed_auto_start,
+            dry_run,
+        } => map_startup_worker_res(worker_exec_startup_set_service_start_type(
+            &service_name,
+            start_type,
+            delayed_auto_start,
+            dry_run,
+        )),
+        Request::ContextMenuSetLegacyDisable {
+            hive,
+            key_path,
+            disabled,
+            dry_run,
+        } => map_startup_worker_res(worker_exec_context_menu_set_legacy_disable(
+            &user_ctx, hive, &key_path, disabled, dry_run,
+        )),
+        Request::ContextMenuSetExtensionBlocked {
+            clsid,
+            blocked,
+            dry_run,
+        } => map_startup_worker_res(worker_exec_context_menu_set_extension_blocked(
+            &user_ctx, &clsid, blocked, dry_run,
+        )),
         #[cfg(debug_assertions)]
         Request::DebugSetupTestObjects {
             install_dir,
@@ -579,6 +633,28 @@ fn map_worker_res(res: Result<Response, IpcError>) -> Response {
         Ok(resp) => resp,
         Err(err) => Response::Error {
             code: ipc_error_code(&err),
+            message: err.to_string(),
+        },
+    }
+}
+
+fn map_startup_worker_res(res: Result<Response, StartupError>) -> Response {
+    match res {
+        Ok(resp) => resp,
+        Err(StartupError::ElevationRequired(msg)) => Response::Error {
+            code: 740,
+            message: msg,
+        },
+        Err(StartupError::InvalidArgument(msg)) => Response::Error {
+            code: 400,
+            message: msg,
+        },
+        Err(StartupError::Ipc(err)) => Response::Error {
+            code: ipc_error_code(&err),
+            message: err.to_string(),
+        },
+        Err(err) => Response::Error {
+            code: 500,
             message: err.to_string(),
         },
     }
