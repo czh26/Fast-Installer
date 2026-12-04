@@ -1941,13 +1941,12 @@ fn refresh_hover_preview(state: &mut OverlaySessionState<'_>, pt: POINT, force: 
     state.hover.cursor_screen = pt;
     state.hover.last_root_hwnd = new_root;
 
-    if (force || content_changed || cursor_moved_far)
-        && !state.highlight_hwnd.0.is_null()
-        && unsafe { IsWindow(Some(state.highlight_hwnd)).as_bool() }
-    {
-        // SAFETY: 通知高亮渲染层重绘边框与悬浮提示卡。
+    if (force || content_changed || cursor_moved_far) && !state.highlight_hwnd.0.is_null() {
+        // SAFETY: 校验高亮渲染层窗口仍有效后通知其重绘边框与悬浮提示卡。
         unsafe {
-            let _ = InvalidateRect(Some(state.highlight_hwnd), None, false);
+            if IsWindow(Some(state.highlight_hwnd)).as_bool() {
+                let _ = InvalidateRect(Some(state.highlight_hwnd), None, false);
+            }
         }
     }
 }
