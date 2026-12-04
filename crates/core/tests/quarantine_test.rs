@@ -922,13 +922,16 @@ fn test_5_retention_policy_expiry_and_quota_evicts_oldest_non_pending() {
     let total_before = total_quarantine_size_in(&q_root).unwrap();
     assert!(total_before >= 60_000);
 
-    // 策略：保留 14 天、容量上限 35,000 字节
+    // 策略：保留 14 天、容量上限动态设为 pending + newest 两笔事务总字节 + 1024
     // 1) 超期淘汰应删 tx_expired_16d，绝不删 tx_pending_20d
-    // 2) 容量仍 > 35,000（余约 50,000），继续淘汰最旧非 Pending 的 tx_older_3d
+    // 2) 容量仍 > keep_budget，继续淘汰最旧非 Pending 的 tx_older_3d
     // 3) 最终保留 tx_pending_20d 与 tx_newest_1d
+    let keep_budget = total_quarantine_size_in(&q_root.join(&tx_pending_old)).unwrap()
+        + total_quarantine_size_in(&q_root.join(&tx_newest_valid)).unwrap()
+        + 1024;
     let policy = RetentionPolicy {
         max_age_days: 14,
-        max_total_bytes: 35_000,
+        max_total_bytes: keep_budget,
     };
     let purge_rep = purge_expired_at(&q_root, policy, now).unwrap();
 

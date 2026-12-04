@@ -305,6 +305,7 @@ export component UndoDrawer inherits Rectangle {
     callback clear-all-requested();
     callback resume-pending-requested(string);
     callback rollback-pending-requested(string);
+    callback overwrite-conflicts-changed(bool);
 
     private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
 
@@ -572,6 +573,9 @@ export component UndoDrawer inherits Rectangle {
                                     text: "若原位置文件/注册表键已被重新创建，还原时直接覆盖（关闭则遇到冲突时先提示）";
                                     checked <=> root.overwrite-conflicts;
                                     enabled: !root.busy;
+                                    toggled => {
+                                        root.overwrite-conflicts-changed(self.checked);
+                                    }
                                 }
                             }
 

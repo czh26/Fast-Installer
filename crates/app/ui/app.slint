@@ -2,8 +2,9 @@ import { LineEdit, Button, CheckBox, ListView, VerticalBox, HorizontalBox, Palet
 import { AppRowUi, AppTable } from "./custom_table.slint";
 import { AppDetailUi, DetailsDrawer } from "./details_drawer.slint";
 import { LeftoverDialog, LeftoverRowUi } from "./leftover_dialog.slint";
+import { UndoDrawer, UndoItemRowUi, UndoTxRowUi } from "./undo_drawer.slint";
 
-export { AppRowUi, AppDetailUi, LeftoverRowUi }
+export { AppRowUi, AppDetailUi, LeftoverRowUi, UndoItemRowUi, UndoTxRowUi }
 
 export struct LockerRowUi {
     pid: int,
@@ -279,6 +280,24 @@ export component AppWindow inherits Window {
     in property <[LeftoverRowUi]> leftover-low-rows;
     in property <[LeftoverRowUi]> leftover-blocked-rows;
 
+    // ---- 撤销中心 / 事务隔离区 ----
+    in-out property <bool> undo-drawer-visible: false;
+    in property <bool> undo-busy: false;
+    in property <string> undo-total-size-text: "0 B";
+    in property <string> undo-policy-summary-text: "保留策略：最近 14 天 · 容量上限 5.00 GB";
+    in property <string> undo-status-message: "";
+    in property <bool> undo-has-pending-crash: false;
+    in property <string> undo-pending-crash-tx-id: "";
+    in property <string> undo-pending-crash-summary: "";
+    in property <[UndoTxRowUi]> undo-transactions;
+    in-out property <string> undo-selected-tx-id: "";
+    in property <string> undo-selected-tx-title: "";
+    in property <string> undo-selected-tx-meta: "";
+    in property <bool> undo-selected-tx-can-restore: false;
+    in property <[UndoItemRowUi]> undo-selected-items;
+    in property <int> undo-selected-checked-count: 0;
+    in-out property <bool> undo-overwrite-conflicts: false;
+
     // ---- UI -> Rust ----
     callback search-changed(string);
     callback sort-column(int, bool);
@@ -307,6 +326,20 @@ export component AppWindow inherits Window {
     callback locker-skip-and-continue();
     callback locker-cancel();
     callback cancel-uninstall-wait();
+    callback undo-open-requested();
+    callback undo-close-requested();
+    callback undo-refresh-requested();
+    callback undo-select-transaction(string);
+    callback undo-toggle-item(string, bool);
+    callback undo-select-all-items(bool);
+    callback undo-restore-all-requested(string, bool);
+    callback undo-restore-selected-requested(string, bool);
+    callback undo-delete-tx-requested(string);
+    callback undo-purge-expired-requested();
+    callback undo-clear-all-requested();
+    callback undo-resume-pending-requested(string);
+    callback undo-rollback-pending-requested(string);
+    callback undo-overwrite-conflicts-changed(bool);
 
     VerticalBox {
         spacing: 8px;
@@ -359,9 +392,66 @@ export component AppWindow inherits Window {
             }
 
             Button {
+                text: "撤销中心";
+                clicked => {
+                    root.ctx-menu-visible = false;
+                    root.undo-open-requested();
+                }
+            }
+
+            Button {
                 text: root.drawer-open ? "收起详情" : "详情面板";
                 clicked => {
                     root.drawer-open = !root.drawer-open;
+                }
+            }
+        }
+
+        // 启动崩溃恢复横幅（检测到未完成 Pending 事务）
+        if root.undo-has-pending-crash : Rectangle {
+            height: 40px;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: #D97706;
+            background: root.dark ? #451A03 : #FFFBEB;
+
+            HorizontalBox {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                spacing: 8px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: "⚠ " + root.undo-pending-crash-summary;
+                    color: root.dark ? #FCD34D : #92400E;
+                    font-size: 12.5px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Button {
+                    text: "继续完成";
+                    enabled: !root.undo-busy;
+                    clicked => {
+                        root.undo-resume-pending-requested(root.undo-pending-crash-tx-id);
+                    }
+                }
+
+                Button {
+                    text: "整单回滚";
+                    enabled: !root.undo-busy;
+                    clicked => {
+                        root.undo-rollback-pending-requested(root.undo-pending-crash-tx-id);
+                    }
+                }
+
+                Button {
+                    text: "打开撤销中心";
+                    clicked => {
+                        root.undo-open-requested();
+                    }
                 }
             }
         }
@@ -1009,6 +1099,67 @@ export component AppWindow inherits Window {
         }
         open-location(loc) => {
             root.leftover-open-location(loc);
+        }
+    }
+
+    // 撤销中心 / 事务隔离区抽屉模态弹窗
+    UndoDrawer {
+        visible-drawer: root.undo-drawer-visible;
+        busy: root.undo-busy;
+        total-size-text: root.undo-total-size-text;
+        policy-summary-text: root.undo-policy-summary-text;
+        status-message: root.undo-status-message;
+        has-pending-crash: root.undo-has-pending-crash;
+        pending-crash-tx-id: root.undo-pending-crash-tx-id;
+        pending-crash-summary: root.undo-pending-crash-summary;
+        transactions: root.undo-transactions;
+        selected-tx-id <=> root.undo-selected-tx-id;
+        selected-tx-title: root.undo-selected-tx-title;
+        selected-tx-meta: root.undo-selected-tx-meta;
+        selected-tx-can-restore: root.undo-selected-tx-can-restore;
+        selected-items: root.undo-selected-items;
+        selected-checked-count: root.undo-selected-checked-count;
+        overwrite-conflicts <=> root.undo-overwrite-conflicts;
+
+        close-requested => {
+            root.undo-drawer-visible = false;
+            root.undo-close-requested();
+        }
+        refresh-requested => {
+            root.undo-refresh-requested();
+        }
+        select-transaction(tx-id) => {
+            root.undo-select-transaction(tx-id);
+        }
+        toggle-item(item-id, checked) => {
+            root.undo-toggle-item(item-id, checked);
+        }
+        select-all-items(checked) => {
+            root.undo-select-all-items(checked);
+        }
+        restore-all-requested(tx-id, overwrite) => {
+            root.undo-restore-all-requested(tx-id, overwrite);
+        }
+        restore-selected-requested(tx-id, overwrite) => {
+            root.undo-restore-selected-requested(tx-id, overwrite);
+        }
+        delete-tx-requested(tx-id) => {
+            root.undo-delete-tx-requested(tx-id);
+        }
+        purge-expired-requested => {
+            root.undo-purge-expired-requested();
+        }
+        clear-all-requested => {
+            root.undo-clear-all-requested();
+        }
+        resume-pending-requested(tx-id) => {
+            root.undo-resume-pending-requested(tx-id);
+        }
+        rollback-pending-requested(tx-id) => {
+            root.undo-rollback-pending-requested(tx-id);
+        }
+        overwrite-conflicts-changed(val) => {
+            root.undo-overwrite-conflicts-changed(val);
         }
     }
 }

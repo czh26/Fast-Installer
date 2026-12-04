@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod enrich_worker;
+mod undo_ui;
 mod worker;
 
 use std::cell::RefCell;
@@ -10,8 +11,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use enrich_worker::{
@@ -157,6 +158,8 @@ struct State {
     pending_broken_removal: Option<InstalledApp>,
     /// 当前正在等待的卸载器取消令牌。
     uninstall_cancel: Option<Arc<AtomicBool>>,
+    /// 撤销中心状态控制器。
+    undo_controller: Arc<Mutex<undo_ui::UndoCenterController>>,
 }
 
 impl Default for State {
@@ -185,6 +188,7 @@ impl Default for State {
             pending_uninstall: None,
             pending_broken_removal: None,
             uninstall_cancel: None,
+            undo_controller: Arc::new(Mutex::new(undo_ui::UndoCenterController::new())),
         }
     }
 }
@@ -1639,6 +1643,160 @@ fn select_app_for_detail(ui: &AppWindow, app_id: Option<usize>) {
     });
 }
 
+fn apply_undo_snapshot(ui: &AppWindow, snap: &undo_ui::UndoCenterSnapshot) {
+    let tx_rows: Vec<UndoTxRowUi> = snap
+        .transactions
+        .iter()
+        .map(|t| UndoTxRowUi {
+            tx_id: t.tx_id.clone().into(),
+            app_name: t.app_name.clone().into(),
+            created_at: t.created_at.clone().into(),
+            size_text: t.size_text.clone().into(),
+            item_count: t.item_count,
+            done_count: t.done_count,
+            failed_count: t.failed_count,
+            restored_count: t.restored_count,
+            status_code: t.status_code,
+            status_label: t.status_label.clone().into(),
+            delete_mode_label: t.delete_mode_label.clone().into(),
+            can_restore: t.can_restore,
+        })
+        .collect();
+    let item_rows: Vec<UndoItemRowUi> = snap
+        .selected_items
+        .iter()
+        .map(|item| UndoItemRowUi {
+            item_id: item.item_id.clone().into(),
+            kind_label: item.kind_label.clone().into(),
+            original_location: item.original_location.clone().into(),
+            backup_location: item.backup_location.clone().into(),
+            size_text: item.size_text.clone().into(),
+            status_code: item.status_code,
+            status_label: item.status_label.clone().into(),
+            error_message: item.error_message.clone().into(),
+            pending_reboot: item.pending_reboot,
+            checked: item.checked,
+            can_restore: item.can_restore,
+        })
+        .collect();
+
+    ui.set_undo_total_size_text(snap.total_size_text.clone().into());
+    ui.set_undo_policy_summary_text(snap.policy_summary_text.clone().into());
+    ui.set_undo_status_message(snap.status_message.clone().into());
+    ui.set_undo_has_pending_crash(snap.has_pending_crash);
+    ui.set_undo_pending_crash_tx_id(snap.pending_crash_tx_id.clone().into());
+    ui.set_undo_pending_crash_summary(snap.pending_crash_summary.clone().into());
+    ui.set_undo_transactions(ModelRc::new(VecModel::from(tx_rows)));
+    ui.set_undo_selected_tx_id(snap.selected_tx_id.clone().into());
+    ui.set_undo_selected_tx_title(snap.selected_tx_title.clone().into());
+    ui.set_undo_selected_tx_meta(snap.selected_tx_meta.clone().into());
+    ui.set_undo_selected_tx_can_restore(snap.selected_tx_can_restore);
+    ui.set_undo_selected_items(ModelRc::new(VecModel::from(item_rows)));
+    ui.set_undo_selected_checked_count(snap.selected_checked_count);
+    ui.set_undo_overwrite_conflicts(snap.overwrite_conflicts);
+}
+
+fn update_undo_in_memory<F>(ui: &AppWindow, op: F)
+where
+    F: FnOnce(&mut undo_ui::UndoCenterController) -> undo_ui::UndoCenterSnapshot,
+{
+    let controller = with_state(|st| st.undo_controller.clone());
+    let mut guard = controller.lock().unwrap_or_else(|e| e.into_inner());
+    let snap = op(&mut guard);
+    apply_undo_snapshot(ui, &snap);
+}
+
+fn spawn_undo_refresh(ui: &AppWindow, startup_check: bool) {
+    let controller = with_state(|st| st.undo_controller.clone());
+    if !startup_check {
+        ui.set_undo_busy(true);
+    }
+    let weak = ui.as_weak();
+    undo_ui::spawn_undo_task(
+        None,
+        move |_| {
+            let mut guard = controller.lock().unwrap_or_else(|e| e.into_inner());
+            guard.refresh()
+        },
+        move |res| {
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.set_undo_busy(false);
+                match res {
+                    Ok(snap) => {
+                        let has_crash = snap.has_pending_crash;
+                        let summary = snap.pending_crash_summary.clone();
+                        apply_undo_snapshot(&ui, &snap);
+                        if startup_check && has_crash {
+                            ui.set_status_text(format!("检测到未完成隔离事务：{summary}").into());
+                        } else if !startup_check {
+                            ui.set_status_text(
+                                format!(
+                                    "撤销中心已刷新：{} 笔事务，隔离区共 {}（{} 字节）",
+                                    snap.transactions.len(),
+                                    snap.total_size_text,
+                                    snap.total_bytes
+                                )
+                                .into(),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if !startup_check {
+                            ui.set_undo_status_message(format!("刷新撤销中心失败：{err}").into());
+                        }
+                    }
+                }
+            });
+        },
+    );
+}
+
+fn spawn_undo_action<F>(ui: &AppWindow, pass_client: bool, rescan_after: bool, op: F)
+where
+    F: FnOnce(
+            &mut undo_ui::UndoCenterController,
+            Option<&ElevatedClient>,
+        )
+            -> Result<undo_ui::UndoActionOutput, uninstaller_core::quarantine::QuarantineError>
+        + Send
+        + 'static,
+{
+    let (controller, client) = with_state(|st| {
+        (
+            st.undo_controller.clone(),
+            pass_client.then(|| st.elevated_client.clone()),
+        )
+    });
+    ui.set_undo_busy(true);
+    let weak = ui.as_weak();
+    undo_ui::spawn_undo_task(
+        client,
+        move |cli| {
+            let mut guard = controller.lock().unwrap_or_else(|e| e.into_inner());
+            op(&mut guard, cli)
+        },
+        move |res| {
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.set_undo_busy(false);
+                match res {
+                    Ok(out) => {
+                        apply_undo_snapshot(&ui, &out.snapshot);
+                        ui.set_status_text(out.message.clone().into());
+                        if rescan_after && !out.needs_conflict_confirmation {
+                            start_scan(&ui);
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!("撤销中心操作失败：{err}");
+                        ui.set_undo_status_message(msg.clone().into());
+                        ui.set_status_text(msg.into());
+                    }
+                }
+            });
+        },
+    );
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     if let Some(worker_res) = worker::maybe_run_from_args(std::env::args().skip(1)) {
         if let Err(err) = worker_res {
@@ -2021,11 +2179,108 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_waiting_uninstall_text("正在停止等待…".into());
     });
 
+    // 撤销中心（事务隔离区）
+    let weak = ui.as_weak();
+    ui.on_undo_open_requested(move || {
+        let ui = weak.unwrap();
+        ui.set_undo_drawer_visible(true);
+        spawn_undo_refresh(&ui, false);
+    });
+
+    ui.on_undo_close_requested(|| {});
+
+    let weak = ui.as_weak();
+    ui.on_undo_refresh_requested(move || {
+        let ui = weak.unwrap();
+        spawn_undo_refresh(&ui, false);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_undo_select_transaction(move |tx_id| {
+        let ui = weak.unwrap();
+        update_undo_in_memory(&ui, move |ctrl| ctrl.select_transaction(tx_id.as_str()));
+    });
+
+    let weak = ui.as_weak();
+    ui.on_undo_toggle_item(move |item_id, checked| {
+        let ui = weak.unwrap();
+        update_undo_in_memory(&ui, move |ctrl| ctrl.toggle_item(item_id.as_str(), checked));
+    });
+
+    let weak = ui.as_weak();
+    ui.on_undo_select_all_items(move |checked| {
+        let ui = weak.unwrap();
+        update_undo_in_memory(&ui, move |ctrl| ctrl.select_all_items(checked));
+    });
+
+    let weak = ui.as_weak();
+    ui.on_undo_restore_all_requested(move |tx_id, overwrite| {
+        let ui = weak.unwrap();
+        let tx_id = tx_id.to_string();
+        spawn_undo_action(&ui, true, true, move |ctrl, cli| {
+            ctrl.restore_all_tx(&tx_id, overwrite, cli)
+        });
+    });
+
+    let weak = ui.as_weak();
+    ui.on_undo_restore_selected_requested(move |tx_id, overwrite| {
+        let ui = weak.unwrap();
+        let tx_id = tx_id.to_string();
+        spawn_undo_action(&ui, true, true, move |ctrl, cli| {
+            ctrl.restore_selected_items(&tx_id, overwrite, cli)
+        });
+    });
+
+    let weak = ui.as_weak();
+    ui.on_undo_delete_tx_requested(move |tx_id| {
+        let ui = weak.unwrap();
+        let tx_id = tx_id.to_string();
+        spawn_undo_action(&ui, false, false, move |ctrl, _| ctrl.delete_tx(&tx_id));
+    });
+
+    let weak = ui.as_weak();
+    ui.on_undo_purge_expired_requested(move || {
+        let ui = weak.unwrap();
+        spawn_undo_action(&ui, false, false, |ctrl, _| ctrl.purge_expired());
+    });
+
+    let weak = ui.as_weak();
+    ui.on_undo_clear_all_requested(move || {
+        let ui = weak.unwrap();
+        spawn_undo_action(&ui, false, false, |ctrl, _| ctrl.clear_all_quarantine());
+    });
+
+    let weak = ui.as_weak();
+    ui.on_undo_resume_pending_requested(move |tx_id| {
+        let ui = weak.unwrap();
+        let tx_id = tx_id.to_string();
+        spawn_undo_action(&ui, true, true, move |ctrl, cli| {
+            ctrl.resume_pending_tx(&tx_id, cli)
+        });
+    });
+
+    let weak = ui.as_weak();
+    ui.on_undo_rollback_pending_requested(move |tx_id| {
+        let ui = weak.unwrap();
+        let tx_id = tx_id.to_string();
+        let overwrite = ui.get_undo_overwrite_conflicts();
+        spawn_undo_action(&ui, true, true, move |ctrl, cli| {
+            ctrl.rollback_pending_tx(&tx_id, overwrite, cli)
+        });
+    });
+
+    let weak = ui.as_weak();
+    ui.on_undo_overwrite_conflicts_changed(move |overwrite| {
+        let ui = weak.unwrap();
+        update_undo_in_memory(&ui, move |ctrl| ctrl.set_overwrite_conflicts(overwrite));
+    });
+
     // 刷新
     let weak = ui.as_weak();
     ui.on_refresh_clicked(move || start_scan(&weak.unwrap()));
 
     start_scan(&ui);
+    spawn_undo_refresh(&ui, true);
 
     if cfg!(debug_assertions) {
         eprintln!("[debug] 窗口创建用时 {:?}", t0.elapsed());
