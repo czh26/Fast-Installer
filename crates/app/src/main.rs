@@ -6,11 +6,19 @@ mod worker;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Instant;
 
 use slint::{Image, Model, ModelRc, SharedString, VecModel};
-use uninstaller_core::{AppCategory, AppFlags, InstalledApp, registry, uninstall};
+use uninstaller_core::ipc::{ElevatedClient, IpcError};
+use uninstaller_core::{
+    AppCategory, AppFlags, CommandSpec, InstalledApp, Locker, LockerAppType, RunOptions,
+    RunOutcome, UninstallCompletionStatus, UninstallError, find_lockers, registry,
+    run_and_wait_tree, shutdown_lockers,
+};
 
 slint::include_modules!();
 
@@ -25,6 +33,14 @@ struct SortKeys {
     name_lc: String,
     publisher_lc: String,
     version_lc: String,
+}
+
+/// 等待用户确认占用的待卸载上下文。
+struct PendingUninstall {
+    app: InstalledApp,
+    spec: CommandSpec,
+    check_paths: Vec<PathBuf>,
+    lockers: Vec<(Locker, bool)>,
 }
 
 /// UI 线程上的应用状态。
@@ -45,6 +61,12 @@ struct State {
     query: String,
     sort: Option<(i32, bool)>,
     scan_ms: f64,
+    /// 会话级提权 Worker 客户端（按需拉起一次 UAC 并复用）。
+    elevated_client: Arc<ElevatedClient>,
+    /// 等待占用确认弹窗的数据。
+    pending_uninstall: Option<PendingUninstall>,
+    /// 当前正在等待的卸载器取消令牌。
+    uninstall_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for State {
@@ -60,6 +82,9 @@ impl Default for State {
             query: String::new(),
             sort: None,
             scan_ms: 0.0,
+            elevated_client: Arc::new(ElevatedClient::new()),
+            pending_uninstall: None,
+            uninstall_cancel: None,
         }
     }
 }
@@ -252,8 +277,14 @@ fn refresh_view(ui: &AppWindow, state: &State) {
 
 /// 在后台线程扫描注册表，完成后回到 UI 线程更新——窗口先出来，数据随后填充。
 fn start_scan(ui: &AppWindow) {
+    start_scan_with_notice(ui, None);
+}
+
+fn start_scan_with_notice(ui: &AppWindow, notice: Option<String>) {
     ui.set_busy(true);
-    ui.set_status_text("正在读取已安装程序…".into());
+    if notice.is_none() {
+        ui.set_status_text("正在读取已安装程序…".into());
+    }
 
     let weak = ui.as_weak();
     std::thread::spawn(move || {
@@ -269,8 +300,202 @@ fn start_scan(ui: &AppWindow) {
             with_state(|st| {
                 st.set_apps(apps, scan_ms);
                 refresh_view(&ui, st);
+                if let Some(msg) = notice {
+                    ui.set_status_text(format!("{msg} · {}", st.status()).into());
+                }
             });
             ui.set_busy(false);
+        });
+    });
+}
+
+fn locker_type_label(app_type: LockerAppType) -> &'static str {
+    match app_type {
+        LockerAppType::MainWindow => "桌面窗口",
+        LockerAppType::OtherWindow => "辅助/托盘窗口",
+        LockerAppType::Service => "Windows 服务",
+        LockerAppType::Explorer => "资源管理器",
+        LockerAppType::Console => "控制台程序",
+        LockerAppType::Critical => "系统关键组件",
+        LockerAppType::Unknown => "其他进程",
+    }
+}
+
+fn build_locker_rows(lockers: &[(Locker, bool)]) -> ModelRc<LockerRowUi> {
+    let rows: Vec<LockerRowUi> = lockers
+        .iter()
+        .map(|(l, checked)| LockerRowUi {
+            pid: l.pid as i32,
+            name: SharedString::from(l.name.as_str()),
+            path: SharedString::from(l.exe_path.as_deref().unwrap_or("（未知路径）")),
+            app_type: SharedString::from(locker_type_label(l.app_type)),
+            checked: *checked && !l.is_critical_system,
+            critical: l.is_critical_system,
+        })
+        .collect();
+    ModelRc::new(VecModel::from(rows))
+}
+
+fn collect_precheck_paths(app: &InstalledApp, spec: &CommandSpec) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let loc = app.install_location.trim();
+    if !loc.is_empty() {
+        let p = PathBuf::from(loc);
+        if p.exists() {
+            paths.push(p);
+        }
+    }
+    let exe = Path::new(spec.file.trim());
+    if exe.is_absolute() && exe.exists() {
+        let exe_lc = exe.to_string_lossy().to_ascii_lowercase();
+        let in_windows = std::env::var_os("SystemRoot")
+            .map(|r| exe_lc.starts_with(&format!("{}\\", r.to_string_lossy().to_ascii_lowercase())))
+            .unwrap_or(false);
+        if !in_windows && !paths.iter().any(|p| p == exe) {
+            paths.push(exe.to_path_buf());
+        }
+    }
+    paths
+}
+
+fn format_uninstall_outcome(app_name: &str, outcome: &RunOutcome) -> String {
+    let secs = outcome.elapsed.as_secs_f64();
+    match outcome.completion_status {
+        UninstallCompletionStatus::Completed => format!(
+            "「{app_name}」卸载完成（进程数 {}，用时 {secs:.1}s）",
+            outcome.total_processes_spawned
+        ),
+        UninstallCompletionStatus::CancelledOrStillPresent if outcome.cancelled => {
+            format!("已停止等待「{app_name}」的卸载程序（进程树仍在后台运行）")
+        }
+        UninstallCompletionStatus::CancelledOrStillPresent => format!(
+            "「{app_name}」卸载似乎未完成或已在向导中取消（退出码 {}）",
+            outcome.root_exit_code
+        ),
+        UninstallCompletionStatus::Unknown => format!(
+            "「{app_name}」卸载状态未知（退出码 {}，用时 {secs:.1}s）",
+            outcome.root_exit_code
+        ),
+    }
+}
+
+fn format_uninstall_error(app_name: &str, err: &UninstallError) -> String {
+    match err {
+        UninstallError::Ipc(IpcError::ElevationCancelled) => {
+            format!("已取消提权，未启动「{app_name}」的卸载程序")
+        }
+        UninstallError::MsiBusy => "其他 Windows Installer 安装或更新正在进行中，请稍后重试".into(),
+        other => format!("卸载「{app_name}」失败：{other}"),
+    }
+}
+
+fn spawn_uninstall_precheck(ui: &AppWindow, app: InstalledApp) {
+    let spec = match CommandSpec::from_installed_app(&app) {
+        Ok(s) => s,
+        Err(e) => {
+            ui.set_status_text(format!("无法启动卸载：{e}").into());
+            return;
+        }
+    };
+
+    let check_paths = collect_precheck_paths(&app, &spec);
+    if check_paths.is_empty() {
+        spawn_uninstall_runner(ui, app, spec, None);
+        return;
+    }
+
+    ui.set_busy(true);
+    ui.set_status_text(format!("正在检查「{}」的进程占用…", app.display_name()).into());
+
+    let weak = ui.as_weak();
+    let check_paths_bg = check_paths.clone();
+    std::thread::spawn(move || {
+        let lockers = find_lockers(&check_paths_bg).unwrap_or_default();
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            if lockers.is_empty() {
+                ui.set_busy(false);
+                spawn_uninstall_runner(&ui, app, spec, None);
+                return;
+            }
+            let items: Vec<(Locker, bool)> = lockers
+                .into_iter()
+                .map(|l| {
+                    let default_checked = !l.is_critical_system;
+                    (l, default_checked)
+                })
+                .collect();
+            let ui_rows = build_locker_rows(&items);
+            let app_name = app.display_name().to_owned();
+            with_state(|st| {
+                st.pending_uninstall = Some(PendingUninstall {
+                    app,
+                    spec,
+                    check_paths,
+                    lockers: items,
+                });
+            });
+            ui.set_locker_app_name(app_name.into());
+            ui.set_locker_rows(ui_rows);
+            ui.set_locker_dialog_visible(true);
+        });
+    });
+}
+
+fn spawn_uninstall_runner(
+    ui: &AppWindow,
+    app: InstalledApp,
+    spec: CommandSpec,
+    shutdown_targets: Option<(Vec<PathBuf>, Vec<Locker>)>,
+) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let client = with_state(|st| {
+        st.uninstall_cancel = Some(cancel.clone());
+        st.elevated_client.clone()
+    });
+
+    let app_name = app.display_name().to_owned();
+    ui.set_busy(true);
+    ui.set_waiting_uninstall(true);
+    ui.set_waiting_uninstall_text(
+        format!("正在等待「{app_name}」的卸载程序结束…（可取消等待）").into(),
+    );
+    ui.set_status_text(format!("正在运行「{app_name}」的卸载程序…").into());
+
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let mut shutdown_warn: Option<String> = None;
+        if let Some((paths, lockers)) = shutdown_targets
+            && !lockers.is_empty()
+            && let Err(e) = shutdown_lockers(&paths, &lockers, false)
+        {
+            shutdown_warn = Some(format!("部分占用进程未能自动关闭（{e}），"));
+        }
+
+        let opts = RunOptions {
+            cancel: Some(cancel),
+            ..Default::default()
+        };
+        let res = run_and_wait_tree(&spec, &opts, Some(client.as_ref()));
+
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            with_state(|st| {
+                st.uninstall_cancel = None;
+            });
+            ui.set_waiting_uninstall(false);
+            ui.set_waiting_uninstall_text("".into());
+
+            let prefix = shutdown_warn.unwrap_or_default();
+            match res {
+                Ok(outcome) => {
+                    let msg = format!("{prefix}{}", format_uninstall_outcome(&app_name, &outcome));
+                    start_scan_with_notice(&ui, Some(msg));
+                }
+                Err(err) => {
+                    let msg = format!("{prefix}{}", format_uninstall_error(&app_name, &err));
+                    ui.set_status_text(msg.into());
+                    ui.set_busy(false);
+                }
+            }
         });
     });
 }
@@ -348,23 +573,91 @@ fn main() -> Result<(), slint::PlatformError> {
         eprintln!("右键菜单占位: app_id={app_id}, x={pointer_x:.1}, y={pointer_y:.1}");
     });
 
-    // 卸载
+    // 卸载：先后台 Restart Manager 预检，再通过 Job Object 等待完整进程树结束
     let weak = ui.as_weak();
     ui.on_uninstall_clicked(move |row| {
         let ui = weak.unwrap();
-        let msg = with_state(|st| {
-            let app = usize::try_from(row)
+        let app = with_state(|st| {
+            usize::try_from(row)
                 .ok()
                 .and_then(|r| st.visible.get(r))
-                .map(|&i| &st.apps[i])?;
-            Some(match uninstall::launch_uninstaller(app) {
-                Ok(()) => format!("已启动「{}」的卸载程序，完成后请点击「刷新」", app.name),
-                Err(e) => e,
-            })
+                .map(|&i| st.apps[i].clone())
         });
-        if let Some(msg) = msg {
-            ui.set_status_text(msg.into());
+        if let Some(app) = app {
+            spawn_uninstall_precheck(&ui, app);
         }
+    });
+
+    // 占用确认弹窗：切换勾选
+    let weak = ui.as_weak();
+    ui.on_locker_toggled(move |idx, checked| {
+        let ui = weak.unwrap();
+        let rows = with_state(|st| {
+            let pending = st.pending_uninstall.as_mut()?;
+            let i = usize::try_from(idx).ok()?;
+            let entry = pending.lockers.get_mut(i)?;
+            if !entry.0.is_critical_system {
+                entry.1 = checked;
+            }
+            Some(build_locker_rows(&pending.lockers))
+        });
+        if let Some(rows) = rows {
+            ui.set_locker_rows(rows);
+        }
+    });
+
+    // 占用确认弹窗：关闭勾选进程并继续
+    let weak = ui.as_weak();
+    ui.on_locker_close_and_continue(move || {
+        let ui = weak.unwrap();
+        ui.set_locker_dialog_visible(false);
+        if let Some(pending) = with_state(|st| st.pending_uninstall.take()) {
+            let selected: Vec<Locker> = pending
+                .lockers
+                .into_iter()
+                .filter_map(|(l, checked)| (checked && !l.is_critical_system).then_some(l))
+                .collect();
+            spawn_uninstall_runner(
+                &ui,
+                pending.app,
+                pending.spec,
+                Some((pending.check_paths, selected)),
+            );
+        }
+    });
+
+    // 占用确认弹窗：忽略占用直接继续
+    let weak = ui.as_weak();
+    ui.on_locker_skip_and_continue(move || {
+        let ui = weak.unwrap();
+        ui.set_locker_dialog_visible(false);
+        if let Some(pending) = with_state(|st| st.pending_uninstall.take()) {
+            spawn_uninstall_runner(&ui, pending.app, pending.spec, None);
+        }
+    });
+
+    // 占用确认弹窗：取消本次卸载
+    let weak = ui.as_weak();
+    ui.on_locker_cancel(move || {
+        let ui = weak.unwrap();
+        ui.set_locker_dialog_visible(false);
+        with_state(|st| {
+            st.pending_uninstall = None;
+        });
+        ui.set_busy(false);
+        ui.set_status_text("已取消卸载".into());
+    });
+
+    // 取消等待卸载器进程树退出（仅停止等待，不杀进程）
+    let weak = ui.as_weak();
+    ui.on_cancel_uninstall_wait(move || {
+        let ui = weak.unwrap();
+        with_state(|st| {
+            if let Some(cancel) = &st.uninstall_cancel {
+                cancel.store(true, AtomicOrdering::Relaxed);
+            }
+        });
+        ui.set_waiting_uninstall_text("正在停止等待…".into());
     });
 
     // 刷新
