@@ -1,0 +1,654 @@
+import { Button, CheckBox, HorizontalBox, ListView, Palette, ScrollView, VerticalBox } from "std-widgets.slint";
+
+// status-code 约定（对应 core::quarantine::TxStatus）：
+// 0 = Pending（进行中/崩溃未完成）
+// 1 = Committed（已隔离）
+// 2 = PartiallyFailed（部分失败）
+// 3 = RolledBack（已还原）
+export struct UndoTxRowUi {
+    tx-id: string,
+    app-name: string,
+    created-at: string,
+    size-text: string,
+    item-count: int,
+    done-count: int,
+    failed-count: int,
+    restored-count: int,
+    status-code: int,
+    status-label: string,
+    delete-mode-label: string,
+    can-restore: bool,
+}
+
+// status-code 约定（对应 core::quarantine::ItemExecStatus）：
+// 0 = Pending（待处理）
+// 1 = Done（已隔离）
+// 2 = Failed（失败）
+// 3 = Restored（已还原）
+export struct UndoItemRowUi {
+    item-id: string,
+    kind-label: string,
+    original-location: string,
+    backup-location: string,
+    size-text: string,
+    status-code: int,
+    status-label: string,
+    error-message: string,
+    pending-reboot: bool,
+    checked: bool,
+    can-restore: bool,
+}
+
+component StatusBadge inherits Rectangle {
+    in property <string> label;
+    in property <int> status-code;
+    // is-item = false 表示事务级状态，true 表示单条状态
+    in property <bool> is-item: false;
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    height: 20px;
+    border-radius: 10px;
+    background: status-code == 0
+        ? (root.dark ? #78350F : #FEF3C7)
+        : (status-code == 1
+            ? (root.dark ? #14532D : #DCFCE7)
+            : (status-code == 2
+                ? (root.dark ? #7F1D1D : #FEE2E2)
+                : (root.dark ? #1E3A8A : #DBEAFE)));
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+
+        Text {
+            text: root.label;
+            font-size: 10.5px;
+            font-weight: 600;
+            color: status-code == 0
+                ? (root.dark ? #FCD34D : #B45309)
+                : (status-code == 1
+                    ? (root.dark ? #86EFAC : #15803D)
+                    : (status-code == 2
+                        ? (root.dark ? #FCA5A5 : #B91C1C)
+                        : (root.dark ? #BFDBFE : #1D4ED8)));
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+component UndoTxCard inherits Rectangle {
+    in property <UndoTxRowUi> tx;
+    in property <bool> selected: false;
+    callback clicked();
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    height: 76px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: root.selected
+        ? Palette.accent-background
+        : (touch.has-hover
+            ? (root.dark ? #FFFFFF28 : #00000024)
+            : (root.dark ? #FFFFFF12 : #00000010));
+    background: root.selected
+        ? (root.dark ? #1E293B : #EFF6FF)
+        : (touch.has-hover
+            ? (root.dark ? #FFFFFF0B : #00000006)
+            : (root.dark ? #23252C : #FFFFFF));
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 4px;
+
+        HorizontalLayout {
+            spacing: 6px;
+
+            Text {
+                horizontal-stretch: 1;
+                text: root.tx.app-name;
+                font-size: 13px;
+                font-weight: 700;
+                color: Palette.foreground;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+
+            StatusBadge {
+                label: root.tx.status-label;
+                status-code: root.tx.status-code;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            Text {
+                horizontal-stretch: 1;
+                text: root.tx.created-at + " · " + root.tx.delete-mode-label;
+                font-size: 11px;
+                color: root.dark ? #9CA3AF : #6B7280;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+
+            Text {
+                text: root.tx.size-text;
+                font-size: 11.5px;
+                font-weight: 600;
+                color: root.dark ? #E2E8F0 : #334155;
+                vertical-alignment: center;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            Text {
+                text: "共 " + root.tx.item-count + " 项 · 已隔离 " + root.tx.done-count + " · 已还原 " + root.tx.restored-count;
+                font-size: 10.5px;
+                color: root.dark ? #9CA3AF : #6B7280;
+                overflow: elide;
+            }
+
+            if root.tx.failed-count > 0 : Text {
+                text: "失败 " + root.tx.failed-count;
+                font-size: 10.5px;
+                font-weight: 600;
+                color: root.dark ? #FCA5A5 : #B91C1C;
+            }
+        }
+    }
+}
+
+component UndoItemRow inherits Rectangle {
+    in property <UndoItemRowUi> item;
+    in property <bool> busy: false;
+    in property <int> row-index: 0;
+    callback toggled(string, bool);
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    min-height: 54px;
+    border-radius: 4px;
+    background: mod(root.row-index, 2) == 0
+        ? transparent
+        : (root.dark ? #FFFFFF06 : #00000004);
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 8px;
+
+        CheckBox {
+            checked: root.item.checked;
+            enabled: !root.busy && root.item.can-restore;
+            toggled => {
+                root.toggled(root.item.item-id, self.checked);
+            }
+        }
+
+        Rectangle {
+            width: 66px;
+            height: 20px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            background: root.dark ? #FFFFFF14 : #E5E7EB;
+
+            Text {
+                text: root.item.kind-label;
+                font-size: 10.5px;
+                font-weight: 600;
+                color: Palette.foreground;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+
+            Text {
+                text: root.item.original-location;
+                font-size: 12px;
+                font-weight: 600;
+                color: Palette.foreground;
+                overflow: elide;
+            }
+
+            if root.item.backup-location != "" : Text {
+                text: "备份位置: " + root.item.backup-location;
+                font-size: 10.5px;
+                color: root.dark ? #9CA3AF : #6B7280;
+                overflow: elide;
+            }
+
+            if root.item.error-message != "" : Text {
+                text: root.item.pending-reboot
+                    ? ("[已安排重启删除] " + root.item.error-message)
+                    : root.item.error-message;
+                font-size: 10.5px;
+                color: root.dark ? #FCA5A5 : #B91C1C;
+                wrap: word-wrap;
+            }
+        }
+
+        if root.item.size-text != "" : Text {
+            width: 68px;
+            text: root.item.size-text;
+            font-size: 11px;
+            color: root.dark ? #CBD5E1 : #475569;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+
+        StatusBadge {
+            y: (parent.height - self.height) / 2;
+            label: root.item.status-label;
+            status-code: root.item.status-code;
+            is-item: true;
+        }
+    }
+}
+
+/// 撤销中心与事务隔离区抽屉/模态弹窗组件。
+///
+/// 协调者在集成波次只需将本组件挂入 `app.slint` 顶层，并绑定 `undo_ui::UndoCenterController` 即可：
+/// - 支持启动崩溃检测横幅（「发现未完成事务：继续或回滚」）；
+/// - 左侧展示事务列表（时间、软件名、释放大小、条目数、状态标签）；
+/// - 右侧展开单笔事务查看明细（含逐条勾选框与冲突覆盖开关）；
+/// - 提供「整单还原」「还原所选项」「删除此记录」「按策略清理」「清空隔离区」。
+export component UndoDrawer inherits Rectangle {
+    in property <bool> visible-drawer: false;
+    in property <bool> busy: false;
+    in property <string> total-size-text: "0 B";
+    in property <string> policy-summary-text: "保留策略：最近 14 天 · 容量上限 5.00 GB";
+    in property <string> status-message: "";
+
+    // ---- 启动崩溃检测横幅（Pending 事务） ----
+    in property <bool> has-pending-crash: false;
+    in property <string> pending-crash-tx-id: "";
+    in property <string> pending-crash-summary: "";
+
+    // ---- 事务列表与当前展开明细 ----
+    in property <[UndoTxRowUi]> transactions;
+    in-out property <string> selected-tx-id: "";
+    in property <string> selected-tx-title: "";
+    in property <string> selected-tx-meta: "";
+    in property <bool> selected-tx-can-restore: false;
+    in property <[UndoItemRowUi]> selected-items;
+    in property <int> selected-checked-count: 0;
+    in-out property <bool> overwrite-conflicts: false;
+
+    callback close-requested();
+    callback refresh-requested();
+    callback select-transaction(string);
+    callback toggle-item(string, bool);
+    callback select-all-items(bool);
+    callback restore-all-requested(string, bool);
+    callback restore-selected-requested(string, bool);
+    callback delete-tx-requested(string);
+    callback purge-expired-requested();
+    callback clear-all-requested();
+    callback resume-pending-requested(string);
+    callback rollback-pending-requested(string);
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    if root.visible-drawer : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #00000078;
+
+        TouchArea { }
+
+        Rectangle {
+            width: min(980px, root.width - 40px);
+            height: min(680px, root.height - 40px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Palette.border;
+            background: Palette.background;
+            drop-shadow-blur: 20px;
+            drop-shadow-color: #00000048;
+
+            VerticalBox {
+                padding: 16px;
+                spacing: 10px;
+
+                // 1. 顶部标题与全局容量工具栏
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+
+                        Text {
+                            text: "撤销中心 — 自管事务隔离区";
+                            font-size: 16px;
+                            font-weight: 700;
+                            color: Palette.foreground;
+                        }
+
+                        Text {
+                            text: "隔离区占用: " + root.total-size-text + " · " + root.policy-summary-text;
+                            font-size: 11.5px;
+                            color: root.dark ? #9CA3AF : #6B7280;
+                        }
+                    }
+
+                    Button {
+                        text: "刷新";
+                        enabled: !root.busy;
+                        clicked => {
+                            root.refresh-requested();
+                        }
+                    }
+
+                    Button {
+                        text: "按策略清理";
+                        enabled: !root.busy && root.transactions.length > 0;
+                        clicked => {
+                            root.purge-expired-requested();
+                        }
+                    }
+
+                    Button {
+                        text: "清空隔离区";
+                        enabled: !root.busy && root.transactions.length > 0;
+                        clicked => {
+                            root.clear-all-requested();
+                        }
+                    }
+
+                    Button {
+                        text: "关闭";
+                        clicked => {
+                            root.close-requested();
+                        }
+                    }
+                }
+
+                // 2. 启动崩溃检测横幅
+                if root.has-pending-crash : Rectangle {
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: root.dark ? #F59E0B80 : #D9770680;
+                    background: root.dark ? #451A03 : #FFFBEB;
+
+                    HorizontalLayout {
+                        padding: 10px;
+                        spacing: 8px;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+
+                            Text {
+                                text: "⚠ 发现未完成事务（可能因上次运行意外中断）：";
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: root.dark ? #FCD34D : #B45309;
+                            }
+
+                            Text {
+                                text: root.pending-crash-summary;
+                                font-size: 11.5px;
+                                color: root.dark ? #FDE68A : #92400E;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        Button {
+                            text: "继续完成";
+                            enabled: !root.busy;
+                            clicked => {
+                                root.resume-pending-requested(root.pending-crash-tx-id);
+                            }
+                        }
+
+                        Button {
+                            text: "回滚恢复";
+                            primary: true;
+                            enabled: !root.busy;
+                            clicked => {
+                                root.rollback-pending-requested(root.pending-crash-tx-id);
+                            }
+                        }
+                    }
+                }
+
+                // 3. 主分栏区：左侧事务列表 + 右侧展开单笔明细
+                HorizontalLayout {
+                    vertical-stretch: 1;
+                    spacing: 10px;
+
+                    // 左侧：事务列表
+                    Rectangle {
+                        width: 340px;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: Palette.border;
+                        background: root.dark ? #1A1C22 : #F8FAFC;
+                        clip: true;
+
+                        if root.transactions.length == 0 : VerticalLayout {
+                            alignment: center;
+                            padding: 20px;
+                            spacing: 6px;
+
+                            Text {
+                                text: "暂无隔离事务记录";
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: root.dark ? #9CA3AF : #6B7280;
+                                horizontal-alignment: center;
+                            }
+
+                            Text {
+                                text: "执行软件卸载并清理残留后，所有可还原操作将自动记录于此。";
+                                font-size: 11.5px;
+                                color: root.dark ? #71717A : #9CA3AF;
+                                wrap: word-wrap;
+                                horizontal-alignment: center;
+                            }
+                        }
+
+                        if root.transactions.length > 0 : ListView {
+                            for tx in root.transactions : Rectangle {
+                                height: 84px;
+                                UndoTxCard {
+                                    x: 6px;
+                                    y: 4px;
+                                    width: parent.width - 12px;
+                                    tx: tx;
+                                    selected: tx.tx-id == root.selected-tx-id;
+                                    clicked => {
+                                        root.selected-tx-id = tx.tx-id;
+                                        root.select-transaction(tx.tx-id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 右侧：展开的单笔事务明细
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: Palette.border;
+                        background: Palette.background;
+                        clip: true;
+
+                        if root.selected-tx-id == "" : VerticalLayout {
+                            alignment: center;
+                            padding: 24px;
+                            spacing: 6px;
+
+                            Text {
+                                text: "请在左侧选择一笔清理事务";
+                                font-size: 13.5px;
+                                font-weight: 600;
+                                color: root.dark ? #A1A1AA : #52525B;
+                                horizontal-alignment: center;
+                            }
+
+                            Text {
+                                text: "点击任意事务即可展开文件、目录与注册表备份明细，支持勾选部分还原或整单回滚。";
+                                font-size: 12px;
+                                color: root.dark ? #71717A : #6B7280;
+                                wrap: word-wrap;
+                                horizontal-alignment: center;
+                            }
+                        }
+
+                        if root.selected-tx-id != "" : VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+
+                            // 明细头：软件信息 + 全选/全不选 + 冲突覆盖开关
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: root.selected-tx-title;
+                                        font-size: 14px;
+                                        font-weight: 700;
+                                        color: Palette.foreground;
+                                        overflow: elide;
+                                    }
+
+                                    Text {
+                                        text: root.selected-tx-meta;
+                                        font-size: 11px;
+                                        color: root.dark ? #9CA3AF : #6B7280;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                Button {
+                                    text: "全选";
+                                    enabled: !root.busy && root.selected-tx-can-restore;
+                                    clicked => {
+                                        root.select-all-items(true);
+                                    }
+                                }
+
+                                Button {
+                                    text: "全不选";
+                                    enabled: !root.busy && root.selected-tx-can-restore;
+                                    clicked => {
+                                        root.select-all-items(false);
+                                    }
+                                }
+                            }
+
+                            // 冲突覆盖开关
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                CheckBox {
+                                    text: "若原位置文件/注册表键已被重新创建，还原时直接覆盖（关闭则遇到冲突时先提示）";
+                                    checked <=> root.overwrite-conflicts;
+                                    enabled: !root.busy;
+                                }
+                            }
+
+                            // 条目明细滚动列表
+                            Rectangle {
+                                vertical-stretch: 1;
+                                border-radius: 5px;
+                                border-width: 1px;
+                                border-color: Palette.border;
+                                clip: true;
+
+                                ScrollView {
+                                    VerticalLayout {
+                                        alignment: start;
+                                        padding: 4px;
+                                        spacing: 2px;
+
+                                        for item[idx] in root.selected-items : UndoItemRow {
+                                            item: item;
+                                            busy: root.busy;
+                                            row-index: idx;
+                                            toggled(id, checked) => {
+                                                root.toggle-item(id, checked);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 单笔事务动作栏
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: end;
+
+                                Button {
+                                    text: "删除此记录";
+                                    enabled: !root.busy && root.selected-tx-id != "";
+                                    clicked => {
+                                        root.delete-tx-requested(root.selected-tx-id);
+                                    }
+                                }
+
+                                Button {
+                                    text: "还原所选项 (" + root.selected-checked-count + ")";
+                                    enabled: !root.busy && root.selected-checked-count > 0;
+                                    clicked => {
+                                        root.restore-selected-requested(
+                                            root.selected-tx-id,
+                                            root.overwrite-conflicts
+                                        );
+                                    }
+                                }
+
+                                Button {
+                                    text: "整单还原";
+                                    primary: true;
+                                    enabled: !root.busy && root.selected-tx-can-restore;
+                                    clicked => {
+                                        root.restore-all-requested(
+                                            root.selected-tx-id,
+                                            root.overwrite-conflicts
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4. 底部操作反馈状态栏
+                if root.status-message != "" : Text {
+                    text: root.status-message;
+                    font-size: 12px;
+                    color: root.dark ? #CBD5E1 : #475569;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}

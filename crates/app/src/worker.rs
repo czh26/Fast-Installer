@@ -13,6 +13,10 @@ use uninstaller_core::ipc::{
     IpcError, PROTOCOL_VERSION, Request, RequestEnvelope, Response, ResponseEnvelope, UserContext,
     enable_worker_privileges, execute_delete_registry_key, spawn_parent_watchdog,
 };
+use uninstaller_core::quarantine::{
+    worker_exec_backup_reg_hive, worker_exec_quarantine_file_op, worker_exec_reg_delete_value,
+    worker_exec_reg_write, worker_exec_restore_reg_hive, worker_exec_schedule_delete_on_reboot,
+};
 use uninstaller_core::uninstall::runner::{
     CommandSpec, IPC_ERR_CODE_MSI_BUSY, RunOptions, UninstallError, is_msi_command,
     is_msi_installer_busy, run_local_process_tree,
@@ -293,9 +297,94 @@ fn dispatch_request(user_ctx: UserContext, payload: Request) -> Response {
                 },
             }
         }
+        Request::QuarantineBackupRegHive {
+            hive,
+            view,
+            path,
+            output_hive_path,
+            dry_run,
+        } => map_worker_res(worker_exec_backup_reg_hive(
+            &user_ctx,
+            hive,
+            view,
+            &path,
+            &output_hive_path,
+            dry_run,
+        )),
+        Request::QuarantineRestoreRegHive {
+            hive,
+            view,
+            path,
+            input_hive_path,
+            force_overwrite,
+            dry_run,
+        } => map_worker_res(worker_exec_restore_reg_hive(
+            &user_ctx,
+            hive,
+            view,
+            &path,
+            &input_hive_path,
+            force_overwrite,
+            dry_run,
+        )),
+        Request::PrivilegedRegDeleteValue {
+            hive,
+            view,
+            key_path,
+            value_name,
+            dry_run,
+        } => map_worker_res(worker_exec_reg_delete_value(
+            &user_ctx,
+            hive,
+            view,
+            &key_path,
+            &value_name,
+            dry_run,
+        )),
+        Request::PrivilegedRegWrite {
+            hive,
+            view,
+            key_path,
+            entries,
+            clear_existing_tree,
+            dry_run,
+        } => map_worker_res(worker_exec_reg_write(
+            &user_ctx,
+            hive,
+            view,
+            &key_path,
+            &entries,
+            clear_existing_tree,
+            dry_run,
+        )),
+        Request::ScheduleDeleteOnReboot { path, dry_run } => map_worker_res(
+            worker_exec_schedule_delete_on_reboot(&user_ctx, &path, dry_run),
+        ),
+        Request::QuarantineMoveOrDelete {
+            source_path,
+            dest_path,
+            mode,
+            dry_run,
+        } => map_worker_res(worker_exec_quarantine_file_op(
+            &user_ctx,
+            &source_path,
+            dest_path.as_deref(),
+            mode,
+            dry_run,
+        )),
         Request::Handshake { .. } => Response::Error {
             code: 4002,
             message: "连接已完成握手，禁止重复发送 Handshake".to_owned(),
+        },
+    }
+}
+
+fn map_worker_res(res: Result<Response, IpcError>) -> Response {
+    match res {
+        Ok(resp) => resp,
+        Err(err) => Response::Error {
+            code: ipc_error_code(&err),
+            message: err.to_string(),
         },
     }
 }

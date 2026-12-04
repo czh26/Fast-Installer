@@ -8,6 +8,7 @@
 //! - [`unlock`]：基于 Restart Manager 探测与安全解除文件占用
 //! - [`leftovers`]：只读残留扫描引擎（文件、快捷方式与注册表）
 //! - [`safety`]：零误删安全引擎（路径规范化、硬黑名单、跨软件前缀树、白名单与双维度分类）
+//! - [`quarantine`]：自管事务隔离区、注册表二进制/文本双备份、异步还原点与撤销中心
 //! - [`search`]：多音字拼音与 `nucleo` 模糊打分搜索引擎
 //! - [`ipc`]：普通权限主进程与提权 Worker 之间的安全命名管道 IPC
 
@@ -17,6 +18,7 @@ pub mod enrich;
 pub mod ipc;
 pub mod leftovers;
 pub mod model;
+pub mod quarantine;
 pub mod registry;
 pub mod safety;
 pub mod search;
@@ -46,6 +48,17 @@ pub use leftovers::{
 pub use model::{
     AppCategory, AppFlags, Confidence, DataNature, Evidence, InstalledApp, LeftoverItem,
     LeftoverKind, LeftoverLocation, Scope,
+};
+pub use quarantine::{
+    CleanupOptions, CleanupPlan, ConflictPolicy, CrossVolumePolicy, DeleteMode,
+    FileMetadataSnapshot, ItemExecStatus, ItemRestoreOutcome, PurgeReport, QuarantineError,
+    QuarantinedItem, RebootDeleteOutcome, RegBackupArtifact, RegRestoreOutcome, RestoreConflict,
+    RestoreOptions, RestorePointHandle, RestorePointOutcome, RestoreReport, RetentionPolicy,
+    TxManifest, TxReport, TxStatus, backup_registry_key, backup_registry_value,
+    create_restore_point_async, create_restore_point_sync, default_quarantine_root,
+    execute_cleanup, find_pending_transactions, format_bytes_human, list_transactions, purge,
+    purge_expired, restore_all, restore_items, resume_pending_transaction,
+    schedule_delete_on_reboot, total_quarantine_size,
 };
 pub use registry::{RegistryError, ScanResult};
 pub use safety::{
