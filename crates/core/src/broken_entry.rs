@@ -14,13 +14,10 @@ use std::process::Command;
 use thiserror::Error;
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::Storage::FileSystem::DELETE;
-use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::Shell::{
-    FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellExecuteW,
-};
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+use windows::core::{HSTRING, PCWSTR, w};
 use windows_registry::CURRENT_USER;
 
 use crate::ipc::IpcError;
@@ -107,19 +104,6 @@ struct RegistryTarget {
     subkey: String,
     /// 传给 `reg.exe export` 的视图参数（`/reg:64` 或 `/reg:32`；`HKCU` 为 `None`）。
     reg_view_flag: Option<&'static str>,
-}
-
-struct CoTaskMemGuard(PWSTR);
-
-impl Drop for CoTaskMemGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` 由 `SHGetKnownFolderPath` 分配，析构时使用 `CoTaskMemFree` 释放。
-            unsafe {
-                CoTaskMemFree(Some(self.0.0.cast()));
-            }
-        }
-    }
 }
 
 /// 校验指定条目是否满足「失效条目直接清理」的最高安全条件。
@@ -245,16 +229,9 @@ pub fn open_in_regedit(app: &InstalledApp) -> Result<String, BrokenEntryError> {
     Ok(last_key)
 }
 
-/// 解析默认数据根目录：若 exe 同目录存在 `portable.flag` 则使用 `<exe_dir>\data`，
-/// 否则使用 `%LocalAppData%\FastUninstaller`。
+/// 解析默认数据根目录（委托给 [`crate::cache::data_dir`] 统一解析便携模式与 `%LocalAppData%\FastUninstaller`）。
 pub fn default_data_dir() -> Result<PathBuf, BrokenEntryError> {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(exe_dir) = exe.parent()
-        && exe_dir.join("portable.flag").is_file()
-    {
-        return Ok(exe_dir.join("data"));
-    }
-    Ok(local_appdata_dir()?.join("FastUninstaller"))
+    Ok(crate::cache::data_dir())
 }
 
 /// 返回失效注册表条目 `.reg` 备份默认目录（`<data_dir>\backup\entries`）。
@@ -652,27 +629,6 @@ fn is_protected_subkey(hive: RegistryHive, lower: &str) -> bool {
     }
 
     false
-}
-
-fn local_appdata_dir() -> Result<PathBuf, BrokenEntryError> {
-    // SAFETY: `FOLDERID_LocalAppData` 为静态常量 GUID，返回指针由 `CoTaskMemGuard` 释放。
-    if let Ok(raw) = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None) }
-    {
-        let guard = CoTaskMemGuard(raw);
-        // SAFETY: `SHGetKnownFolderPath` 成功返回以 `\0` 结尾的 UTF-16 路径字符串。
-        if let Ok(path) = unsafe { guard.0.to_string() }
-            && !path.trim().is_empty()
-        {
-            return Ok(PathBuf::from(path));
-        }
-    }
-
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| {
-            BrokenEntryError::BackupDirUnavailable("无法获取 LocalAppData 路径".to_owned())
-        })
 }
 
 fn current_local_timestamp() -> String {

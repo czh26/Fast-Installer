@@ -1,6 +1,7 @@
 // release 下不弹出控制台窗口；debug 下保留控制台方便看日志
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod enrich_worker;
 mod worker;
 
 use std::cell::RefCell;
@@ -13,14 +14,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Instant;
 
+use enrich_worker::{
+    EnrichBatch, EnrichScheduler, format_dir_size_bytes, icon_pixels_to_slint_image,
+};
 use slint::{Image, Model, ModelRc, SharedString, VecModel};
 use uninstaller_core::ipc::{ElevatedClient, IpcError};
+use uninstaller_core::model::format_size_kb;
+use uninstaller_core::safety::{EvaluatedItem, SafetyContext, evaluate_leftovers};
 use uninstaller_core::uninstall::expand_env;
 use uninstaller_core::{
-    AppCategory, AppFlags, BrokenEntryError, CommandSpec, InstalledApp, Locker, LockerAppType,
-    RunOptions, RunOutcome, Scope, UninstallCompletionStatus, UninstallError,
-    check_broken_entry_eligible, find_lockers, open_in_regedit, registry, remove_broken_entry,
-    run_and_wait_tree, shutdown_lockers,
+    AppCategory, AppFlags, BrokenEntryError, CommandSpec, InstalledApp, LeftoverKind,
+    LeftoverLocation, Locker, LockerAppType, RunOptions, RunOutcome, ScanContext, Scope,
+    SearchIndex, UninstallCompletionStatus, UninstallError, check_broken_entry_eligible,
+    find_lockers, open_in_regedit, registry, remove_broken_entry, run_and_wait_tree,
+    scan_leftovers, shutdown_lockers,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -38,6 +45,8 @@ const ROW_STATUS_BROKEN: i32 = 2;
 
 /// 体积筛选阈值：`1 GB = 1024 * 1024 KB`。
 const SIZE_1GB_KB: u64 = 1024 * 1024;
+/// 体积筛选字节阈值：`1 GB`。
+const SIZE_1GB_BYTES: u64 = SIZE_1GB_KB * 1024;
 /// 最近安装高亮与筛选天数上限。
 const RECENT_INSTALL_DAYS: i64 = 7;
 
@@ -95,8 +104,10 @@ struct State {
     apps: Vec<InstalledApp>,
     /// 预先构建的基础 UI 行缓存，搜索/排序/切标签时直接复用，避免重复 `format!`。
     cached_rows: Vec<AppRowUi>,
-    /// 预先算好的小写搜索键（名称 + 发布者），避免每次输入都重新 `to_lowercase()`。
-    search_keys: Vec<String>,
+    /// 后台计算得到的真实安装目录字节数（`None` 表示尚未计算或回退 `EstimatedSize`）。
+    real_size_bytes: Vec<Option<u64>>,
+    /// 多音字拼音 + `nucleo` 模糊打分索引。
+    search_index: SearchIndex,
     /// 预先算好的小写排序键。
     sort_keys: Vec<SortKeys>,
     /// 各分类计数。
@@ -118,6 +129,10 @@ struct State {
     query: String,
     sort: Option<(i32, bool)>,
     scan_ms: f64,
+    /// 后台图标与目录真实体积富化调度器。
+    enrich_scheduler: EnrichScheduler,
+    /// 后台目录大小计算状态（如 `正在计算大小 12/63`）。
+    enrich_size_status: Option<String>,
     /// 会话级提权 Worker 客户端（按需拉起一次 UAC 并复用）。
     elevated_client: Arc<ElevatedClient>,
     /// 等待占用确认弹窗的数据。
@@ -133,7 +148,8 @@ impl Default for State {
         Self {
             apps: Vec::new(),
             cached_rows: Vec::new(),
-            search_keys: Vec::new(),
+            real_size_bytes: Vec::new(),
+            search_index: SearchIndex::new(&[]),
             sort_keys: Vec::new(),
             counts: CategoryCounts::default(),
             active_category: AppCategory::Apps,
@@ -146,6 +162,8 @@ impl Default for State {
             query: String::new(),
             sort: None,
             scan_ms: 0.0,
+            enrich_scheduler: EnrichScheduler::new(),
+            enrich_size_status: None,
             elevated_client: Arc::new(ElevatedClient::new()),
             pending_uninstall: None,
             pending_broken_removal: None,
@@ -300,7 +318,12 @@ fn percent_encode_query(input: &str) -> String {
     out
 }
 
-fn build_detail_ui(app_id: usize, app: &InstalledApp, row: Option<&AppRowUi>) -> AppDetailUi {
+fn build_detail_ui(
+    app_id: usize,
+    app: &InstalledApp,
+    row: Option<&AppRowUi>,
+    size_display: String,
+) -> AppDetailUi {
     let broken_check = check_broken_entry_eligible(app);
     let (broken_eligible, broken_ineligible_reason) = match broken_check {
         Ok(()) => (true, SharedString::default()),
@@ -320,7 +343,7 @@ fn build_detail_ui(app_id: usize, app: &InstalledApp, row: Option<&AppRowUi>) ->
         key_name: SharedString::from(app.key_name.as_str()),
         publisher: SharedString::from(app.publisher.as_str()),
         version: SharedString::from(app.version.as_str()),
-        size_text: SharedString::from(app.size_display()),
+        size_text: SharedString::from(size_display),
         install_date: SharedString::from(app.install_date.as_str()),
         date_inferred: app.install_date_inferred,
         scope_text: SharedString::from(app.scope.map(|s| s.to_string()).unwrap_or_default()),
@@ -348,12 +371,11 @@ fn build_cached_entry(
     app: &InstalledApp,
     checked: bool,
     today: (i32, u32, u32),
-) -> (AppRowUi, SortKeys, String) {
+) -> (AppRowUi, SortKeys) {
     let display_name = app.display_name();
     let name_lc = display_name.to_lowercase();
     let publisher_lc = app.publisher.to_lowercase();
     let version_lc = app.version.to_lowercase();
-    let search_key = format!("{name_lc}\u{1}{publisher_lc}");
 
     let row_status = if app.flags.contains(AppFlags::BROKEN_UNINSTALLER) {
         ROW_STATUS_BROKEN
@@ -386,7 +408,7 @@ fn build_cached_entry(
         version_lc,
     };
 
-    (row, keys, search_key)
+    (row, keys)
 }
 
 impl State {
@@ -398,6 +420,22 @@ impl State {
         self.checked.len()
     }
 
+    fn effective_size_bytes(&self, idx: usize) -> u64 {
+        self.real_size_bytes
+            .get(idx)
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| self.apps[idx].size_kb.saturating_mul(1024))
+    }
+
+    fn effective_size_display(&self, idx: usize) -> String {
+        if let Some(bytes) = self.real_size_bytes.get(idx).copied().flatten() {
+            format_dir_size_bytes(bytes)
+        } else {
+            self.apps[idx].size_display()
+        }
+    }
+
     fn current_detail_ui(&self) -> AppDetailUi {
         let Some(app_id) = self.selected_app_id else {
             return AppDetailUi::default();
@@ -405,7 +443,12 @@ impl State {
         let Some(app) = self.apps.get(app_id) else {
             return AppDetailUi::default();
         };
-        build_detail_ui(app_id, app, self.cached_rows.get(app_id))
+        build_detail_ui(
+            app_id,
+            app,
+            self.cached_rows.get(app_id),
+            self.effective_size_display(app_id),
+        )
     }
 
     fn selected_visible_row(&self) -> i32 {
@@ -438,7 +481,6 @@ impl State {
         let mut counts = CategoryCounts::default();
         let mut cached_rows = Vec::with_capacity(apps.len());
         let mut sort_keys = Vec::with_capacity(apps.len());
-        let mut search_keys = Vec::with_capacity(apps.len());
 
         for (idx, app) in apps.iter().enumerate() {
             match app.category() {
@@ -459,66 +501,103 @@ impl State {
             {
                 new_selected = Some(idx);
             }
-            let (row, keys, search_key) = build_cached_entry(idx, app, is_checked, self.today);
+            let (row, keys) = build_cached_entry(idx, app, is_checked, self.today);
             cached_rows.push(row);
             sort_keys.push(keys);
-            search_keys.push(search_key);
         }
 
         self.checked = new_checked;
         self.selected_app_id = new_selected;
         self.counts = counts;
+        self.search_index = SearchIndex::new(&apps);
+        self.real_size_bytes = vec![None; apps.len()];
+        self.enrich_size_status = None;
         self.apps = apps;
         self.cached_rows = cached_rows;
         self.sort_keys = sort_keys;
-        self.search_keys = search_keys;
         self.scan_ms = scan_ms;
         self.recompute();
     }
 
-    /// 根据当前分类标签、快捷筛选胶囊、搜索词和排序重新计算可见行，并刷新单层扁平 `VecModel`。
+    fn matches_category_and_filters(&self, i: usize) -> bool {
+        let app = &self.apps[i];
+        if app.category() != self.active_category {
+            return false;
+        }
+        if self.filters.recent_7d
+            && !is_installed_within_days(&app.install_date, self.today, RECENT_INSTALL_DAYS)
+        {
+            return false;
+        }
+        if self.filters.gt_1gb && self.effective_size_bytes(i) < SIZE_1GB_BYTES {
+            return false;
+        }
+        if self.filters.broken && !app.flags.contains(AppFlags::BROKEN_UNINSTALLER) {
+            return false;
+        }
+        true
+    }
+
+    /// 根据当前分类标签、快捷筛选胶囊、拼音/模糊搜索词和排序重新计算可见行，并刷新单层扁平 `VecModel`。
     fn recompute(&mut self) {
         let t0 = Instant::now();
-        let q = self.query.trim().to_lowercase();
-        let category = self.active_category;
-        let filters = self.filters;
-        let today = self.today;
+        let trimmed_q = self.query.trim();
 
-        self.visible = (0..self.apps.len())
-            .filter(|&i| {
-                let app = &self.apps[i];
-                if app.category() != category {
-                    return false;
+        let mut search_scores = if trimmed_q.is_empty() {
+            self.visible = (0..self.apps.len())
+                .filter(|&i| self.matches_category_and_filters(i))
+                .collect();
+            None
+        } else {
+            let hits = self.search_index.search(trimmed_q);
+            let mut score_map = vec![0u32; self.apps.len()];
+            let mut filtered = Vec::with_capacity(hits.len());
+            for (idx, score) in hits {
+                if self.matches_category_and_filters(idx) {
+                    score_map[idx] = score;
+                    filtered.push(idx);
                 }
-                if filters.recent_7d
-                    && !is_installed_within_days(&app.install_date, today, RECENT_INSTALL_DAYS)
-                {
-                    return false;
-                }
-                if filters.gt_1gb && app.size_kb < SIZE_1GB_KB {
-                    return false;
-                }
-                if filters.broken && !app.flags.contains(AppFlags::BROKEN_UNINSTALLER) {
-                    return false;
-                }
-                q.is_empty() || self.search_keys[i].contains(&q)
-            })
-            .collect();
+            }
+            self.visible = filtered;
+            Some(score_map)
+        };
 
         if let Some((col, asc)) = self.sort {
             let apps = &self.apps;
             let sort_keys = &self.sort_keys;
+            let real_sizes = &self.real_size_bytes;
+            let scores_ref = search_scores.take();
             self.visible.sort_by(|&a, &b| {
                 let ord = match col {
                     0 => sort_keys[a].name_lc.cmp(&sort_keys[b].name_lc),
                     1 => sort_keys[a].publisher_lc.cmp(&sort_keys[b].publisher_lc),
                     2 => sort_keys[a].version_lc.cmp(&sort_keys[b].version_lc),
-                    3 => apps[a].size_kb.cmp(&apps[b].size_kb),
+                    3 => {
+                        let sa = real_sizes
+                            .get(a)
+                            .copied()
+                            .flatten()
+                            .unwrap_or_else(|| apps[a].size_kb.saturating_mul(1024));
+                        let sb = real_sizes
+                            .get(b)
+                            .copied()
+                            .flatten()
+                            .unwrap_or_else(|| apps[b].size_kb.saturating_mul(1024));
+                        sa.cmp(&sb)
+                    }
                     4 => apps[a].install_date.cmp(&apps[b].install_date),
                     5 => apps[a].scope.cmp(&apps[b].scope),
                     _ => Ordering::Equal,
                 };
-                if asc { ord } else { ord.reverse() }
+                let primary = if asc { ord } else { ord.reverse() };
+                if primary != Ordering::Equal {
+                    return primary;
+                }
+                if let Some(ref scores) = scores_ref {
+                    scores[b].cmp(&scores[a])
+                } else {
+                    Ordering::Equal
+                }
             });
         }
 
@@ -549,6 +628,48 @@ impl State {
         }
     }
 
+    /// 增量应用后台图标与目录真实体积批次；返回 `(是否是当前代次, 是否刷新了当前选中详情)`。
+    fn apply_enrich_batch(&mut self, batch: EnrichBatch) -> (bool, bool) {
+        if batch.generation != self.enrich_scheduler.current_generation() {
+            return (false, false);
+        }
+
+        let mut selected_updated = false;
+        for upd in batch.updates {
+            let idx = upd.app_id;
+            if idx >= self.cached_rows.len() {
+                continue;
+            }
+            let mut row_changed = false;
+            if let Some(pixels) = upd.icon
+                && let Some(img) = icon_pixels_to_slint_image(&pixels)
+            {
+                self.cached_rows[idx].icon = img;
+                self.cached_rows[idx].has_icon = true;
+                row_changed = true;
+            }
+            if let Some(bytes) = upd.dir_size_bytes {
+                if let Some(slot) = self.real_size_bytes.get_mut(idx) {
+                    *slot = Some(bytes);
+                }
+                self.cached_rows[idx].size_text = SharedString::from(format_dir_size_bytes(bytes));
+                row_changed = true;
+            }
+            if row_changed {
+                if let Some(vis_idx) = self.visible.iter().position(|&i| i == idx) {
+                    self.rows_model
+                        .set_row_data(vis_idx, self.cached_rows[idx].clone());
+                }
+                if self.selected_app_id == Some(idx) {
+                    selected_updated = true;
+                }
+            }
+        }
+
+        self.enrich_size_status = batch.progress.size_status_text();
+        (true, selected_updated)
+    }
+
     /// 更新单个条目的勾选状态，并仅局部刷新对应的可见行。
     fn set_checked(&mut self, app_id: i32, checked: bool) -> bool {
         let Ok(idx) = usize::try_from(app_id) else {
@@ -573,7 +694,7 @@ impl State {
     fn status(&self) -> String {
         let cat_total = self.counts.for_category(self.active_category);
         let cat_name = category_label(self.active_category);
-        if self.visible.len() == cat_total {
+        let mut base = if self.visible.len() == cat_total {
             format!(
                 "{cat_name} {cat_total} 项（总计 {} 项）· 注册表扫描 {:.1} ms",
                 self.apps.len(),
@@ -586,7 +707,12 @@ impl State {
                 self.apps.len(),
                 self.scan_ms
             )
+        };
+        if let Some(size_status) = &self.enrich_size_status {
+            base.push_str(" · ");
+            base.push_str(size_status);
         }
+        base
     }
 }
 
@@ -612,6 +738,10 @@ fn start_scan_with_notice(ui: &AppWindow, notice: Option<String>) {
     if notice.is_none() {
         ui.set_status_text("正在读取已安装程序…".into());
     }
+    with_state(|st| {
+        st.enrich_scheduler.cancel();
+        st.enrich_size_status = None;
+    });
 
     let weak = ui.as_weak();
     std::thread::spawn(move || {
@@ -620,16 +750,49 @@ fn start_scan_with_notice(ui: &AppWindow, notice: Option<String>) {
         let apps = result.apps;
 
         let _ = weak.upgrade_in_event_loop(move |ui| {
-            with_state(|st| {
+            let (apps_for_enrich, visible_for_enrich) = with_state(|st| {
                 st.today = local_today();
                 st.set_apps(apps, scan_ms);
                 refresh_view(&ui, st);
                 if let Some(msg) = notice {
                     ui.set_status_text(format!("{msg} · {}", st.status()).into());
                 }
+                (st.apps.clone(), st.visible.clone())
             });
             ui.set_busy(false);
+            start_enrichment(&ui, apps_for_enrich, visible_for_enrich);
         });
+    });
+}
+
+fn start_enrichment(ui: &AppWindow, apps: Vec<InstalledApp>, visible_order: Vec<usize>) {
+    let weak = ui.as_weak();
+    with_state(|st| {
+        st.enrich_scheduler
+            .start(apps, visible_order, move |batch| {
+                let weak_ui = weak.clone();
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    let _ = &weak_ui;
+                    let (applied, detail_updated, detail_ui, status_text) = with_state(|st| {
+                        let (applied, detail_updated) = st.apply_enrich_batch(batch);
+                        if !applied {
+                            return (false, false, AppDetailUi::default(), String::new());
+                        }
+                        let detail = if detail_updated {
+                            st.current_detail_ui()
+                        } else {
+                            AppDetailUi::default()
+                        };
+                        (true, detail_updated, detail, st.status())
+                    });
+                    if applied {
+                        if detail_updated {
+                            ui.set_detail(detail_ui);
+                        }
+                        ui.set_status_text(status_text.into());
+                    }
+                });
+            });
     });
 }
 
@@ -962,6 +1125,186 @@ fn spawn_broken_removal_execute(ui: &AppWindow) {
     });
 }
 
+fn leftover_kind_label(kind: LeftoverKind) -> &'static str {
+    match kind {
+        LeftoverKind::Dir => "目录",
+        LeftoverKind::File => "文件",
+        LeftoverKind::Shortcut => "快捷方式",
+        LeftoverKind::RegKey => "注册表键",
+        LeftoverKind::RegValue => "注册表值",
+    }
+}
+
+fn leftover_size_text(size_bytes: u64, kind: LeftoverKind) -> String {
+    if size_bytes == 0 && matches!(kind, LeftoverKind::RegKey | LeftoverKind::RegValue) {
+        return String::new();
+    }
+    if size_bytes == 0 {
+        return "0 KB".to_owned();
+    }
+    format_size_kb(size_bytes.div_ceil(1024).max(1))
+}
+
+fn to_leftover_row_ui(entry: &EvaluatedItem, group_idx: i32) -> LeftoverRowUi {
+    let evidence_list: Vec<String> = entry
+        .item
+        .evidence
+        .iter()
+        .map(|e| e.description())
+        .collect();
+    let evidence_summary = evidence_list
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "候选残留".to_owned());
+    let evidence_full = if evidence_list.is_empty() {
+        "无附加证据".to_owned()
+    } else {
+        evidence_list.join("；")
+    };
+    let blocked = !entry.verdict.allowed;
+    let reason = if blocked {
+        entry.verdict.reasons.join("；")
+    } else {
+        String::new()
+    };
+
+    LeftoverRowUi {
+        id: SharedString::from(entry.item.id.as_str()),
+        kind_label: SharedString::from(leftover_kind_label(entry.item.kind)),
+        location: SharedString::from(entry.item.location.display_path()),
+        size_text: SharedString::from(leftover_size_text(entry.item.size_bytes, entry.item.kind)),
+        evidence_summary: SharedString::from(evidence_summary),
+        evidence_full: SharedString::from(evidence_full),
+        group: group_idx,
+        checked: entry.verdict.default_checked,
+        blocked,
+        reason: SharedString::from(reason),
+    }
+}
+
+fn build_leftover_group_model(items: &[EvaluatedItem], group_idx: i32) -> ModelRc<LeftoverRowUi> {
+    let rows: Vec<LeftoverRowUi> = items
+        .iter()
+        .map(|e| to_leftover_row_ui(e, group_idx))
+        .collect();
+    ModelRc::new(VecModel::from(rows))
+}
+
+fn spawn_preview_leftovers(ui: &AppWindow, app: InstalledApp, all_apps: Vec<InstalledApp>) {
+    let app_name = app.display_name().to_owned();
+    ui.set_busy(true);
+    ui.set_status_text(format!("正在扫描「{app_name}」的潜在残留（只读预览）…").into());
+
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let ctx_res = ScanContext::capture_current(all_apps);
+        let result = ctx_res.map(|scan_ctx| {
+            let report = scan_leftovers(&app, &scan_ctx);
+            let safety_ctx = SafetyContext::from_scan_context(&app, &scan_ctx);
+            let evaluated = evaluate_leftovers(report.items, &safety_ctx);
+            (report.elapsed, report.skipped_reasons, evaluated)
+        });
+
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            ui.set_busy(false);
+            match result {
+                Ok((elapsed, skipped_reasons, evaluated)) => {
+                    let ms = elapsed.as_secs_f64() * 1000.0;
+                    let total_default_bytes: u64 = evaluated
+                        .high_program_residue
+                        .iter()
+                        .filter(|e| e.verdict.default_checked)
+                        .map(|e| e.item.size_bytes)
+                        .sum();
+
+                    let summary = format!(
+                        "共扫出 {} 项候选（用时 {ms:.1} ms）：🟢 程序残留 {} · 🛡️ 个人数据 {} · 🟡 疑似 {} · 🔴 低置信 {} · ⛔ 已阻止 {}",
+                        evaluated.items.len(),
+                        evaluated.high_program_residue.len(),
+                        evaluated.personal_data.len(),
+                        evaluated.medium_suspected.len(),
+                        evaluated.low_confidence.len(),
+                        evaluated.blocked.len(),
+                    );
+                    let footer = if skipped_reasons.is_empty() {
+                        format!(
+                            "默认建议清理：{} 项（约 {}）；只读预览模式不会执行任何删除",
+                            evaluated.high_program_residue.len(),
+                            format_dir_size_bytes(total_default_bytes)
+                        )
+                    } else {
+                        format!(
+                            "只读预览模式 · 跳过提示：{}",
+                            skipped_reasons.join("；")
+                        )
+                    };
+
+                    ui.set_leftover_preview_mode(true);
+                    ui.set_leftover_app_name(app_name.clone().into());
+                    ui.set_leftover_summary_text(summary.clone().into());
+                    ui.set_leftover_footer_note(footer.into());
+                    ui.set_leftover_show_low(false);
+                    ui.set_leftover_high_rows(build_leftover_group_model(
+                        &evaluated.high_program_residue,
+                        0,
+                    ));
+                    ui.set_leftover_personal_rows(build_leftover_group_model(
+                        &evaluated.personal_data,
+                        1,
+                    ));
+                    ui.set_leftover_medium_rows(build_leftover_group_model(
+                        &evaluated.medium_suspected,
+                        2,
+                    ));
+                    ui.set_leftover_low_rows(build_leftover_group_model(
+                        &evaluated.low_confidence,
+                        3,
+                    ));
+                    ui.set_leftover_blocked_rows(build_leftover_group_model(
+                        &evaluated.blocked,
+                        4,
+                    ));
+                    ui.set_leftover_dialog_visible(true);
+                    ui.set_status_text(format!("「{app_name}」残留预览完成：{summary}").into());
+                }
+                Err(err) => {
+                    ui.set_status_text(format!("残留预览扫描失败：{err}").into());
+                }
+            }
+        });
+    });
+}
+
+fn open_leftover_location(ui: &AppWindow, loc: &str) {
+    let trimmed = loc.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("HKLM\\") || upper.starts_with("HKCU\\") || upper.starts_with("HKCR\\") {
+        let reg_part = trimmed.split(" -> ").next().unwrap_or(trimmed);
+        let dummy_app = InstalledApp {
+            registry_path: reg_part.to_owned(),
+            ..Default::default()
+        };
+        spawn_open_regedit(ui, dummy_app);
+        return;
+    }
+
+    let p = PathBuf::from(trimmed);
+    if p.exists() {
+        open_dir_in_explorer(ui, p);
+    } else if let Some(parent) = p.parent()
+        && parent.exists()
+    {
+        open_dir_in_explorer(ui, parent.to_path_buf());
+    } else {
+        let _ = LeftoverLocation::Path(p);
+        ui.set_status_text(format!("目标路径已不存在：{trimmed}").into());
+    }
+}
+
 fn select_app_for_detail(ui: &AppWindow, app_id: Option<usize>) {
     with_state(|st| {
         st.selected_app_id = app_id;
@@ -1199,23 +1542,30 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
-    // 扫描残留（预览）占位：将在 Wave 3 合并 P1-4 后弹出完整分组预览
+    // 扫描残留（只读分组预览：P1-3 扫描 + P1-4 安全裁决）
     let weak = ui.as_weak();
     ui.on_preview_leftovers_requested(move |app_id| {
         let ui = weak.unwrap();
-        let app_name = with_state(|st| {
+        let target = with_state(|st| {
             usize::try_from(app_id)
                 .ok()
-                .and_then(|idx| st.apps.get(idx))
-                .map(|a| a.display_name().to_owned())
+                .and_then(|idx| st.apps.get(idx).cloned())
+                .map(|app| (app, st.apps.clone()))
         });
-        if let Some(name) = app_name {
-            eprintln!("[preview] 残留预览占位: app_id={app_id}, name={name}");
-            ui.set_status_text(format!("「{name}」的残留预览将在安全引擎合并后就绪").into());
+        if let Some((app, all_apps)) = target {
+            spawn_preview_leftovers(&ui, app, all_apps);
         } else {
-            ui.set_status_text("残留预览将在安全引擎合并后就绪".into());
+            ui.set_status_text("未找到对应软件条目，无法扫描残留".into());
         }
     });
+
+    let weak = ui.as_weak();
+    ui.on_leftover_open_location(move |loc| {
+        let ui = weak.unwrap();
+        open_leftover_location(&ui, loc.as_str());
+    });
+
+    ui.on_leftover_close_requested(move || {});
 
     // 失效条目删除确认弹窗触发 / 确认 / 取消
     let weak = ui.as_weak();
@@ -1751,7 +2101,7 @@ mod tests {
             ..Default::default()
         };
 
-        let detail = build_detail_ui(7, &app, None);
+        let detail = build_detail_ui(7, &app, None, app.size_display());
         assert!(detail.has_selection);
         assert_eq!(detail.app_id, 7);
         assert_eq!(detail.key_name, "DemoKey");
@@ -1790,8 +2140,15 @@ mod tests {
         st.query = "publisher 05".into();
         st.recompute();
         let search_elapsed = t_search.elapsed();
-        assert_eq!(st.rows_model.row_count(), COUNT / 20);
-        assert!(st.rows_model.row_data(0).unwrap().checked); // idx=5 属于 Publisher 05
+        assert!(st.rows_model.row_count() >= COUNT / 20);
+        // 精确命中 "Publisher 05" 的 60 项应排在最前面，且勾选的 idx=5 在可见列表中
+        assert_eq!(st.apps[st.visible[0]].publisher, "Publisher 05");
+        assert!(
+            st.visible[..COUNT / 20]
+                .iter()
+                .all(|&id| st.apps[id].publisher == "Publisher 05")
+        );
+        assert!(st.visible.contains(&5));
         assert_eq!(st.checked_count(), 3);
 
         let t_sort = Instant::now();
@@ -1809,5 +2166,98 @@ mod tests {
         eprintln!(
             "[bench] {COUNT} 条假数据: set_apps={init_elapsed:?}, filter={search_elapsed:?}, sort+set_vec={sort_elapsed:?}"
         );
+    }
+
+    #[test]
+    fn search_index_pinyin_and_real_size_sort_integration() {
+        use enrich_worker::{EnrichProgress, EnrichUpdate};
+        use uninstaller_core::cache::IconPixels;
+
+        let apps = vec![
+            InstalledApp {
+                key_name: "qqmusic".into(),
+                name: "QQ音乐".into(),
+                publisher: "Tencent".into(),
+                size_kb: 10_000,
+                uninstall_string: r"C:\QQMusic\uninst.exe".into(),
+                ..Default::default()
+            },
+            InstalledApp {
+                key_name: "wechat".into(),
+                name: "微信".into(),
+                publisher: "Tencent".into(),
+                size_kb: 50_000,
+                uninstall_string: r"C:\WeChat\uninst.exe".into(),
+                ..Default::default()
+            },
+            InstalledApp {
+                key_name: "vscode".into(),
+                name: "Visual Studio Code".into(),
+                publisher: "Microsoft".into(),
+                size_kb: 100_000,
+                uninstall_string: r"C:\VSCode\uninst.exe".into(),
+                ..Default::default()
+            },
+        ];
+
+        let mut st = State::default();
+        st.set_apps(apps, 4.0);
+        st.selected_app_id = Some(0);
+
+        // 多音字拼音搜索：qqyy / qqyl 均能命中 QQ音乐
+        st.query = "qqyl".into();
+        st.recompute();
+        assert_eq!(st.visible, vec![0]);
+
+        st.query = "wx".into();
+        st.recompute();
+        assert_eq!(st.visible, vec![1]);
+
+        st.query = "vscode".into();
+        st.recompute();
+        assert_eq!(st.visible, vec![2]);
+
+        // 清空搜索后选中 QQ音乐，再模拟后台富化回填：把 idx=0 (QQ音乐) 真实大小回填为 2 GB，并附带 2x2 图标
+        st.query.clear();
+        st.recompute();
+        st.selected_app_id = Some(0);
+        let generation = st.enrich_scheduler.current_generation();
+        let (applied, detail_updated) = st.apply_enrich_batch(EnrichBatch {
+            generation,
+            updates: vec![EnrichUpdate {
+                app_id: 0,
+                icon: Some(IconPixels {
+                    width: 2,
+                    height: 2,
+                    rgba: vec![255; 16],
+                }),
+                dir_size_bytes: Some(2 * 1024 * 1024 * 1024),
+                icon_from_cache: false,
+                size_from_cache: false,
+            }],
+            progress: EnrichProgress {
+                generation,
+                icons_done: 1,
+                icons_total: 3,
+                sizes_done: 1,
+                sizes_total: 3,
+                finished: false,
+            },
+        });
+        assert!(applied);
+        assert!(detail_updated);
+        assert!(st.cached_rows[0].has_icon);
+        assert_eq!(st.cached_rows[0].size_text, "2.00 GB");
+        assert!(st.status().contains("正在计算大小 1/3"));
+
+        // 按大小降序排序：真实体积 2 GB 的 QQ音乐 (idx=0) 应当排在估算 100MB 的 VSCode (idx=2) 前面
+        st.sort = Some((3, false));
+        st.recompute();
+        assert_eq!(st.visible, vec![0, 2, 1]);
+
+        // 体积 > 1GB 筛选也应生效于真实大小回填结果
+        st.filters.gt_1gb = true;
+        st.recompute();
+        assert_eq!(st.visible, vec![0]);
     }
 }

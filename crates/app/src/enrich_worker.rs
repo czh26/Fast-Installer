@@ -66,8 +66,10 @@ pub struct EnrichUpdate {
     /// 计算或命中缓存的目录真实字节数（`None` 表示本条更新不涉及目录体积变更）。
     pub dir_size_bytes: Option<u64>,
     /// 图标是否来自磁盘缓存命中。
+    #[allow(dead_code)]
     pub icon_from_cache: bool,
     /// 目录体积是否来自磁盘缓存命中。
+    #[allow(dead_code)]
     pub size_from_cache: bool,
 }
 
@@ -146,6 +148,7 @@ impl EnrichScheduler {
     }
 
     /// 返回共享的代次原子计数器，供 UI 状态在 `upgrade_in_event_loop` 内丢弃过期批次。
+    #[allow(dead_code)]
     pub fn generation_counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.generation)
     }

@@ -1,0 +1,399 @@
+import { Button, CheckBox, Palette, ScrollView, VerticalBox, HorizontalBox } from "std-widgets.slint";
+
+// group 取值约定：
+// 0 = 🟢 程序残留（高置信度，默认勾选）
+// 1 = 🛡️ 个人数据 / 存档 / 用户配置（强制默认不勾选）
+// 2 = 🟡 疑似关联项（中置信度，默认不勾选）
+// 3 = 🔴 低置信度（弱匹配，默认折叠隐藏）
+// 4 = ⛔ 已阻止（未通过安全校验，只读并展示阻断原因）
+export struct LeftoverRowUi {
+    id: string,
+    kind-label: string,
+    location: string,
+    size-text: string,
+    evidence-summary: string,
+    evidence-full: string,
+    group: int,
+    checked: bool,
+    blocked: bool,
+    reason: string,
+}
+
+component LeftoverGroupHeader inherits Rectangle {
+    in property <string> title;
+    in property <int> count;
+    in property <color> badge-color;
+    in property <bool> show-select-actions: false;
+    in property <bool> show-collapse-toggle: false;
+    in-out property <bool> expanded: true;
+    callback select-all();
+    callback select-none();
+    callback toggle-expanded();
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    height: 30px;
+    border-radius: 4px;
+    background: root.dark ? #252730 : #F3F4F6;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        Rectangle {
+            width: 8px;
+            height: 8px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            background: root.badge-color;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.title + " (" + root.count + ")";
+            font-size: 12px;
+            font-weight: 700;
+            color: Palette.foreground;
+            vertical-alignment: center;
+        }
+
+        if root.show-select-actions && root.count > 0 : HorizontalLayout {
+            spacing: 6px;
+            Button {
+                text: "全选";
+                clicked => {
+                    root.select-all();
+                }
+            }
+            Button {
+                text: "全不选";
+                clicked => {
+                    root.select-none();
+                }
+            }
+        }
+
+        if root.show-collapse-toggle && root.count > 0 : Button {
+            text: root.expanded ? "折叠" : "展开";
+            clicked => {
+                root.expanded = !root.expanded;
+                root.toggle-expanded();
+            }
+        }
+    }
+}
+
+component LeftoverItemRow inherits Rectangle {
+    in property <LeftoverRowUi> item;
+    in property <bool> preview-mode: true;
+    in property <int> row-index: 0;
+    callback toggled(string, bool);
+    callback open-location(string);
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    private property <string> tip-text: root.item.blocked && root.item.reason != ""
+        ? (root.item.location + "\n\n阻止原因: " + root.item.reason + "\n证据: " + root.item.evidence-full)
+        : (root.item.location + "\n\n证据: " + root.item.evidence-full);
+
+    height: 46px;
+    background: mod(root.row-index, 2) == 0
+        ? transparent
+        : (root.dark ? #FFFFFF06 : #00000004);
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        if !root.preview-mode && !root.item.blocked : CheckBox {
+            checked: root.item.checked;
+            toggled => {
+                root.toggled(root.item.id, self.checked);
+            }
+        }
+
+        Rectangle {
+            width: 68px;
+            height: 20px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            background: root.item.blocked
+                ? (root.dark ? #EF444428 : #FEE2E2)
+                : (root.dark ? #FFFFFF14 : #E5E7EB);
+
+            Text {
+                text: root.item.kind-label;
+                font-size: 10.5px;
+                font-weight: 600;
+                color: root.item.blocked
+                    ? (root.dark ? #FCA5A5 : #B91C1C)
+                    : Palette.foreground;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+
+            Tooltip {
+                text: @markdown("\{root.tip-text}");
+            }
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+
+                Text {
+                    text: root.item.location;
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: Palette.foreground;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: root.item.blocked && root.item.reason != ""
+                        ? ("⛔ 阻止原因: " + root.item.reason)
+                        : root.item.evidence-summary;
+                    font-size: 11px;
+                    color: root.item.blocked
+                        ? (root.dark ? #FCA5A5 : #B91C1C)
+                        : (root.dark ? #9CA3AF : #6B7280);
+                    overflow: elide;
+                }
+            }
+        }
+
+        if root.item.size-text != "" : Text {
+            width: 72px;
+            text: root.item.size-text;
+            font-size: 11.5px;
+            color: root.dark ? #CBD5E1 : #475569;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+
+        Button {
+            text: "定位";
+            clicked => {
+                root.open-location(root.item.location);
+            }
+        }
+    }
+}
+
+export component LeftoverDialog inherits Rectangle {
+    in property <bool> visible-modal: false;
+    in property <bool> preview-mode: true;
+    in property <string> app-name: "";
+    in property <string> summary-text: "";
+    in property <string> footer-note: "";
+    in-out property <bool> show-low-confidence: false;
+    in property <[LeftoverRowUi]> high-rows;
+    in property <[LeftoverRowUi]> personal-rows;
+    in property <[LeftoverRowUi]> medium-rows;
+    in property <[LeftoverRowUi]> low-rows;
+    in property <[LeftoverRowUi]> blocked-rows;
+
+    callback close-requested();
+    callback open-location(string);
+    callback toggle-item(string, bool);
+    callback toggle-group(int, bool);
+    callback confirm-cleanup();
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    if root.visible-modal : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #00000078;
+
+        TouchArea { }
+
+        Rectangle {
+            width: min(860px, root.width - 48px);
+            height: min(620px, root.height - 48px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Palette.border;
+            background: Palette.background;
+            drop-shadow-blur: 20px;
+            drop-shadow-color: #00000048;
+
+            VerticalBox {
+                padding: 16px;
+                spacing: 10px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: (root.preview-mode ? "残留扫描预览（只读）— " : "残留清理确认 — ") + root.app-name;
+                        font-size: 15px;
+                        font-weight: 700;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+
+                    if root.preview-mode : Rectangle {
+                        height: 24px;
+                        border-radius: 12px;
+                        background: root.dark ? #1E3A8A : #DBEAFE;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            Text {
+                                text: "预览模式 · 不会删除任何内容";
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: root.dark ? #BFDBFE : #1D4ED8;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                if root.summary-text != "" : Text {
+                    text: root.summary-text;
+                    font-size: 12px;
+                    color: root.dark ? #9CA3AF : #6B7280;
+                    wrap: word-wrap;
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-width: 1px;
+                    border-color: Palette.border;
+                    border-radius: 6px;
+                    clip: true;
+
+                    ScrollView {
+                        VerticalLayout {
+                            alignment: start;
+                            padding: 6px;
+                            spacing: 4px;
+
+                            // 1. 🟢 高置信程序残留
+                            if root.high-rows.length > 0 : LeftoverGroupHeader {
+                                title: "🟢 程序残留（高置信度，默认勾选）";
+                                count: root.high-rows.length;
+                                badge-color: #22C55E;
+                                show-select-actions: !root.preview-mode;
+                                select-all => { root.toggle-group(0, true); }
+                                select-none => { root.toggle-group(0, false); }
+                            }
+                            for item[idx] in root.high-rows : LeftoverItemRow {
+                                item: item;
+                                preview-mode: root.preview-mode;
+                                row-index: idx;
+                                toggled(id, checked) => { root.toggle-item(id, checked); }
+                                open-location(loc) => { root.open-location(loc); }
+                            }
+
+                            // 2. 🛡️ 个人数据
+                            if root.personal-rows.length > 0 : LeftoverGroupHeader {
+                                title: "🛡️ 个人数据 / 存档 / 用户配置（强保护，默认不勾选）";
+                                count: root.personal-rows.length;
+                                badge-color: #3B82F6;
+                                show-select-actions: !root.preview-mode;
+                                select-all => { root.toggle-group(1, true); }
+                                select-none => { root.toggle-group(1, false); }
+                            }
+                            for item[idx] in root.personal-rows : LeftoverItemRow {
+                                item: item;
+                                preview-mode: root.preview-mode;
+                                row-index: idx;
+                                toggled(id, checked) => { root.toggle-item(id, checked); }
+                                open-location(loc) => { root.open-location(loc); }
+                            }
+
+                            // 3. 🟡 疑似（中置信度）
+                            if root.medium-rows.length > 0 : LeftoverGroupHeader {
+                                title: "🟡 疑似关联项（中置信度，建议复核）";
+                                count: root.medium-rows.length;
+                                badge-color: #F59E0B;
+                                show-select-actions: !root.preview-mode;
+                                select-all => { root.toggle-group(2, true); }
+                                select-none => { root.toggle-group(2, false); }
+                            }
+                            for item[idx] in root.medium-rows : LeftoverItemRow {
+                                item: item;
+                                preview-mode: root.preview-mode;
+                                row-index: idx;
+                                toggled(id, checked) => { root.toggle-item(id, checked); }
+                                open-location(loc) => { root.open-location(loc); }
+                            }
+
+                            // 4. 🔴 低置信度（默认折叠）
+                            if root.low-rows.length > 0 : LeftoverGroupHeader {
+                                title: "🔴 低置信度（弱关键词命中，默认折叠）";
+                                count: root.low-rows.length;
+                                badge-color: #EF4444;
+                                show-collapse-toggle: true;
+                                expanded <=> root.show-low-confidence;
+                            }
+                            if root.show-low-confidence && root.low-rows.length > 0 : VerticalLayout {
+                                spacing: 2px;
+                                for item[idx] in root.low-rows : LeftoverItemRow {
+                                    item: item;
+                                    preview-mode: root.preview-mode;
+                                    row-index: idx;
+                                    toggled(id, checked) => { root.toggle-item(id, checked); }
+                                    open-location(loc) => { root.open-location(loc); }
+                                }
+                            }
+
+                            // 5. ⛔ 已阻止
+                            if root.blocked-rows.length > 0 : LeftoverGroupHeader {
+                                title: "⛔ 安全策略已阻止（只读展示阻断原因）";
+                                count: root.blocked-rows.length;
+                                badge-color: #6B7280;
+                            }
+                            for item[idx] in root.blocked-rows : LeftoverItemRow {
+                                item: item;
+                                preview-mode: true;
+                                row-index: idx;
+                                open-location(loc) => { root.open-location(loc); }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalBox {
+                    padding: 0;
+                    spacing: 8px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.footer-note;
+                        font-size: 12px;
+                        color: root.dark ? #9CA3AF : #6B7280;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Button {
+                        text: root.preview-mode ? "关闭预览" : "跳过清理";
+                        clicked => {
+                            root.close-requested();
+                        }
+                    }
+
+                    if !root.preview-mode : Button {
+                        text: "移入隔离区";
+                        primary: true;
+                        clicked => {
+                            root.confirm-cleanup();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

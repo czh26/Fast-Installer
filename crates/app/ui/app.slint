@@ -1,8 +1,9 @@
 import { LineEdit, Button, CheckBox, ListView, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
 import { AppRowUi, AppTable } from "./custom_table.slint";
 import { AppDetailUi, DetailsDrawer } from "./details_drawer.slint";
+import { LeftoverDialog, LeftoverRowUi } from "./leftover_dialog.slint";
 
-export { AppRowUi, AppDetailUi }
+export { AppRowUi, AppDetailUi, LeftoverRowUi }
 
 export struct LockerRowUi {
     pid: int,
@@ -261,6 +262,19 @@ export component AppWindow inherits Window {
     in property <bool> waiting-uninstall: false;
     in property <string> waiting-uninstall-text: "";
 
+    // ---- 残留预览 / 清理确认弹窗 ----
+    in-out property <bool> leftover-dialog-visible: false;
+    in property <bool> leftover-preview-mode: true;
+    in property <string> leftover-app-name: "";
+    in property <string> leftover-summary-text: "";
+    in property <string> leftover-footer-note: "";
+    in-out property <bool> leftover-show-low: false;
+    in property <[LeftoverRowUi]> leftover-high-rows;
+    in property <[LeftoverRowUi]> leftover-personal-rows;
+    in property <[LeftoverRowUi]> leftover-medium-rows;
+    in property <[LeftoverRowUi]> leftover-low-rows;
+    in property <[LeftoverRowUi]> leftover-blocked-rows;
+
     // ---- UI -> Rust ----
     callback search-changed(string);
     callback sort-column(int, bool);
@@ -279,6 +293,8 @@ export component AppWindow inherits Window {
     callback open-homepage(int);
     callback search-online(int);
     callback preview-leftovers-requested(int);
+    callback leftover-open-location(string);
+    callback leftover-close-requested();
     callback request-remove-broken(int);
     callback confirm-remove-broken();
     callback cancel-remove-broken();
@@ -932,6 +948,29 @@ export component AppWindow inherits Window {
                     }
                 }
             }
+        }
+    }
+
+    // 残留扫描分组预览 / 确认弹窗
+    LeftoverDialog {
+        visible-modal: root.leftover-dialog-visible;
+        preview-mode: root.leftover-preview-mode;
+        app-name: root.leftover-app-name;
+        summary-text: root.leftover-summary-text;
+        footer-note: root.leftover-footer-note;
+        show-low-confidence <=> root.leftover-show-low;
+        high-rows: root.leftover-high-rows;
+        personal-rows: root.leftover-personal-rows;
+        medium-rows: root.leftover-medium-rows;
+        low-rows: root.leftover-low-rows;
+        blocked-rows: root.leftover-blocked-rows;
+
+        close-requested => {
+            root.leftover-dialog-visible = false;
+            root.leftover-close-requested();
+        }
+        open-location(loc) => {
+            root.leftover-open-location(loc);
         }
     }
 }
