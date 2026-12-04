@@ -51,6 +51,12 @@ use crate::ipc::protocol::{RegistryHive, RegistryView, UserContext};
 use crate::model::{
     Confidence, DataNature, Evidence, InstalledApp, LeftoverItem, LeftoverKind, LeftoverLocation,
 };
+use crate::quarantine::reg_hive::{check_reg_key_exists, check_reg_value_exists};
+use crate::safety::path_guard::normalize_path as safety_normalize_path;
+use crate::safety::{CoreWhitelist, KnownFoldersBlacklist};
+use crate::trace::{
+    RegistryChangeAction, TraceFileAction, TraceLog, load_trace_for_app, load_trace_for_app_in,
+};
 use crate::uninstall::{expand_env, split_command};
 
 /// 通用停用词表（全小写）：不得作为独立匹配词，也不得作为仅凭名称命中的目录/键名。
@@ -400,6 +406,12 @@ pub struct ScanContext {
     pub is_elevated: bool,
     /// 机器上当前已安装的全部软件清单（供后续 P1-4 安全排他校验使用）。
     pub installed_apps: Vec<InstalledApp>,
+    /// 可选显式注入的 Install & Trace 安装追踪日志（优先级高于磁盘读取）。
+    pub trace_log: Option<TraceLog>,
+    /// 可选追踪档案存储目录覆盖（单测隔离用，`None` 时读取 `cache::data_dir()/traces`）。
+    pub traces_dir_override: Option<PathBuf>,
+    /// 当 `trace_log` 为 `None` 时是否从磁盘索引读取追踪档案（生产默认 `true`，`empty_for_test` 为 `false`）。
+    pub load_persisted_trace: bool,
 }
 
 impl ScanContext {
@@ -483,6 +495,9 @@ impl ScanContext {
             msi_uninstaller_finished: false,
             is_elevated: is_current_process_elevated(),
             installed_apps,
+            trace_log: None,
+            traces_dir_override: None,
+            load_persisted_trace: true,
         }
     }
 
@@ -493,6 +508,7 @@ impl ScanContext {
             extended_registry_override: Some(Vec::new()),
             scan_system_objects: false,
             msi_uninstaller_finished: false,
+            load_persisted_trace: false,
             ..Default::default()
         }
     }
@@ -517,13 +533,22 @@ pub struct ScanReport {
 pub fn scan_leftovers(app: &InstalledApp, ctx: &ScanContext) -> ScanReport {
     let total_start = Instant::now();
     let terms = match_terms(app);
+    let traced_res = collect_traced_leftovers(app, ctx);
 
     if terms.is_empty() && app.key_name.trim().is_empty() {
+        if traced_res.is_empty() {
+            return ScanReport {
+                items: Vec::new(),
+                elapsed: total_start.elapsed(),
+                file_scan_elapsed: Duration::ZERO,
+                skipped_reasons: vec!["未能从软件元数据提取有效匹配词，已跳过扫描".to_owned()],
+            };
+        }
         return ScanReport {
-            items: Vec::new(),
+            items: deduplicate_items(traced_res),
             elapsed: total_start.elapsed(),
             file_scan_elapsed: Duration::ZERO,
-            skipped_reasons: vec!["未能从软件元数据提取有效匹配词，已跳过扫描".to_owned()],
+            skipped_reasons: Vec::new(),
         };
     }
 
@@ -573,8 +598,11 @@ pub fn scan_leftovers(app: &InstalledApp, ctx: &ScanContext) -> ScanReport {
         + svc_res.items.len()
         + task_res.items.len()
         + fw_res.items.len()
-        + env_res.items.len();
+        + env_res.items.len()
+        + traced_res.len();
     let mut all_items = Vec::with_capacity(total_cap);
+    // 将 TraceLog 来源项置于最前，并在去重时确保 TracedInstall 占据首位证据。
+    all_items.extend(traced_res);
     all_items.extend(file_res.items);
     all_items.extend(shortcut_res.items);
     all_items.extend(reg_res.items);
@@ -791,7 +819,11 @@ fn deduplicate_items(items: Vec<LeftoverItem>) -> Vec<LeftoverItem> {
             existing.size_bytes = existing.size_bytes.max(item.size_bytes);
             for ev in item.evidence {
                 if !existing.evidence.contains(&ev) {
-                    existing.evidence.push(ev);
+                    if matches!(ev, Evidence::TracedInstall { .. }) {
+                        existing.evidence.insert(0, ev);
+                    } else {
+                        existing.evidence.push(ev);
+                    }
                 }
             }
             existing.id = build_stable_item_id(existing.kind, &existing.location);
@@ -1830,6 +1862,325 @@ fn is_current_process_elevated() -> bool {
     ok.is_ok() && elevation.TokenIsElevated != 0
 }
 
+/// 从 Install & Trace 追踪记录提取仍存在于系统中的「新建」文件、目录与注册表候选残留，
+/// 并赋予最高优先级 [`Evidence::TracedInstall`] 证据；所有产出随后仍须完整通过 P1-4 `SafetyEngine` 裁决。
+fn collect_traced_leftovers(app: &InstalledApp, ctx: &ScanContext) -> Vec<LeftoverItem> {
+    let loaded_trace: Option<TraceLog>;
+    let trace = if let Some(explicit) = ctx.trace_log.as_ref() {
+        Some(explicit)
+    } else if ctx.load_persisted_trace {
+        loaded_trace = match ctx.traces_dir_override.as_deref() {
+            Some(dir) => load_trace_for_app_in(dir, app),
+            None => load_trace_for_app(app),
+        };
+        loaded_trace.as_ref()
+    } else {
+        None
+    };
+
+    let Some(log) = trace else {
+        return Vec::new();
+    };
+
+    let evidence = Evidence::TracedInstall {
+        trace_id: log.trace_id.clone(),
+        summary: format!(
+            "安装追踪记录（{}，新建写入，{}）",
+            log.finished_at_iso,
+            log.integrity.label()
+        ),
+    };
+
+    let whitelist = CoreWhitelist::new_builtin();
+    let blacklist = KnownFoldersBlacklist::from_user_context(&ctx.user_ctx);
+    let install_loc_norm = (!app.install_location.trim().is_empty())
+        .then(|| normalize_path_buf(Path::new(app.install_location.trim())))
+        .map(|p| p.to_string_lossy().to_ascii_lowercase());
+
+    let mut items = Vec::new();
+
+    // 1) 文件与目录：仅纳入动作标记为 `Created` 且当前仍真实存在于磁盘上的路径。
+    let mut existing_created_files = Vec::new();
+    let mut existing_created_dirs_norm: Vec<(PathBuf, String)> = Vec::new();
+
+    for ch in &log.file_changes {
+        if ch.action != TraceFileAction::Created || !ch.path.exists() {
+            continue;
+        }
+        let norm_path = normalize_path_buf(&ch.path);
+        let norm_lower = norm_path.to_string_lossy().to_ascii_lowercase();
+        if ch.is_dir {
+            existing_created_dirs_norm.push((ch.path.clone(), norm_lower.clone()));
+        }
+        existing_created_files.push((ch, norm_path, norm_lower));
+    }
+
+    // 判定可安全折叠子项的排他新建父目录：
+    // 若某新建目录本身命中核心白名单、硬黑名单、是 InstallLocation 的严格上层品牌目录，
+    // 或与其他已安装软件目录冲突，则绝不吞并其子项，确保子项各自完整进入 SafetyEngine 接受审查。
+    let other_app_locs_lower: Vec<String> = ctx
+        .installed_apps
+        .iter()
+        .filter(|other| {
+            !other.registry_path.eq_ignore_ascii_case(&app.registry_path)
+                || !other.key_name.eq_ignore_ascii_case(&app.key_name)
+        })
+        .filter_map(|other| {
+            let t = other.install_location.trim();
+            (!t.is_empty()).then(|| {
+                normalize_path_buf(Path::new(t))
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+            })
+        })
+        .collect();
+
+    let mut collapsible_dirs_lower: Vec<String> = Vec::new();
+    let mut strict_parent_skip_dirs_lower: Vec<String> = Vec::new();
+
+    for (dir_path, dir_lower) in &existing_created_dirs_norm {
+        let is_strict_install_ancestor = install_loc_norm
+            .as_deref()
+            .is_some_and(|inst| inst != dir_lower && is_strict_path_ancestor(dir_lower, inst));
+        if is_strict_install_ancestor {
+            strict_parent_skip_dirs_lower.push(dir_lower.clone());
+            continue;
+        }
+
+        let protected_by_guard = safety_normalize_path(dir_path).is_ok_and(|np| {
+            blacklist.check_path(&np).is_some() || whitelist.check_path(&np).is_some()
+        });
+        if protected_by_guard {
+            continue;
+        }
+
+        let is_install_dir = install_loc_norm
+            .as_deref()
+            .is_some_and(|inst| inst == dir_lower);
+        if !is_install_dir && is_unsafe_substring_anchor(dir_path) {
+            continue;
+        }
+
+        let overlaps_other_app = other_app_locs_lower.iter().any(|other| {
+            other == dir_lower
+                || is_strict_path_ancestor(dir_lower, other)
+                || is_strict_path_ancestor(other, dir_lower)
+        });
+        if overlaps_other_app {
+            continue;
+        }
+
+        let has_protected_descendant = existing_created_files.iter().any(|(ch, _, c_lower)| {
+            is_strict_path_ancestor(dir_lower, c_lower)
+                && safety_normalize_path(&ch.path).is_ok_and(|np| {
+                    blacklist.check_path(&np).is_some() || whitelist.check_path(&np).is_some()
+                })
+        });
+        if has_protected_descendant {
+            strict_parent_skip_dirs_lower.push(dir_lower.clone());
+            continue;
+        }
+
+        collapsible_dirs_lower.push(dir_lower.clone());
+    }
+
+    for (ch, norm_path, norm_lower) in &existing_created_files {
+        if ch.is_dir
+            && strict_parent_skip_dirs_lower
+                .iter()
+                .any(|p| p == norm_lower)
+        {
+            continue;
+        }
+
+        let is_shortcut = !ch.is_dir
+            && norm_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url")
+                });
+
+        let child_protected = safety_normalize_path(&ch.path).is_ok_and(|np| {
+            blacklist.check_path(&np).is_some() || whitelist.check_path(&np).is_some()
+        });
+
+        let is_install_dir = install_loc_norm
+            .as_deref()
+            .is_some_and(|inst| inst == norm_lower);
+
+        let has_collapsible_parent = !is_shortcut
+            && !child_protected
+            && !is_install_dir
+            && collapsible_dirs_lower
+                .iter()
+                .any(|p| is_strict_path_ancestor(p, norm_lower));
+        if has_collapsible_parent {
+            continue;
+        }
+
+        let kind = if ch.is_dir {
+            LeftoverKind::Dir
+        } else if is_shortcut {
+            LeftoverKind::Shortcut
+        } else {
+            LeftoverKind::File
+        };
+        let size_bytes = if ch.is_dir {
+            files::compute_dir_size(&ch.path)
+        } else {
+            std::fs::metadata(&ch.path).map_or(ch.size_bytes, |m| m.len())
+        };
+
+        items.push(make_leftover_item(
+            kind,
+            LeftoverLocation::Path(ch.path.clone()),
+            size_bytes,
+            vec![evidence.clone()],
+        ));
+    }
+
+    // 2) 注册表项：仅纳入动作标记为 `AddedKey` / `AddedValue` 且当前仍存在于注册表中的条目。
+    let mut existing_added_keys: Vec<(RegistryHive, RegistryView, String, String)> = Vec::new();
+    for ch in &log.reg_changes {
+        if ch.action != RegistryChangeAction::AddedKey {
+            continue;
+        }
+        let exists =
+            check_reg_key_exists(&ctx.user_ctx, ch.hive, ch.view, &ch.key_path).unwrap_or(false);
+        if !exists {
+            continue;
+        }
+        let norm_k = ch.key_path.trim().trim_matches('\\').to_ascii_lowercase();
+        existing_added_keys.push((ch.hive, ch.view, ch.key_path.clone(), norm_k));
+    }
+
+    let hotspot_or_system_container_keys_lower: Vec<String> = log
+        .reg_changes
+        .iter()
+        .filter(|r| r.is_hotspot)
+        .map(|r| r.key_path.trim().trim_matches('\\').to_ascii_lowercase())
+        .collect();
+
+    let is_reg_container_to_preserve =
+        |norm_k: &str, has_added_child: bool, key_protected: bool| -> bool {
+            let depth_segments = norm_k.split('\\').filter(|s| !s.is_empty()).count();
+            if depth_segments <= 2 && has_added_child && !key_protected {
+                return true;
+            }
+            let leaf_lower = norm_k.rsplit('\\').next().unwrap_or(norm_k);
+            let is_system_container_leaf = matches!(
+                leaf_lower,
+                "microsoft"
+                    | "windows"
+                    | "currentversion"
+                    | "software"
+                    | "classes"
+                    | "policies"
+                    | "wow6432node"
+                    | "system"
+                    | "currentcontrolset"
+                    | "services"
+                    | "run"
+                    | "runonce"
+                    | "uninstall"
+                    | "app paths"
+            );
+            let is_hotspot_ancestor = hotspot_or_system_container_keys_lower
+                .iter()
+                .any(|hk| is_strict_path_ancestor(norm_k, hk));
+            is_system_container_leaf || is_hotspot_ancestor
+        };
+
+    let mut collapsible_reg_keys: Vec<(RegistryHive, RegistryView, String)> = Vec::new();
+    for (hive, view, raw_k, norm_k) in &existing_added_keys {
+        let protected = whitelist.check_registry(*hive, raw_k).is_some();
+        let has_added_child = existing_added_keys.iter().any(|(ch_h, ch_v, _, ch_k)| {
+            *ch_h == *hive && *ch_v == *view && is_strict_path_ancestor(norm_k, ch_k)
+        });
+        if !protected && !is_reg_container_to_preserve(norm_k, has_added_child, protected) {
+            collapsible_reg_keys.push((*hive, *view, norm_k.clone()));
+        }
+    }
+
+    let mut emitted_reg_keys: Vec<(RegistryHive, RegistryView, String)> = Vec::new();
+    for (hive, view, raw_k, norm_k) in &existing_added_keys {
+        let key_protected = whitelist.check_registry(*hive, raw_k).is_some();
+        let has_added_child = existing_added_keys.iter().any(|(ch_h, ch_v, _, ch_k)| {
+            *ch_h == *hive && *ch_v == *view && is_strict_path_ancestor(norm_k, ch_k)
+        });
+        if is_reg_container_to_preserve(norm_k, has_added_child, key_protected) {
+            // 系统/热点/厂商容器父键跳过直接删除，保留下级具体产品子键或值交由安全引擎判定。
+            continue;
+        }
+        let covered_by_parent = !key_protected
+            && collapsible_reg_keys.iter().any(|(ph, pv, pk)| {
+                *ph == *hive && *pv == *view && is_strict_path_ancestor(pk, norm_k)
+            });
+        if covered_by_parent {
+            continue;
+        }
+        emitted_reg_keys.push((*hive, *view, norm_k.clone()));
+        items.push(make_leftover_item(
+            LeftoverKind::RegKey,
+            LeftoverLocation::Registry {
+                hive: *hive,
+                view: *view,
+                key_path: raw_k.clone(),
+                value_name: None,
+            },
+            0,
+            vec![evidence.clone()],
+        ));
+    }
+
+    for ch in &log.reg_changes {
+        if ch.action != RegistryChangeAction::AddedValue {
+            continue;
+        }
+        let Some(val_name) = ch.value_name.as_deref() else {
+            continue;
+        };
+        let norm_k = ch.key_path.trim().trim_matches('\\').to_ascii_lowercase();
+        let parent_already_emitted = !ch.is_hotspot
+            && emitted_reg_keys.iter().any(|(eh, ev_v, ek)| {
+                *eh == ch.hive
+                    && *ev_v == ch.view
+                    && (*ek == norm_k || is_strict_path_ancestor(ek, &norm_k))
+            });
+        if parent_already_emitted {
+            continue;
+        }
+        let exists =
+            check_reg_value_exists(&ctx.user_ctx, ch.hive, ch.view, &ch.key_path, val_name)
+                .unwrap_or(false);
+        if !exists {
+            continue;
+        }
+        items.push(make_leftover_item(
+            LeftoverKind::RegValue,
+            LeftoverLocation::Registry {
+                hive: ch.hive,
+                view: ch.view,
+                key_path: ch.key_path.clone(),
+                value_name: Some(val_name.to_owned()),
+            },
+            0,
+            vec![evidence.clone()],
+        ));
+    }
+
+    items
+}
+
+fn is_strict_path_ancestor(ancestor_lower: &str, child_lower: &str) -> bool {
+    if ancestor_lower.is_empty() || child_lower.len() <= ancestor_lower.len() {
+        return false;
+    }
+    child_lower.starts_with(ancestor_lower)
+        && child_lower.as_bytes().get(ancestor_lower.len()) == Some(&b'\\')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2080,5 +2431,288 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn trace_to_leftovers_safety_and_cleanup_end_to_end_isolated() {
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use windows_registry::CURRENT_USER;
+
+        use crate::quarantine::{CleanupOptions, CleanupPlan, DeleteMode, execute_cleanup};
+        use crate::safety::{SafetyContext, evaluate_leftovers};
+        use crate::trace::{
+            DirSnapshotConfig, NoiseFilterConfig, RegistrySnapshotConfig, TraceOptions,
+            run_install_and_trace,
+        };
+
+        static E2E_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        struct E2eDirGuard(PathBuf);
+        impl E2eDirGuard {
+            fn new() -> Self {
+                let p = std::env::temp_dir().join(format!(
+                    "fu_p3_1_e2e_{}_{}",
+                    std::process::id(),
+                    E2E_SEQ.fetch_add(1, Ordering::Relaxed)
+                ));
+                fs::create_dir_all(&p).expect("create e2e dir");
+                Self(p)
+            }
+        }
+        impl Drop for E2eDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        struct E2eRegGuard(String);
+        impl E2eRegGuard {
+            fn new() -> Self {
+                Self(format!(
+                    "Software\\FastUninstallerTest\\p3_1_e2e_{}_{}",
+                    std::process::id(),
+                    E2E_SEQ.fetch_add(1, Ordering::Relaxed)
+                ))
+            }
+        }
+        impl Drop for E2eRegGuard {
+            fn drop(&mut self) {
+                let _ = CURRENT_USER.remove_tree(&self.0);
+            }
+        }
+
+        let dir = E2eDirGuard::new();
+        let reg_guard = E2eRegGuard::new();
+
+        let sim_pf = dir.0.join("SimProgramFiles");
+        let sim_desktop = dir.0.join("SimDesktop");
+        let sim_docs = dir.0.join("SimDocuments");
+        let traces_out = dir.0.join("Traces");
+        let quarantine_root = dir.0.join("Quarantine");
+        fs::create_dir_all(&sim_pf).unwrap();
+        fs::create_dir_all(&sim_desktop).unwrap();
+        fs::create_dir_all(&sim_docs).unwrap();
+
+        let install_dir = sim_pf.join("DemoVendor").join("DemoTracer");
+        let shared_rt_dir = sim_pf.join("Microsoft").join("VCRuntime");
+        let docs_save_dir = sim_docs.join("DemoTracer");
+        let app_exe = install_dir.join("DemoTracer.exe");
+        let cfg_file = install_dir.join("config").join("settings.ini");
+        let vc_dll = shared_rt_dir.join("vcruntime140.dll");
+        let save_file = docs_save_dir.join("player.sav");
+        let shortcut_file = sim_desktop.join("DemoTracer.url");
+
+        let uninst_key_sub = format!(
+            "{}\\HKLM64\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\DemoTracer",
+            reg_guard.0
+        );
+        let custom_reg_sub = format!("{}\\HKCU\\Software\\DemoVendor\\DemoTracer", reg_guard.0);
+        let run_reg_sub = format!(
+            "{}\\HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            reg_guard.0
+        );
+
+        let script_path = dir.0.join("mock_installer.cmd");
+        let script = format!(
+            "@echo off\r\n\
+             mkdir \"{install_dir}\"\r\n\
+             mkdir \"{install_cfg}\"\r\n\
+             mkdir \"{shared_rt_dir}\"\r\n\
+             mkdir \"{docs_save_dir}\"\r\n\
+             echo MZ-demo>\"{app_exe}\"\r\n\
+             echo [main]>\"{cfg_file}\"\r\n\
+             echo MZ-vcredist>\"{vc_dll}\"\r\n\
+             echo SAVE-DATA>\"{save_file}\"\r\n\
+             echo [InternetShortcut]>\"{shortcut_file}\"\r\n\
+             reg add \"HKCU\\{uninst_key_sub}\" /v DisplayName /t REG_SZ /d \"Demo Tracer\" /f >nul\r\n\
+             reg add \"HKCU\\{uninst_key_sub}\" /v Publisher /t REG_SZ /d \"DemoVendor\" /f >nul\r\n\
+             reg add \"HKCU\\{uninst_key_sub}\" /v InstallLocation /t REG_SZ /d \"{install_dir}\" /f >nul\r\n\
+             reg add \"HKCU\\{custom_reg_sub}\" /v Mode /t REG_SZ /d \"Fast\" /f >nul\r\n\
+             reg add \"HKCU\\{run_reg_sub}\" /v DemoTracerAuto /t REG_SZ /d \"{app_exe}\" /f >nul\r\n",
+            install_dir = install_dir.display(),
+            install_cfg = install_dir.join("config").display(),
+            shared_rt_dir = shared_rt_dir.display(),
+            docs_save_dir = docs_save_dir.display(),
+            app_exe = app_exe.display(),
+            cfg_file = cfg_file.display(),
+            vc_dll = vc_dll.display(),
+            save_file = save_file.display(),
+            shortcut_file = shortcut_file.display(),
+        );
+        fs::write(&script_path, script).expect("write installer cmd");
+
+        let cmd_exe = std::env::var_os("ComSpec")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+
+        let opts = TraceOptions {
+            installer_path: cmd_exe,
+            installer_args: format!("/c \"{}\"", script_path.display()),
+            working_dir: Some(dir.0.clone()),
+            app_name_hint: Some("Demo Tracer".to_owned()),
+            enable_usn: false,
+            enable_dir_watcher: true,
+            wait_msi_idle_ms: 0,
+            registry_config: RegistrySnapshotConfig::isolated_test(&reg_guard.0),
+            dir_fallback_config: DirSnapshotConfig {
+                roots: Some(vec![sim_pf.clone(), sim_desktop.clone(), sim_docs.clone()]),
+                max_entries_per_root: 1000,
+            },
+            noise_filter: NoiseFilterConfig {
+                exempt_prefixes: vec![sim_pf.clone(), sim_desktop.clone(), sim_docs.clone()],
+                ..Default::default()
+            },
+            traces_dir_override: Some(traces_out.clone()),
+            enrich_from_system_apps: false,
+            ..Default::default()
+        };
+
+        let log = run_install_and_trace(opts, None).expect("run_install_and_trace");
+        assert_eq!(log.app_name, "Demo Tracer");
+        assert!(
+            traces_out
+                .join(format!("{}.json", log.safe_app_id))
+                .exists()
+        );
+
+        // 构造目标软件与隔离扫描上下文（自动从 traces_out 加载持久化 .json 档案）
+        let mut app = InstalledApp {
+            key_name: "DemoTracer".to_owned(),
+            registry_path: log.app_id.clone(),
+            name: "Demo Tracer".to_owned(),
+            publisher: "DemoVendor".to_owned(),
+            install_location: install_dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        app.set_traced(true, Some(&log.trace_id));
+
+        let mut scan_ctx = ScanContext::empty_for_test();
+        scan_ctx.user_ctx.documents = sim_docs.to_string_lossy().into_owned();
+        scan_ctx.traces_dir_override = Some(traces_out);
+        scan_ctx.load_persisted_trace = true;
+
+        let report = scan_leftovers(&app, &scan_ctx);
+        assert!(
+            report.items.iter().all(|i| {
+                i.evidence
+                    .iter()
+                    .any(|e| matches!(e, Evidence::TracedInstall { trace_id, .. } if trace_id == &log.trace_id))
+            }),
+            "追踪档案产出项应携带 Evidence::TracedInstall 且引用当前 trace_id"
+        );
+        assert!(
+            report.items.iter().any(|i| i
+                .location
+                .display_path()
+                .eq_ignore_ascii_case(&vc_dll.to_string_lossy())
+                || i.location
+                    .display_path()
+                    .eq_ignore_ascii_case(&shared_rt_dir.to_string_lossy())),
+            "共享 VCRuntime 组件应送入 SafetyEngine 接受审查"
+        );
+
+        let safety_ctx = SafetyContext::from_scan_context(&app, &scan_ctx);
+        let evaluated = evaluate_leftovers(report.items, &safety_ctx);
+
+        // 1) 主安装目录、快捷方式与 Run 值应被 TracedInstall 判为高置信度安全残留
+        assert!(
+            evaluated.high_program_residue.iter().any(|ev| {
+                matches!(
+                    &ev.item.location,
+                    LeftoverLocation::Path(p) if *p == install_dir
+                )
+            }),
+            "追踪新建的应用主安装目录应以 High 置信度进入 high_program_residue"
+        );
+        assert!(
+            evaluated.high_program_residue.iter().any(|ev| {
+                matches!(
+                    &ev.item.location,
+                    LeftoverLocation::Path(p) if *p == shortcut_file
+                )
+            }),
+            "追踪新建的快捷方式应进入 high_program_residue"
+        );
+        assert!(
+            evaluated.high_program_residue.iter().any(|ev| {
+                matches!(
+                    &ev.item.location,
+                    LeftoverLocation::Registry {
+                        key_path,
+                        value_name: Some(v),
+                        ..
+                    } if key_path.eq_ignore_ascii_case(&run_reg_sub) && v == "DemoTracerAuto"
+                )
+            }),
+            "追踪新建的 HKCU Run 启动项值应进入 high_program_residue"
+        );
+
+        // 2) 附带的 VCRuntime 必须被 CoreWhitelist 拦截到 Blocked
+        assert!(
+            evaluated.blocked.iter().any(|ev| {
+                ev.item
+                    .location
+                    .display_path()
+                    .to_ascii_lowercase()
+                    .contains("vcruntime")
+            }),
+            "VCRuntime 共享运行库必须被 SafetyEngine 拦截为 Blocked"
+        );
+
+        // 3) 用户 Documents 下的 .sav 个人数据（无论折叠目录或文件自身）必须受到保护且不可进入 high_program_residue 默认勾选
+        assert!(
+            evaluated.personal_data.iter().any(|ev| {
+                ev.item.data_nature == DataNature::PersonalData
+                    && !ev.verdict.default_checked
+                    && matches!(
+                        &ev.item.location,
+                        LeftoverLocation::Path(p) if *p == docs_save_dir || *p == save_file
+                    )
+            }) || evaluated.blocked.iter().any(|ev| {
+                matches!(
+                    &ev.item.location,
+                    LeftoverLocation::Path(p) if *p == docs_save_dir || *p == save_file
+                )
+            }),
+            "用户文档下的存档目录/文件必须作为 PersonalData 或受保护目录受到防误删保护"
+        );
+        assert!(
+            !evaluated.high_program_residue.iter().any(|ev| {
+                matches!(
+                    &ev.item.location,
+                    LeftoverLocation::Path(p) if *p == docs_save_dir || *p == save_file
+                )
+            }),
+            "个人数据目录/文件绝不能进入 high_program_residue 自动勾选"
+        );
+
+        // 4) 对 high_program_residue 执行真实隔离清理，确认精确删除残留且不误删 VCRuntime 与用户存档
+        let selected_ids: Vec<String> = evaluated
+            .high_program_residue
+            .iter()
+            .filter(|e| e.verdict.default_checked)
+            .map(|e| e.item.id.clone())
+            .collect();
+        let approved = evaluated
+            .approve_by_ids(&selected_ids)
+            .expect("approve high_program_residue ids");
+        let plan = CleanupPlan::from_approved(app, approved);
+        let cleanup_opts = CleanupOptions {
+            dry_run: false,
+            delete_mode: DeleteMode::Quarantine,
+            quarantine_root: Some(quarantine_root),
+            user_ctx: Some(scan_ctx.user_ctx.clone()),
+            ..Default::default()
+        };
+        let tx = execute_cleanup(plan, &cleanup_opts, None).expect("execute_cleanup");
+        assert!(tx.succeeded_count > 0);
+        assert!(!install_dir.exists(), "应用残留目录应已被精准清理隔离");
+        assert!(!shortcut_file.exists(), "桌面快捷方式残留应已被清理隔离");
+        assert!(
+            vc_dll.exists(),
+            "受白名单保护的 vcruntime140.dll 必须保持完好"
+        );
+        assert!(save_file.exists(), "用户文档存档文件必须保持完好未被删除");
     }
 }

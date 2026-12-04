@@ -1168,7 +1168,7 @@ pub(crate) fn check_reg_key_exists(
     }
 }
 
-fn check_reg_value_exists(
+pub(crate) fn check_reg_value_exists(
     user_ctx: &UserContext,
     hive: RegistryHive,
     view: RegistryView,

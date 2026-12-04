@@ -10,7 +10,8 @@ pub mod protocol;
 
 pub use client::ElevatedClient;
 pub use protocol::{
-    IpcFileOpMode, IpcRegKeyEntry, IpcRegValue, MAX_FRAME_SIZE, PROTOCOL_VERSION, RegistryHive,
+    IpcFileOpMode, IpcRegKeyEntry, IpcRegValue, IpcUsnFileEvent, IpcUsnFileId, IpcVolumeUsnCursor,
+    IpcVolumeUsnDelta, IpcVolumeUsnState, MAX_FRAME_SIZE, PROTOCOL_VERSION, RegistryHive,
     RegistryView, Request, RequestEnvelope, Response, ResponseEnvelope, UserContext,
 };
 

@@ -446,6 +446,9 @@ fn full_e2e_uninstall_scan_safety_quarantine_logger_and_byte_exact_undo() {
         msi_uninstaller_finished: false,
         is_elevated: false,
         installed_apps: vec![target_app.clone(), sibling_app],
+        trace_log: None,
+        traces_dir_override: None,
+        load_persisted_trace: false,
     };
     let safety_ctx = SafetyContext::from_scan_context(&target_app, &scan_ctx);
 

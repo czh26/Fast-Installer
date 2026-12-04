@@ -1,0 +1,937 @@
+import {
+    Button,
+    CheckBox,
+    HorizontalBox,
+    LineEdit,
+    Palette,
+    ScrollView,
+    VerticalBox,
+} from "std-widgets.slint";
+
+// TraceFileRowUi.action-code 约定：
+// 0 = Created（新建）
+// 1 = Modified（修改）
+// 2 = Deleted（删除）
+// 3 = Renamed（重命名）
+export struct TraceFileRowUi {
+    action-label: string,
+    action-code: int,
+    path: string,
+    file-name: string,
+    kind-label: string,
+    size-text: string,
+    is-temp: bool,
+    source-label: string,
+}
+
+// TraceRegRowUi.action-code 约定：
+// 0 = Added（新建键/值）
+// 1 = Modified（修改键/值）
+// 2 = Removed（删除键/值）
+export struct TraceRegRowUi {
+    action-label: string,
+    action-code: int,
+    full-path: string,
+    value-name: string,
+    is-hotspot: bool,
+}
+
+// 已追踪历史软件档案行（用于展示已关联追踪软件列表并一键回看追踪明细）
+export struct TraceArchiveRowUi {
+    trace-id: string,
+    app-name: string,
+    app-id: string,
+    version: string,
+    integrity-label: string,
+    integrity-code: int,
+    finished-at: string,
+    changes-summary: string,
+    installer-name: string,
+}
+
+component TraceActionChip inherits Rectangle {
+    in property <string> label;
+    in property <int> action-code;
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    height: 20px;
+    min-width: 48px;
+    border-radius: 10px;
+    background: action-code == 0
+        ? (root.dark ? #14532D : #DCFCE7)
+        : (action-code == 1
+            ? (root.dark ? #1E3A8A : #DBEAFE)
+            : (action-code == 2
+                ? (root.dark ? #7F1D1D : #FEE2E2)
+                : (root.dark ? #3F3F46 : #E5E7EB)));
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+
+        Text {
+            text: root.label;
+            font-size: 11px;
+            font-weight: 700;
+            color: action-code == 0
+                ? (root.dark ? #86EFAC : #15803D)
+                : (action-code == 1
+                    ? (root.dark ? #BFDBFE : #1D4ED8)
+                    : (action-code == 2
+                        ? (root.dark ? #FCA5A5 : #B91C1C)
+                        : Palette.foreground));
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component TraceMetricCard inherits Rectangle {
+    in property <string> title;
+    in property <string> value-text;
+    in property <color> accent-color: #2563EB;
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    horizontal-stretch: 1;
+    height: 58px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: root.dark ? #27272A : #E5E7EB;
+    background: root.dark ? #18181B : #F8FAFC;
+
+    VerticalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 2px;
+
+        Text {
+            text: root.title;
+            font-size: 11px;
+            color: root.dark ? #A1A1AA : #6B7280;
+        }
+
+        Text {
+            text: root.value-text;
+            font-size: 16px;
+            font-weight: 700;
+            color: root.accent-color;
+        }
+    }
+}
+
+/// P3-1 Install & Trace 独立模态向导组件。
+///
+/// 由协调者挂载在主窗口顶层覆盖层中：
+/// - 工具栏点击「安装并追踪…」时将 `visible-dialog` 设为 `true`；
+/// - 选择安装包并点击「开始安装并追踪」后显示实时进度状态条；
+/// - 追踪结束后展示新增文件/注册表计数、完整性状态与自动关联软件名，并通知主列表刷新「已追踪」角标。
+export component TraceDialog inherits Rectangle {
+    in property <bool> visible-dialog: false;
+    in-out property <string> installer-path: "";
+    in-out property <string> extra-args: "";
+    in-out property <bool> keep-temp-files: false;
+
+    // 0 = Idle（待启动）
+    // 1 = Running（追踪进行中）
+    // 2 = Completed（追踪完成）
+    // 3 = Failed（出错失败）
+    in property <int> phase-code: 0;
+    in property <bool> engine-usn-elevated: false;
+    in property <string> engine-mode-label: "用户态监控降级模式";
+    in property <string> engine-mode-detail: "当前以标准用户权限运行，将自动启用用户态 ReadDirectoryChangesW 实时监控 + 注册表/目录快照对比";
+    in property <string> status-banner-title: "正在追踪安装（请完成安装向导）…";
+    in property <string> status-banner-detail: "混合追踪引擎已采集安装前 NTFS USN 日志游标与注册表快照，正在监控安装进程树及 Global\\_MSIExecute 服务完成…";
+    in property <string> error-message: "";
+
+    in property <string> associated-app-name: "";
+    in property <string> associated-app-id: "";
+    in property <string> installer-sha256: "";
+    in property <string> integrity-label: "";
+    // 0 = Complete, 1 = PartialUnsupported, 2 = Degraded
+    in property <int> integrity-code: 0;
+    in property <string> trace-duration-text: "";
+
+    in property <int> created-files-count: 0;
+    in property <int> reg-changes-count: 0;
+    in property <int> filtered-noise-count: 0;
+
+    in property <[TraceFileRowUi]> file-rows: [];
+    in property <[TraceRegRowUi]> reg-rows: [];
+    in property <[TraceArchiveRowUi]> archive-rows: [];
+    // 0 = 文件变动明细, 1 = 注册表变动明细, 2 = 已关联追踪软件档案
+    in-out property <int> active-tab: 0;
+
+    callback browse-installer-requested();
+    callback start-trace-requested(string, string, bool);
+    callback cancel-wait-requested();
+    callback locate-path-requested(string);
+    callback select-archive-requested(string);
+    callback refresh-archives-requested();
+    callback refresh-apps-requested();
+    callback close-requested();
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    visible: root.visible-dialog;
+    background: #00000080;
+
+    // 拦截背景点击（仅空闲/完成/失败态允许点遮罩关闭，追踪运行期间锁定防误关闭）
+    TouchArea {
+        clicked => {
+            if (root.phase-code != 1) {
+                root.close-requested();
+            }
+        }
+    }
+
+    Rectangle {
+        width: min(860px, parent.width - 48px);
+        height: min(680px, parent.height - 48px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: root.dark ? #3F3F46 : #D1D5DB;
+        background: Palette.background;
+
+        // 吸收弹窗内部点击，防止穿透到背景遮罩
+        TouchArea { }
+
+        VerticalBox {
+            padding: 18px;
+            spacing: 12px;
+
+            // 标题栏
+            HorizontalLayout {
+                spacing: 10px;
+                height: 30px;
+
+                Rectangle {
+                    width: 82px;
+                    height: 22px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 11px;
+                    background: root.dark ? #1E3A8A : #DBEAFE;
+
+                    Text {
+                        text: "安装追踪引擎";
+                        font-size: 11px;
+                        font-weight: 700;
+                        color: root.dark ? #BFDBFE : #1D4ED8;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: "安装并追踪新软件（Install & Trace）";
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: Palette.foreground;
+                    vertical-alignment: center;
+                }
+
+                Button {
+                    text: "关闭";
+                    enabled: root.phase-code != 1;
+                    clicked => {
+                        root.close-requested();
+                    }
+                }
+            }
+
+            // 引擎运行模式指示条（USN 提权模式 vs 用户态降级模式）
+            Rectangle {
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: root.engine-usn-elevated
+                    ? (root.dark ? #14532D : #BBF7D0)
+                    : (root.dark ? #78350F : #FDE68A);
+                background: root.engine-usn-elevated
+                    ? (root.dark ? #052E16 : #F0FDF4)
+                    : (root.dark ? #451A03 : #FFFBEB);
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 8px;
+
+                    Rectangle {
+                        height: 20px;
+                        min-width: 112px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 10px;
+                        background: root.engine-usn-elevated
+                            ? (root.dark ? #166534 : #DCFCE7)
+                            : (root.dark ? #92400E : #FEF3C7);
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+
+                            Text {
+                                text: root.engine-mode-label;
+                                font-size: 11px;
+                                font-weight: 700;
+                                color: root.engine-usn-elevated
+                                    ? (root.dark ? #86EFAC : #15803D)
+                                    : (root.dark ? #FCD34D : #B45309);
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.engine-mode-detail;
+                        font-size: 11px;
+                        overflow: elide;
+                        color: root.dark ? #D4D4D8 : #374151;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // 安装包选择与参数输入卡片
+            Rectangle {
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: root.dark ? #27272A : #E5E7EB;
+                background: root.dark ? #18181B : #F9FAFB;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+
+                    Text {
+                        text: "选择安装包（支持 .exe / .msi）";
+                        font-size: 12px;
+                        font-weight: 700;
+                        color: Palette.foreground;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            placeholder-text: "例如：C:\\Downloads\\MyAppSetup.exe 或 MyApp.msi";
+                            text <=> root.installer-path;
+                            enabled: root.phase-code != 1;
+                        }
+
+                        Button {
+                            text: "浏览…";
+                            enabled: root.phase-code != 1;
+                            clicked => {
+                                root.browse-installer-requested();
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+
+                            Text {
+                                text: "可选附加 / 静默参数（留空则按标准交互安装向导启动）";
+                                font-size: 11px;
+                                color: root.dark ? #A1A1AA : #6B7280;
+                            }
+
+                            LineEdit {
+                                placeholder-text: "例如：/S  或  /VERYSILENT /NORESTART  或  /passive";
+                                text <=> root.extra-args;
+                                enabled: root.phase-code != 1;
+                            }
+                        }
+                    }
+
+                    CheckBox {
+                        text: "保留 %Temp% 临时写入记录（默认仅打标并过滤；取消过滤仍可辨识临时项）";
+                        checked <=> root.keep-temp-files;
+                        enabled: root.phase-code != 1;
+                    }
+                }
+            }
+
+            // 正在追踪状态条（phase == 1）
+            if root.phase-code == 1 : Rectangle {
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: root.dark ? #1D4ED8 : #93C5FD;
+                background: root.dark ? #172554 : #EFF6FF;
+
+                HorizontalLayout {
+                    padding: 12px;
+                    spacing: 12px;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+
+                        Text {
+                            text: root.status-banner-title;
+                            font-size: 13px;
+                            font-weight: 700;
+                            color: root.dark ? #93C5FD : #1D4ED8;
+                        }
+
+                        Text {
+                            text: root.status-banner-detail;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                            color: root.dark ? #BFDBFE : #1E40AF;
+                        }
+                    }
+
+                    Button {
+                        text: "停止等待";
+                        clicked => {
+                            root.cancel-wait-requested();
+                        }
+                    }
+                }
+            }
+
+            // 错误提示条（phase == 3）
+            if root.phase-code == 3 : Rectangle {
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: root.dark ? #991B1B : #FCA5A5;
+                background: root.dark ? #450A0A : #FEF2F2;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 4px;
+
+                    Text {
+                        text: "安装追踪未完成或启动失败";
+                        font-size: 13px;
+                        font-weight: 700;
+                        color: root.dark ? #FCA5A5 : #B91C1C;
+                    }
+
+                    Text {
+                        text: root.error-message;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                        color: root.dark ? #FECACA : #7F1D1D;
+                    }
+                }
+            }
+
+            // 追踪完成摘要与明细标签页（phase == 2）
+            if root.phase-code == 2 : VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 10px;
+
+                // 关联软件与完整性条
+                Rectangle {
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: root.dark ? #27272A : #E5E7EB;
+                    background: root.dark ? #18181B : #FFFFFF;
+
+                    HorizontalLayout {
+                        padding: 10px;
+                        spacing: 10px;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+
+                            Text {
+                                text: "已关联软件：" + root.associated-app-name;
+                                font-size: 13px;
+                                font-weight: 700;
+                                color: Palette.foreground;
+                            }
+
+                            Text {
+                                text: root.associated-app-id
+                                    + (root.installer-sha256 != "" ? ("   |   SHA-256: " + root.installer-sha256) : "");
+                                font-size: 11px;
+                                overflow: elide;
+                                color: root.dark ? #A1A1AA : #6B7280;
+                            }
+                        }
+
+                        // 完整性状态徽章
+                        Rectangle {
+                            height: 24px;
+                            min-width: 96px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 12px;
+                            background: root.integrity-code == 0
+                                ? (root.dark ? #14532D : #DCFCE7)
+                                : (root.integrity-code == 1
+                                    ? (root.dark ? #78350F : #FEF3C7)
+                                    : (root.dark ? #7F1D1D : #FEE2E2));
+
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+
+                                Text {
+                                    text: root.integrity-label;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    color: root.integrity-code == 0
+                                        ? (root.dark ? #86EFAC : #15803D)
+                                        : (root.integrity-code == 1
+                                            ? (root.dark ? #FCD34D : #B45309)
+                                            : (root.dark ? #FCA5A5 : #B91C1C));
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        if root.trace-duration-text != "" : Text {
+                            text: root.trace-duration-text;
+                            font-size: 11px;
+                            color: root.dark ? #A1A1AA : #6B7280;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // 三项摘要指标卡
+                HorizontalLayout {
+                    spacing: 10px;
+
+                    TraceMetricCard {
+                        title: "新建文件与目录";
+                        value-text: root.created-files-count + "";
+                        accent-color: root.dark ? #60A5FA : #2563EB;
+                    }
+
+                    TraceMetricCard {
+                        title: "捕获注册表变更";
+                        value-text: root.reg-changes-count + "";
+                        accent-color: root.dark ? #34D399 : #059669;
+                    }
+
+                    TraceMetricCard {
+                        title: "已过滤系统噪音";
+                        value-text: root.filtered-noise-count + "";
+                        accent-color: root.dark ? #A1A1AA : #6B7280;
+                    }
+                }
+
+                // 标签切换按钮栏
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    Button {
+                        text: "文件变动明细 (" + root.file-rows.length + ")";
+                        primary: root.active-tab == 0;
+                        clicked => {
+                            root.active-tab = 0;
+                        }
+                    }
+
+                    Button {
+                        text: "注册表变动明细 (" + root.reg-rows.length + ")";
+                        primary: root.active-tab == 1;
+                        clicked => {
+                            root.active-tab = 1;
+                        }
+                    }
+
+                    Button {
+                        text: "已追踪档案 (" + root.archive-rows.length + ")";
+                        primary: root.active-tab == 2;
+                        clicked => {
+                            root.active-tab = 2;
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                // 明细列表区域
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: root.dark ? #27272A : #E5E7EB;
+                    background: root.dark ? #141417 : #FFFFFF;
+
+                    ScrollView {
+                        width: 100%;
+                        height: 100%;
+
+                        VerticalLayout {
+                            padding: 8px;
+                            spacing: 4px;
+
+                            if root.active-tab == 0 && root.file-rows.length == 0 : Text {
+                                text: "本次追踪未捕获到通过噪音过滤后的文件新增或修改记录。";
+                                font-size: 12px;
+                                color: root.dark ? #A1A1AA : #6B7280;
+                            }
+
+                            if root.active-tab == 0 : VerticalLayout {
+                                spacing: 4px;
+
+                                for row[idx] in root.file-rows : Rectangle {
+                                    min-height: 38px;
+                                    border-radius: 6px;
+                                    background: mod(idx, 2) == 0
+                                        ? transparent
+                                        : (root.dark ? #FFFFFF08 : #00000005);
+
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        padding-top: 4px;
+                                        padding-bottom: 4px;
+                                        spacing: 8px;
+
+                                        TraceActionChip {
+                                            y: (parent.height - self.height) / 2;
+                                            label: row.action-label;
+                                            action-code: row.action-code;
+                                        }
+
+                                        Text {
+                                            width: 44px;
+                                            text: row.kind-label;
+                                            font-size: 11px;
+                                            color: root.dark ? #A1A1AA : #6B7280;
+                                            vertical-alignment: center;
+                                        }
+
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: row.path;
+                                            font-size: 12px;
+                                            overflow: elide;
+                                            color: Palette.foreground;
+                                            vertical-alignment: center;
+                                        }
+
+                                        if row.is-temp : Text {
+                                            text: "[临时]";
+                                            font-size: 11px;
+                                            color: root.dark ? #FCD34D : #B45309;
+                                            vertical-alignment: center;
+                                        }
+
+                                        Text {
+                                            width: 72px;
+                                            text: row.size-text;
+                                            font-size: 11px;
+                                            horizontal-alignment: right;
+                                            color: root.dark ? #A1A1AA : #6B7280;
+                                            vertical-alignment: center;
+                                        }
+
+                                        Button {
+                                            text: "定位";
+                                            clicked => {
+                                                root.locate-path-requested(row.path);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.active-tab == 1 && root.reg-rows.length == 0 : Text {
+                                text: "本次追踪未捕获到注册表变更。";
+                                font-size: 12px;
+                                color: root.dark ? #A1A1AA : #6B7280;
+                            }
+
+                            if root.active-tab == 1 : VerticalLayout {
+                                spacing: 4px;
+
+                                for rrow[idx] in root.reg-rows : Rectangle {
+                                    min-height: 38px;
+                                    border-radius: 6px;
+                                    background: mod(idx, 2) == 0
+                                        ? transparent
+                                        : (root.dark ? #FFFFFF08 : #00000005);
+
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        padding-top: 4px;
+                                        padding-bottom: 4px;
+                                        spacing: 8px;
+
+                                        TraceActionChip {
+                                            y: (parent.height - self.height) / 2;
+                                            label: rrow.action-label;
+                                            action-code: rrow.action-code;
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 1px;
+
+                                            Text {
+                                                text: rrow.full-path;
+                                                font-size: 12px;
+                                                overflow: elide;
+                                                color: Palette.foreground;
+                                            }
+
+                                            if rrow.value-name != "" : Text {
+                                                text: "值名：" + rrow.value-name;
+                                                font-size: 11px;
+                                                overflow: elide;
+                                                color: root.dark ? #A1A1AA : #6B7280;
+                                            }
+                                        }
+
+                                        if rrow.is-hotspot : Text {
+                                            text: "[热点子树]";
+                                            font-size: 11px;
+                                            color: root.dark ? #93C5FD : #1D4ED8;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.active-tab == 2 && root.archive-rows.length == 0 : Text {
+                                text: "traces/ 目录下暂无历史追踪档案，完成一次安装追踪后将自动显示已关联软件列表。";
+                                font-size: 12px;
+                                color: root.dark ? #A1A1AA : #6B7280;
+                            }
+
+                            if root.active-tab == 2 : VerticalLayout {
+                                spacing: 4px;
+
+                                for arow[idx] in root.archive-rows : Rectangle {
+                                    min-height: 44px;
+                                    border-radius: 6px;
+                                    background: mod(idx, 2) == 0
+                                        ? transparent
+                                        : (root.dark ? #FFFFFF08 : #00000005);
+
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        padding-top: 6px;
+                                        padding-bottom: 6px;
+                                        spacing: 8px;
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 2px;
+
+                                            Text {
+                                                text: arow.app-name
+                                                    + (arow.version != "" ? ("  v" + arow.version) : "");
+                                                font-size: 12px;
+                                                font-weight: 700;
+                                                overflow: elide;
+                                                color: Palette.foreground;
+                                            }
+
+                                            Text {
+                                                text: arow.changes-summary
+                                                    + "  |  " + arow.integrity-label
+                                                    + "  |  " + arow.finished-at;
+                                                font-size: 11px;
+                                                overflow: elide;
+                                                color: root.dark ? #A1A1AA : #6B7280;
+                                            }
+                                        }
+
+                                        Button {
+                                            text: "查看明细";
+                                            clicked => {
+                                                root.select-archive-requested(arow.trace-id);
+                                                root.active-tab = 0;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 待启动说明与已追踪软件档案列表（phase == 0）
+            if root.phase-code == 0 : VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 8px;
+
+                Rectangle {
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: root.dark ? #27272A : #E5E7EB;
+                    background: root.dark ? #141417 : #FFFFFF;
+
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 6px;
+
+                        Text {
+                            text: "工作原理与零误删保障";
+                            font-size: 12.5px;
+                            font-weight: 700;
+                            color: Palette.foreground;
+                        }
+
+                        Text {
+                            text: "1. 提权/Worker 模式读取全部 NTFS 固定卷 USN 游标，标准用户自动降级为 ReadDirectoryChangesW 实时监控 + 注册表/目录快照；\n"
+                                + "2. 通过 Windows Job Object 启动安装器并等待进程树归零及 Global\\_MSIExecute 空闲（绝不强杀子进程）；\n"
+                                + "3. 卸载该软件时追踪日志将以最高优先级证据并入残留扫描，并始终受 P1-4 核心白名单与个人数据防误删规则约束。";
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                            color: root.dark ? #D4D4D8 : #4B5563;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: root.dark ? #27272A : #E5E7EB;
+                    background: root.dark ? #141417 : #FFFFFF;
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 6px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "已关联追踪软件档案 (" + root.archive-rows.length + ")";
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: Palette.foreground;
+                                vertical-alignment: center;
+                            }
+
+                            Button {
+                                text: "刷新列表";
+                                clicked => {
+                                    root.refresh-archives-requested();
+                                }
+                            }
+                        }
+
+                        ScrollView {
+                            vertical-stretch: 1;
+
+                            VerticalLayout {
+                                spacing: 4px;
+
+                                if root.archive-rows.length == 0 : Text {
+                                    text: "尚未持久化任何安装追踪档案，选择安装包并开始追踪即可记录并自动关联已安装软件。";
+                                    font-size: 11.5px;
+                                    color: root.dark ? #A1A1AA : #6B7280;
+                                }
+
+                                for arow[idx] in root.archive-rows : Rectangle {
+                                    min-height: 40px;
+                                    border-radius: 6px;
+                                    background: mod(idx, 2) == 0
+                                        ? transparent
+                                        : (root.dark ? #FFFFFF08 : #00000005);
+
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        padding-top: 4px;
+                                        padding-bottom: 4px;
+                                        spacing: 8px;
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 1px;
+
+                                            Text {
+                                                text: arow.app-name
+                                                    + (arow.version != "" ? ("  v" + arow.version) : "");
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                overflow: elide;
+                                                color: Palette.foreground;
+                                            }
+
+                                            Text {
+                                                text: arow.changes-summary
+                                                    + "  |  " + arow.integrity-label
+                                                    + "  |  " + arow.finished-at;
+                                                font-size: 11px;
+                                                overflow: elide;
+                                                color: root.dark ? #A1A1AA : #6B7280;
+                                            }
+                                        }
+
+                                        Button {
+                                            text: "查看明细";
+                                            clicked => {
+                                                root.select-archive-requested(arow.trace-id);
+                                                root.active-tab = 0;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 底部按钮栏
+            HorizontalLayout {
+                spacing: 8px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: "完成后追踪档案将持久化至数据目录 traces/，主列表将标注「已追踪」徽章";
+                    font-size: 11px;
+                    color: root.dark ? #A1A1AA : #6B7280;
+                    vertical-alignment: center;
+                }
+
+                if root.phase-code == 2 : Button {
+                    text: "刷新软件列表并关闭";
+                    primary: true;
+                    clicked => {
+                        root.refresh-apps-requested();
+                        root.close-requested();
+                    }
+                }
+
+                Button {
+                    text: root.phase-code == 1 ? "追踪进行中…" : "开始安装并追踪";
+                    primary: root.phase-code != 2;
+                    enabled: root.installer-path != "" && root.phase-code != 1;
+                    clicked => {
+                        root.start-trace-requested(
+                            root.installer-path,
+                            root.extra-args,
+                            root.keep-temp-files
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

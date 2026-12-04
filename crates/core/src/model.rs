@@ -63,6 +63,8 @@ bitflags! {
         const BROKEN_UNINSTALLER = 1 << 6;
         /// 注册表中 `DisplayName` 缺失或为空。
         const NO_DISPLAY_NAME = 1 << 7;
+        /// 软件已关联 Install & Trace 安装追踪日志。
+        const TRACED_INSTALL = 1 << 8;
     }
 }
 
@@ -214,6 +216,9 @@ pub struct InstalledApp {
     pub last_used_date: String,
     /// 最近使用时间（Unix 秒时间戳，供「半年未用」筛选）。
     pub last_used_timestamp: Option<u64>,
+    /// 若存在 Install & Trace 安装追踪归档，记录对应的追踪 ID（未追踪时为空）。
+    #[serde(default)]
+    pub trace_id: String,
 }
 
 impl InstalledApp {
@@ -229,6 +234,24 @@ impl InstalledApp {
     /// 判断是否提供了任意卸载命令（`UninstallString` 或 `QuietUninstallString`）。
     pub fn has_uninstall_command(&self) -> bool {
         !self.uninstall_string.trim().is_empty() || !self.quiet_uninstall_string.trim().is_empty()
+    }
+
+    /// 查询该软件是否已被 Install & Trace 安装追踪记录标记（供「已追踪」角标与筛选胶囊使用）。
+    pub fn is_traced(&self) -> bool {
+        self.flags.contains(AppFlags::TRACED_INSTALL) || !self.trace_id.trim().is_empty()
+    }
+
+    /// 标记或清除该软件的「已追踪」状态，并可选关联追踪记录 ID。
+    pub fn set_traced(&mut self, traced: bool, trace_id: Option<&str>) {
+        if traced {
+            self.flags.insert(AppFlags::TRACED_INSTALL);
+            if let Some(tid) = trace_id.map(str::trim).filter(|s| !s.is_empty()) {
+                self.trace_id = tid.to_owned();
+            }
+        } else {
+            self.flags.remove(AppFlags::TRACED_INSTALL);
+            self.trace_id.clear();
+        }
     }
 
     /// 判定当前条目的所属分类。
@@ -720,6 +743,13 @@ pub enum Evidence {
         /// 命中的可执行文件路径。
         exe_path: String,
     },
+    /// 安装追踪日志（Install & Trace）记录到该资源在安装期间被新建。
+    TracedInstall {
+        /// 追踪记录 ID（通常为关联软件注册表路径或安全化追踪标识）。
+        trace_id: String,
+        /// 追踪记录简要说明（例如 `"安装追踪新建文件"`）。
+        summary: String,
+    },
 }
 
 impl Evidence {
@@ -830,6 +860,13 @@ impl Evidence {
             }
             Evidence::MuiOrCompatReferencesInstallDir { source, exe_path } => {
                 format!("{source} 缓存记录了程序可执行文件 \"{exe_path}\"")
+            }
+            Evidence::TracedInstall { trace_id, summary } => {
+                if summary.trim().is_empty() {
+                    format!("安装追踪日志 ({trace_id}) 记录为安装期新建")
+                } else {
+                    format!("安装追踪日志 ({trace_id})：{summary}")
+                }
             }
         }
     }
@@ -1103,5 +1140,22 @@ mod tests {
                 .description()
                 .contains("Uninstall")
         );
+
+        let traced_ev = Evidence::TracedInstall {
+            trace_id: "tr_demo_1".to_owned(),
+            summary: "2026-12-04T05:00:00Z 安装期新建文件".to_owned(),
+        };
+        assert!(traced_ev.description().contains("tr_demo_1"));
+        assert!(traced_ev.description().contains("安装期新建文件"));
+
+        let mut app = base_app();
+        assert!(!app.is_traced());
+        app.set_traced(true, Some("tr_demo_1"));
+        assert!(app.is_traced());
+        assert!(app.flags.contains(AppFlags::TRACED_INSTALL));
+        assert_eq!(app.trace_id, "tr_demo_1");
+        app.set_traced(false, None);
+        assert!(!app.is_traced());
+        assert!(app.trace_id.is_empty());
     }
 }
