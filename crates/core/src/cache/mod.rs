@@ -24,6 +24,8 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::core::{HSTRING, PWSTR};
 
+use crate::model::SignatureStatus;
+
 /// 便携模式标记文件名（与主程序位于同一目录）。
 pub const PORTABLE_FLAG_FILE: &str = "portable.flag";
 
@@ -36,11 +38,17 @@ pub const ICON_CACHE_HEADER: [u8; 6] = *b"FUIC\x01\x00";
 /// 目录体积缓存文件魔数与版本号头（`FUDS` + 主版本 1 + 次版本 0）。
 pub const DIR_SIZE_CACHE_HEADER: [u8; 6] = *b"FUDS\x01\x00";
 
+/// 数字签名校验缓存文件魔数与版本号头（`FUSG` + 主版本 1 + 次版本 0）。
+pub const SIGNATURE_CACHE_HEADER: [u8; 6] = *b"FUSG\x01\x00";
+
 /// 图标缓存文件默认文件名。
 pub const ICON_CACHE_FILE_NAME: &str = "icons.bin";
 
 /// 目录体积缓存文件默认文件名。
 pub const DIR_SIZE_CACHE_FILE_NAME: &str = "dir_sizes.bin";
+
+/// 数字签名缓存文件默认文件名。
+pub const SIGNATURE_CACHE_FILE_NAME: &str = "signatures.bin";
 
 /// 允许读取的单个缓存文件体积上限（64 MiB），防止异常文件导致内存暴涨。
 const MAX_CACHE_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -185,6 +193,11 @@ pub fn default_icon_cache_path() -> PathBuf {
 /// 返回默认目录体积缓存文件路径（`<cache_dir>\dir_sizes.bin`）。
 pub fn default_dir_size_cache_path() -> PathBuf {
     cache_dir().join(DIR_SIZE_CACHE_FILE_NAME)
+}
+
+/// 返回默认数字签名校验缓存文件路径（`<cache_dir>\signatures.bin`）。
+pub fn default_signature_cache_path() -> PathBuf {
+    cache_dir().join(SIGNATURE_CACHE_FILE_NAME)
 }
 
 fn resolve_local_app_data_dir() -> PathBuf {
@@ -375,6 +388,42 @@ pub fn icon_cache_key_for_file(path: &Path, index: i32, target_size: u32) -> Opt
         mtime_nanos,
         meta.len(),
     ))
+}
+
+/// 读取文件当前的修改时间与文件大小，计算签名缓存键；若文件不存在或不可访问则返回 `None`。
+pub fn signature_cache_key_for_file(path: &Path) -> Option<u64> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let (mtime_secs, mtime_nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    Some(compute_signature_cache_key(
+        path,
+        mtime_secs,
+        mtime_nanos,
+        meta.len(),
+    ))
+}
+
+/// 根据文件路径、修改时间与文件大小计算稳定的 64 位签名缓存键。
+pub fn compute_signature_cache_key(
+    path: &Path,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    file_size: u64,
+) -> u64 {
+    let norm = normalize_cache_path_key(path);
+    let mut hasher = StableHasher64::new();
+    hasher.write_len_prefixed(norm.as_bytes());
+    hasher.write_u64(mtime_secs);
+    hasher.write_u32(mtime_nanos);
+    hasher.write_u64(file_size);
+    hasher.finish()
 }
 
 /// 查询目录的 Windows `ftLastWriteTime`（合并为 64 位整数），若路径不存在或非目录则返回 `None`。
@@ -608,6 +657,117 @@ impl DirSizeCache {
     }
 
     /// 返回自上次加载或保存以来是否有新写入。
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+}
+
+/// 单条数字签名校验缓存值。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedSignature {
+    /// 校验结果状态（`Valid` / `Unsigned` / `Invalid` / `Unknown`）。
+    pub status: SignatureStatus,
+    /// 可选签署者显示名称。
+    pub signer: Option<String>,
+}
+
+/// 数字签名校验磁盘缓存（键值映射：`64 位稳定哈希 -> CachedSignature`）。
+#[derive(Debug, Clone, Default)]
+pub struct SignatureCache {
+    entries: HashMap<u64, CachedSignature>,
+    dirty: bool,
+}
+
+impl SignatureCache {
+    /// 创建一个空的数字签名缓存实例。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 从指定路径严格加载数字签名缓存（校验魔数与版本号）。
+    pub fn try_load(path: &Path) -> Result<Self, CacheError> {
+        let bytes = read_bounded_cache_file(path)?;
+        let payload = verify_header(&bytes, &SIGNATURE_CACHE_HEADER)?;
+        let entries: HashMap<u64, CachedSignature> =
+            postcard::from_bytes(payload).map_err(|e| CacheError::Decode(e.to_string()))?;
+        Ok(Self {
+            entries,
+            dirty: false,
+        })
+    }
+
+    /// 从指定路径加载数字签名缓存；若缺失或版本不兼容则返回空缓存。
+    pub fn load(path: &Path) -> Self {
+        Self::try_load(path).unwrap_or_default()
+    }
+
+    /// 从默认路径 `<cache_dir>\signatures.bin` 加载数字签名缓存。
+    pub fn load_default() -> Self {
+        Self::load(&default_signature_cache_path())
+    }
+
+    /// 将当前缓存原子写入指定路径。
+    pub fn save(&self, path: &Path) -> Result<(), CacheError> {
+        let payload =
+            postcard::to_stdvec(&self.entries).map_err(|e| CacheError::Encode(e.to_string()))?;
+        write_atomic_cache_file(path, &SIGNATURE_CACHE_HEADER, &payload)
+    }
+
+    /// 仅当缓存发生变更时原子落盘，并返回是否执行了写入。
+    pub fn save_if_dirty(&mut self, path: &Path) -> Result<bool, CacheError> {
+        if !self.dirty {
+            return Ok(false);
+        }
+        self.save(path)?;
+        self.dirty = false;
+        Ok(true)
+    }
+
+    /// 按 64 位缓存键查询签名校验结果。
+    pub fn get(&self, key: u64) -> Option<&CachedSignature> {
+        self.entries.get(&key)
+    }
+
+    /// 按文件路径当前的 `(mtime, size)` 查询缓存。
+    pub fn get_for_path(&self, path: &Path) -> Option<&CachedSignature> {
+        let key = signature_cache_key_for_file(path)?;
+        self.get(key)
+    }
+
+    /// 按 64 位缓存键写入或更新签名结果。
+    pub fn insert(&mut self, key: u64, status: SignatureStatus, signer: Option<String>) {
+        if status == SignatureStatus::Unknown {
+            return;
+        }
+        self.entries.insert(key, CachedSignature { status, signer });
+        self.dirty = true;
+    }
+
+    /// 按文件路径当前的 `(mtime, size)` 计算键并写入缓存。
+    pub fn insert_for_path(
+        &mut self,
+        path: &Path,
+        status: SignatureStatus,
+        signer: Option<String>,
+    ) -> bool {
+        let Some(key) = signature_cache_key_for_file(path) else {
+            return false;
+        };
+        self.insert(key, status, signer);
+        true
+    }
+
+    /// 返回缓存条目数。
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// 判断缓存是否为空。
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// 返回是否有未落盘写入。
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }

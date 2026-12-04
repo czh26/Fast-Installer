@@ -7,7 +7,8 @@
 //! - 基于 `GetIconInfo` + `GetDIBits`（top-down 32bpp `BI_RGB`）转换为 RGBA8，并兼容传统无 Alpha 通道位图（结合 `hbmMask` 计算透明度）。
 
 use std::ffi::c_void;
-use std::fs;
+use std::fs::{self, File};
+use std::io::BufReader;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -176,12 +177,24 @@ fn is_plausible_icon_path(p: &str) -> bool {
 }
 
 /// 将相对或系统文件名（如 `shell32.dll` / `notepad.exe`）或绝对路径解析为真实存在的本地文件路径。
+///
+/// 对于 UWP / MSIX 应用清单中的未缩放 `.png` Logo 路径（例如 `Assets\StoreLogo.png`），
+/// 若原文件名不存在，会自动通过 [`resolve_msix_logo_path`] 回退查找同目录下的 `.scale-*` / `.targetsize-*` 变体。
 pub fn resolve_icon_file_path(path: &Path) -> Option<PathBuf> {
     if path.as_os_str().is_empty() {
         return None;
     }
     if path.is_file() {
         return Some(path.to_path_buf());
+    }
+
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+        && let Some(resolved_png) = resolve_msix_logo_path(path)
+    {
+        return Some(resolved_png);
     }
 
     // 仅当路径不包含目录分隔符（纯文件名）时尝试 SearchPathW 在系统目录与 PATH 中定位。
@@ -453,10 +466,101 @@ impl Drop for ScreenDc {
     }
 }
 
+/// 解析 UWP / MSIX 应用的 MRT 资源 Logo 路径（自动匹配 `.scale-*` / `.targetsize-*` 变体）。
+pub fn resolve_msix_logo_path(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+    let parent = path.parent()?;
+    if !parent.is_dir() {
+        return None;
+    }
+    let stem = path.file_stem()?.to_str()?.to_ascii_lowercase();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    if stem.is_empty() {
+        return None;
+    }
+
+    let entries = fs::read_dir(parent).ok()?;
+    let prefix = format!("{stem}.");
+    let suffix = format!(".{ext}");
+    let mut best: Option<(i32, PathBuf)> = None;
+
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let candidate = entry.path();
+        let Some(name_str) = candidate.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name_str.to_ascii_lowercase();
+        if !lower.starts_with(&prefix) || !lower.ends_with(&suffix) {
+            continue;
+        }
+        let score = score_msix_logo_variant(&lower);
+        if best.as_ref().is_none_or(|(best_s, _)| score > *best_s) {
+            best = Some((score, candidate));
+        }
+    }
+
+    best.map(|(_, p)| p)
+}
+
+fn score_msix_logo_variant(name_lc: &str) -> i32 {
+    let mut score = 0i32;
+    if name_lc.contains("contrast-black") || name_lc.contains("contrast-white") {
+        score -= 500;
+    }
+    if name_lc.contains("theme-dark") {
+        score -= 80;
+    }
+    if name_lc.contains("altform-unplated") {
+        score += 40;
+    } else if name_lc.contains("altform-lightunplated") {
+        score -= 20;
+    }
+
+    // 优先选择清晰度适中的尺寸（48 / 32 / 64 / scale-200 / scale-150 / scale-125 / scale-100）
+    if name_lc.contains("targetsize-48") {
+        score += 220;
+    } else if name_lc.contains("targetsize-32") {
+        score += 210;
+    } else if name_lc.contains("targetsize-64") {
+        score += 200;
+    } else if name_lc.contains("targetsize-24") {
+        score += 180;
+    } else if name_lc.contains("targetsize-96") || name_lc.contains("targetsize-256") {
+        score += 160;
+    } else if name_lc.contains("scale-200") {
+        score += 150;
+    } else if name_lc.contains("scale-150") {
+        score += 140;
+    } else if name_lc.contains("scale-125") {
+        score += 130;
+    } else if name_lc.contains("scale-100") {
+        score += 120;
+    } else if name_lc.contains("scale-400") {
+        score += 110;
+    }
+
+    score
+}
+
 /// 从指定 [`IconSource`] 提取目标像素尺寸（如 `32` 或 `48`）的 RGBA8 图标像素。
 ///
-/// 优先对 `.ico` 使用 `LoadImageW`，对 `.exe`/`.dll` 等使用 `PrivateExtractIconsW`，
-/// 失败或超长路径时回退 `ExtractIconExW` 与 `SHGetFileInfoW`。
+/// 支持：
+/// - `.png` 图片图标（UWP / MSIX `Package::Logo`）：直接通过 `png` 解码并双线性缩放到目标尺寸；
+/// - `.ico` 图标文件（`LoadImageW`）；
+/// - `.exe` / `.dll` 等 PE 资源（`PrivateExtractIconsW` / `ExtractIconExW` / `SHGetFileInfoW`）。
+///
 /// 提取出的 `HICON` 通过 `GetIconInfo` + `GetDIBits`（32bpp `BI_RGB` top-down DIB）转为 RGBA8，
 /// 并针对无 Alpha 通道的传统位图结合 `hbmMask` 恢复透明度。
 pub fn extract_icon_rgba(source: &IconSource, target_size: u32) -> Result<IconPixels, EnrichError> {
@@ -467,12 +571,109 @@ pub fn extract_icon_rgba(source: &IconSource, target_size: u32) -> Result<IconPi
     let resolved_path = resolve_icon_file_path(&source.path)
         .ok_or_else(|| EnrichError::SourceNotFound(source.path.display().to_string()))?;
 
+    let is_png = resolved_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    if is_png {
+        let pixels = decode_png_to_rgba(&resolved_path)?;
+        if pixels.width == target_size && pixels.height == target_size {
+            return Ok(pixels);
+        }
+        return Ok(resize_rgba_bilinear(&pixels, target_size, target_size));
+    }
+
     let icon = extract_hicon(&resolved_path, source.index, target_size)?;
     let pixels = decode_hicon_to_rgba(&icon)?;
     if pixels.width == target_size && pixels.height == target_size {
         return Ok(pixels);
     }
     Ok(resize_rgba_bilinear(&pixels, target_size, target_size))
+}
+
+fn decode_png_to_rgba(path: &Path) -> Result<IconPixels, EnrichError> {
+    let file = File::open(path).map_err(|e| EnrichError::IconExtractFailed {
+        path: path.display().to_string(),
+        index: 0,
+        reason: e.to_string(),
+    })?;
+    let mut decoder = png::Decoder::new(BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| EnrichError::IconBitmapDecode(format!("读取 PNG 头部失败：{e}")))?;
+
+    let buf_len = reader
+        .output_buffer_size()
+        .ok_or_else(|| EnrichError::IconBitmapDecode("PNG 图像输出缓冲区过大".into()))?;
+    if buf_len > 32 * 1024 * 1024 {
+        return Err(EnrichError::IconBitmapDecode(
+            "PNG 图像尺寸超出安全上限".into(),
+        ));
+    }
+    let mut raw = vec![0u8; buf_len];
+    let info = reader
+        .next_frame(&mut raw)
+        .map_err(|e| EnrichError::IconBitmapDecode(format!("解码 PNG 帧数据失败：{e}")))?;
+    if info.width == 0 || info.height == 0 || info.width > 4096 || info.height > 4096 {
+        return Err(EnrichError::IconBitmapDecode(format!(
+            "非法 PNG 尺寸：{}x{}",
+            info.width, info.height
+        )));
+    }
+    let data = &raw[..info.buffer_size()];
+    let pixel_count = (info.width as usize)
+        .checked_mul(info.height as usize)
+        .ok_or_else(|| EnrichError::IconBitmapDecode("PNG 像素总数溢出".into()))?;
+    let mut rgba = Vec::with_capacity(pixel_count * 4);
+
+    match info.color_type {
+        png::ColorType::Rgba => {
+            if data.len() < pixel_count * 4 {
+                return Err(EnrichError::IconBitmapDecode("PNG RGBA 数据不完整".into()));
+            }
+            rgba.extend_from_slice(&data[..pixel_count * 4]);
+        }
+        png::ColorType::Rgb => {
+            if data.len() < pixel_count * 3 {
+                return Err(EnrichError::IconBitmapDecode("PNG RGB 数据不完整".into()));
+            }
+            for px in data[..pixel_count * 3].as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            if data.len() < pixel_count * 2 {
+                return Err(EnrichError::IconBitmapDecode(
+                    "PNG GrayscaleAlpha 数据不完整".into(),
+                ));
+            }
+            for px in data[..pixel_count * 2].as_chunks::<2>().0 {
+                rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            if data.len() < pixel_count {
+                return Err(EnrichError::IconBitmapDecode(
+                    "PNG Grayscale 数据不完整".into(),
+                ));
+            }
+            for &g in &data[..pixel_count] {
+                rgba.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        other => {
+            return Err(EnrichError::IconBitmapDecode(format!(
+                "不支持的 PNG 颜色类型：{other:?}"
+            )));
+        }
+    }
+
+    Ok(IconPixels {
+        width: info.width,
+        height: info.height,
+        rgba,
+    })
 }
 
 fn extract_hicon(path: &Path, index: i32, target_size: u32) -> Result<OwnedIcon, EnrichError> {
@@ -1155,5 +1356,53 @@ mod tests {
             first_extract_elapsed,
             cache_load_elapsed
         );
+    }
+
+    #[test]
+    fn resolve_msix_mrt_logo_and_decode_png_rgba() {
+        let root = TempDirGuard::new("png_mrt");
+        let assets = root.path.join("Assets");
+        fs::create_dir_all(&assets).unwrap();
+
+        // 构造一个 2x2 RGBA PNG 文件到 StoreLogo.scale-100.png
+        let scaled_png = assets.join("StoreLogo.scale-100.png");
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_image_data(&[
+                    255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 128,
+                ])
+                .unwrap();
+        }
+        fs::write(&scaled_png, &png_bytes).unwrap();
+
+        // 也放一个 contrast-white 干扰文件，确保偏好常规 scale-100
+        fs::write(
+            assets.join("StoreLogo.scale-200_contrast-white.png"),
+            &png_bytes,
+        )
+        .unwrap();
+
+        let manifest_logo = assets.join("StoreLogo.png");
+        let resolved = resolve_msix_logo_path(&manifest_logo).expect("应解析到 scale-100 变体");
+        assert_eq!(resolved, scaled_png);
+
+        // 通过 extract_icon_rgba 直接从虚拟基础路径解析并缩放到 32x32 RGBA
+        let px = extract_icon_rgba(
+            &IconSource {
+                path: manifest_logo,
+                index: 0,
+            },
+            32,
+        )
+        .expect("PNG 图标提取应当成功");
+        assert_eq!(px.width, 32);
+        assert_eq!(px.height, 32);
+        assert!(px.has_non_zero_pixel());
+        assert!(px.has_visible_alpha());
     }
 }

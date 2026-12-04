@@ -12,7 +12,7 @@ use enrich_worker::{
     EnrichScheduler, format_dir_size_bytes, icon_pixels_to_slint_image,
 };
 use uninstaller_core::cache::IconPixels;
-use uninstaller_core::model::InstalledApp;
+use uninstaller_core::model::{InstalledApp, SignatureStatus};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -58,6 +58,9 @@ fn enrich_scheduler_warms_up_cache_on_second_run_and_formats_progress() {
     fs::create_dir_all(&dir_b).unwrap();
     fs::write(dir_a.join("a.bin"), vec![1u8; 2048]).unwrap();
     fs::write(dir_b.join("b.bin"), vec![2u8; 4096]).unwrap();
+    if let Ok(cur_exe) = std::env::current_exe() {
+        let _ = fs::copy(cur_exe, dir_a.join("app_a.exe"));
+    }
 
     let apps = vec![
         InstalledApp {
@@ -70,7 +73,7 @@ fn enrich_scheduler_warms_up_cache_on_second_run_and_formats_progress() {
         InstalledApp {
             key_name: "AppB".into(),
             name: "AppB".into(),
-            display_icon: r"%SystemRoot%\System32\cmd.exe,0".into(),
+            display_icon: r"%SystemRoot%\System32\notepad.exe,0".into(),
             install_location: dir_b.display().to_string(),
             ..Default::default()
         },
@@ -79,8 +82,13 @@ fn enrich_scheduler_warms_up_cache_on_second_run_and_formats_progress() {
     let cfg = EnrichConfig {
         icon_cache_path: root.path.join("cache").join("icons.bin"),
         dir_size_cache_path: root.path.join("cache").join("dir_sizes.bin"),
+        signature_cache_path: root.path.join("cache").join("signatures.bin"),
+        winget_cache_path: root.path.join("cache").join("winget_index.bin"),
         icon_size: 32,
         batch_size: 16,
+        enable_last_used: false,
+        enable_wintrust: true,
+        enable_winget: false,
     };
     let scheduler = EnrichScheduler::with_config(cfg);
 
@@ -108,6 +116,8 @@ fn enrich_scheduler_warms_up_cache_on_second_run_and_formats_progress() {
     let mut got_size_b = None;
     let mut got_icon_a = false;
     let mut got_icon_b = false;
+    let mut got_sig_a = None;
+    let mut got_sig_b = None;
     for b in &first_batches {
         assert_eq!(b.generation, gen1);
         for u in &b.updates {
@@ -118,6 +128,9 @@ fn enrich_scheduler_warms_up_cache_on_second_run_and_formats_progress() {
                 if let Some(sz) = u.dir_size_bytes {
                     got_size_a = Some(sz);
                 }
+                if let Some((status, _)) = &u.signature {
+                    got_sig_a = Some(*status);
+                }
             } else if u.app_id == 1 {
                 if u.icon.is_some() {
                     got_icon_b = true;
@@ -125,14 +138,19 @@ fn enrich_scheduler_warms_up_cache_on_second_run_and_formats_progress() {
                 if let Some(sz) = u.dir_size_bytes {
                     got_size_b = Some(sz);
                 }
+                if let Some((status, _)) = &u.signature {
+                    got_sig_b = Some(*status);
+                }
             }
         }
     }
     assert!(got_icon_a && got_icon_b);
-    assert_eq!(got_size_a, Some(2048));
+    assert!(got_size_a.is_some_and(|s| s >= 2048));
     assert_eq!(got_size_b, Some(4096));
+    assert_eq!(got_sig_a, Some(SignatureStatus::Unsigned));
+    assert_eq!(got_sig_b, Some(SignatureStatus::Valid));
 
-    // 第二次运行：全部图标与目录体积均从缓存命中
+    // 第二次运行：全部图标、目录体积与数字签名均从缓存命中
     let (tx2, rx2) = mpsc::channel();
     let tx2 = Arc::new(Mutex::new(tx2));
     let gen2 = scheduler.start(apps, vec![0, 1], move |batch| {
@@ -155,6 +173,13 @@ fn enrich_scheduler_warms_up_cache_on_second_run_and_formats_progress() {
         .filter(|u| u.icon_from_cache && u.size_from_cache)
         .collect();
     assert_eq!(cache_hits.len(), 2, "二次启动应当全部命中图标与目录缓存");
+    assert!(
+        second_batches
+            .iter()
+            .flat_map(|b| b.updates.iter())
+            .any(|u| u.app_id == 1 && matches!(u.signature, Some((SignatureStatus::Valid, _)))),
+        "二次启动应从签名缓存命中 notepad.exe 的有效签名"
+    );
 }
 
 #[test]
@@ -166,6 +191,7 @@ fn progress_status_and_size_formatting() {
         sizes_done: 3,
         sizes_total: 12,
         finished: false,
+        ..Default::default()
     };
     assert_eq!(
         p_active.size_status_text().as_deref(),

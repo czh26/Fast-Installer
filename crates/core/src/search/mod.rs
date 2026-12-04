@@ -122,6 +122,10 @@ struct SearchEntry {
     key_lower: String,
     key_utf32: Utf32String,
     key_masks: FieldMasks,
+
+    pkg_lower: String,
+    pkg_utf32: Utf32String,
+    pkg_masks: FieldMasks,
 }
 
 impl SearchEntry {
@@ -160,6 +164,11 @@ impl SearchEntry {
         let key_utf32 = Utf32String::from(key_trimmed);
         let key_masks = build_field_masks(key_trimmed);
 
+        let pkg_trimmed = app.package_id.trim();
+        let pkg_lower = pkg_trimmed.to_lowercase();
+        let pkg_utf32 = Utf32String::from(pkg_trimmed);
+        let pkg_masks = build_field_masks(pkg_trimmed);
+
         Self {
             name_lower,
             name_compact,
@@ -180,6 +189,9 @@ impl SearchEntry {
             key_lower,
             key_utf32,
             key_masks,
+            pkg_lower,
+            pkg_utf32,
+            pkg_masks,
         }
     }
 }
@@ -673,32 +685,37 @@ fn score_exe_or_key(
         best = Some(best.map_or(s, |prev| prev.max(s)));
     }
 
-    if !entry.key_lower.is_empty()
-        && (ctx.has_non_ascii || entry.key_masks.maybe_letters_match(ctx.alnum_mask))
-    {
-        let s = if entry.key_lower == ctx.lower {
-            Some(SCORE_EXE_OR_KEY_MATCH + 55_000)
-        } else if entry.key_lower.starts_with(&ctx.lower) {
-            Some(
-                SCORE_EXE_OR_KEY_MATCH
-                    + 35_000
-                    + coverage_bonus(ctx.lower.len(), entry.key_lower.len(), 10_000),
-            )
-        } else if entry.key_lower.contains(&ctx.lower) {
-            Some(
-                SCORE_EXE_OR_KEY_MATCH
-                    + 18_000
-                    + coverage_bonus(ctx.lower.len(), entry.key_lower.len(), 8_000),
-            )
-        } else if (!ctx.has_non_ascii || entry.key_masks.has_non_ascii)
-            && let Some(raw_score) = ctx.fuzzy_atom.score(entry.key_utf32.slice(..), matcher)
+    for (field_lower, field_utf32, field_masks) in [
+        (&entry.key_lower, &entry.key_utf32, entry.key_masks),
+        (&entry.pkg_lower, &entry.pkg_utf32, entry.pkg_masks),
+    ] {
+        if !field_lower.is_empty()
+            && (ctx.has_non_ascii || field_masks.maybe_letters_match(ctx.alnum_mask))
         {
-            Some(SCORE_EXE_OR_KEY_MATCH + (u32::from(raw_score) * 10).min(17_999))
-        } else {
-            None
-        };
-        if let Some(score) = s {
-            best = Some(best.map_or(score, |prev| prev.max(score)));
+            let s = if field_lower == &ctx.lower {
+                Some(SCORE_EXE_OR_KEY_MATCH + 55_000)
+            } else if field_lower.starts_with(&ctx.lower) {
+                Some(
+                    SCORE_EXE_OR_KEY_MATCH
+                        + 35_000
+                        + coverage_bonus(ctx.lower.len(), field_lower.len(), 10_000),
+                )
+            } else if field_lower.contains(&ctx.lower) {
+                Some(
+                    SCORE_EXE_OR_KEY_MATCH
+                        + 18_000
+                        + coverage_bonus(ctx.lower.len(), field_lower.len(), 8_000),
+                )
+            } else if (!ctx.has_non_ascii || field_masks.has_non_ascii)
+                && let Some(raw_score) = ctx.fuzzy_atom.score(field_utf32.slice(..), matcher)
+            {
+                Some(SCORE_EXE_OR_KEY_MATCH + (u32::from(raw_score) * 10).min(17_999))
+            } else {
+                None
+            };
+            if let Some(score) = s {
+                best = Some(best.map_or(score, |prev| prev.max(score)));
+            }
         }
     }
 
@@ -857,6 +874,13 @@ fn score_multi_token_cross_field(
                     || tok
                         .fuzzy_atom
                         .score(entry.key_utf32.slice(..), matcher)
+                        .is_some()))
+            || (!entry.pkg_lower.is_empty()
+                && (tok.has_non_ascii || entry.pkg_masks.maybe_letters_match(tok.alnum_mask))
+                && (entry.pkg_lower.contains(&tok.lower)
+                    || tok
+                        .fuzzy_atom
+                        .score(entry.pkg_utf32.slice(..), matcher)
                         .is_some()))
             || (!entry.pub_lower.is_empty()
                 && (tok.has_non_ascii || entry.pub_masks.maybe_letters_match(tok.alnum_mask))

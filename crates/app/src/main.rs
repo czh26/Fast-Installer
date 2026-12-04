@@ -12,7 +12,7 @@ use std::process::Command;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use enrich_worker::{
     EnrichBatch, EnrichScheduler, format_dir_size_bytes, icon_pixels_to_slint_image,
@@ -23,11 +23,12 @@ use uninstaller_core::model::format_size_kb;
 use uninstaller_core::safety::{EvaluatedItem, SafetyContext, evaluate_leftovers};
 use uninstaller_core::uninstall::expand_env;
 use uninstaller_core::{
-    AppCategory, AppFlags, BrokenEntryError, CommandSpec, InstalledApp, LeftoverKind,
-    LeftoverLocation, Locker, LockerAppType, RunOptions, RunOutcome, ScanContext, Scope,
-    SearchIndex, UninstallCompletionStatus, UninstallError, check_broken_entry_eligible,
-    find_lockers, open_in_regedit, registry, remove_broken_entry, run_and_wait_tree,
-    scan_leftovers, shutdown_lockers,
+    AppCategory, AppFlags, BrokenEntryError, CommandSpec, HALF_YEAR_UNUSED_DAYS, InstalledApp,
+    LeftoverKind, LeftoverLocation, Locker, LockerAppType, RunOptions, RunOutcome, ScanContext,
+    Scope, SearchIndex, SignatureStatus, SourceKind, UninstallCompletionStatus, UninstallError,
+    check_broken_entry_eligible, find_lockers, is_unused_over_days, open_in_regedit,
+    remove_broken_entry, run_and_wait_tree, scan_leftovers, scan_primary_sources, shutdown_lockers,
+    uninstall_uwp_package_with_progress,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -42,6 +43,8 @@ const ROW_STATUS_NORMAL: i32 = 0;
 const ROW_STATUS_RECENT: i32 = 1;
 /// `AppRowUi::row_status`：失效条目。
 const ROW_STATUS_BROKEN: i32 = 2;
+/// `AppRowUi::row_status`：无签名或签名无效。
+const ROW_STATUS_UNSIGNED: i32 = 3;
 
 /// 体积筛选阈值：`1 GB = 1024 * 1024 KB`。
 const SIZE_1GB_KB: u64 = 1024 * 1024;
@@ -58,11 +61,13 @@ struct SortKeys {
     version_lc: String,
 }
 
-/// 顶部分类标签统计计数（四者之和严格等于总扫描条目数）。
+/// 顶部分类标签统计计数（六者之和严格等于总扫描条目数）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct CategoryCounts {
     apps: usize,
     system_components: usize,
+    store: usize,
+    portable: usize,
     hidden_and_updates: usize,
     broken: usize,
 }
@@ -72,6 +77,8 @@ impl CategoryCounts {
         match category {
             AppCategory::Apps => self.apps,
             AppCategory::SystemComponents => self.system_components,
+            AppCategory::Store => self.store,
+            AppCategory::Portable => self.portable,
             AppCategory::HiddenAndUpdates => self.hidden_and_updates,
             AppCategory::Broken => self.broken,
         }
@@ -79,7 +86,12 @@ impl CategoryCounts {
 
     #[cfg(test)]
     fn total(self) -> usize {
-        self.apps + self.system_components + self.hidden_and_updates + self.broken
+        self.apps
+            + self.system_components
+            + self.store
+            + self.portable
+            + self.hidden_and_updates
+            + self.broken
     }
 }
 
@@ -89,6 +101,8 @@ struct QuickFilters {
     recent_7d: bool,
     gt_1gb: bool,
     broken: bool,
+    unused_180d: bool,
+    unsigned: bool,
 }
 
 /// 等待用户确认占用的待卸载上下文。
@@ -118,6 +132,8 @@ struct State {
     filters: QuickFilters,
     /// 本地当前日期 `(year, month, day)`，用于计算最近 7 天安装。
     today: (i32, u32, u32),
+    /// 当前 Unix 秒时间戳，用于判定「半年未用（>180 天）」。
+    now_unix_secs: u64,
     /// 勾选状态集合（保存 `app_id`，即 `apps` 下标），搜索过滤/排序/清空搜索/切换分类后不丢失。
     checked: HashSet<usize>,
     /// 单层扁平列表模型，直接交给 Slint `ListView` 虚拟化渲染。
@@ -155,6 +171,7 @@ impl Default for State {
             active_category: AppCategory::Apps,
             filters: QuickFilters::default(),
             today: local_today(),
+            now_unix_secs: current_unix_secs(),
             checked: HashSet::new(),
             rows_model: Rc::new(VecModel::default()),
             visible: Vec::new(),
@@ -236,11 +253,20 @@ fn is_installed_within_days(install_date: &str, today: (i32, u32, u32), max_days
     (0..=max_days).contains(&diff)
 }
 
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 fn category_from_index(idx: i32) -> AppCategory {
     match idx {
         1 => AppCategory::SystemComponents,
-        2 => AppCategory::HiddenAndUpdates,
-        3 => AppCategory::Broken,
+        2 => AppCategory::Store,
+        3 => AppCategory::Portable,
+        4 => AppCategory::HiddenAndUpdates,
+        5 => AppCategory::Broken,
         _ => AppCategory::Apps,
     }
 }
@@ -249,9 +275,137 @@ fn category_label(category: AppCategory) -> &'static str {
     match category {
         AppCategory::Apps => "全部应用",
         AppCategory::SystemComponents => "系统组件",
+        AppCategory::Store => "Windows 商店",
+        AppCategory::Portable => "绿色便携",
         AppCategory::HiddenAndUpdates => "隐藏与更新",
         AppCategory::Broken => "失效条目",
     }
+}
+
+fn format_source_badge(app: &InstalledApp) -> String {
+    let extra_badges: Vec<String> = app
+        .source_badges
+        .iter()
+        .map(|b| b.trim())
+        .filter(|b| !b.is_empty())
+        .map(|b| format!("[{b}]"))
+        .collect();
+
+    match app.source_kind {
+        SourceKind::Registry => {
+            let scope_text = app.scope.map(|s| s.to_string()).unwrap_or_default();
+            if extra_badges.is_empty() {
+                scope_text
+            } else if scope_text.is_empty() {
+                extra_badges.join(" ")
+            } else {
+                format!("{scope_text} · {}", extra_badges.join(" "))
+            }
+        }
+        SourceKind::Uwp => {
+            let extra_non_store: Vec<String> = app
+                .source_badges
+                .iter()
+                .map(|b| b.trim())
+                .filter(|b| !b.is_empty() && *b != "商店" && !b.eq_ignore_ascii_case("UWP"))
+                .map(|b| format!("[{b}]"))
+                .collect();
+            if app.flags.contains(AppFlags::SYSTEM_COMPONENT) {
+                if extra_non_store.is_empty() {
+                    "系统 · [UWP]".to_owned()
+                } else {
+                    format!("系统 · [UWP] {}", extra_non_store.join(" "))
+                }
+            } else if extra_non_store.is_empty() {
+                "商店".to_owned()
+            } else {
+                format!("商店 · {}", extra_non_store.join(" "))
+            }
+        }
+        SourceKind::Scoop => {
+            if extra_badges.is_empty() {
+                "便携 · [scoop]".to_owned()
+            } else {
+                format!("便携 · {}", extra_badges.join(" "))
+            }
+        }
+        SourceKind::Chocolatey => {
+            if extra_badges.is_empty() {
+                "便携 · [choco]".to_owned()
+            } else {
+                format!("便携 · {}", extra_badges.join(" "))
+            }
+        }
+        SourceKind::Portable => {
+            if extra_badges.is_empty() {
+                "便携".to_owned()
+            } else {
+                format!("便携 · {}", extra_badges.join(" "))
+            }
+        }
+        SourceKind::Winget => {
+            if extra_badges.is_empty() {
+                "[winget]".to_owned()
+            } else {
+                extra_badges.join(" ")
+            }
+        }
+    }
+}
+
+fn format_source_detail_text(app: &InstalledApp) -> String {
+    let base = app.source_kind.label();
+    if app.source_badges.is_empty() {
+        base.to_owned()
+    } else {
+        let badges: Vec<String> = app
+            .source_badges
+            .iter()
+            .filter(|b| !b.trim().is_empty())
+            .map(|b| format!("[{}]", b.trim()))
+            .collect();
+        if badges.is_empty() {
+            base.to_owned()
+        } else {
+            format!("{base} · {}", badges.join(" "))
+        }
+    }
+}
+
+fn compute_row_status(app: &InstalledApp, today: (i32, u32, u32)) -> i32 {
+    if app.flags.contains(AppFlags::BROKEN_UNINSTALLER) {
+        ROW_STATUS_BROKEN
+    } else if matches!(
+        app.signature_status,
+        SignatureStatus::Unsigned | SignatureStatus::Invalid
+    ) {
+        ROW_STATUS_UNSIGNED
+    } else if is_installed_within_days(&app.install_date, today, RECENT_INSTALL_DAYS) {
+        ROW_STATUS_RECENT
+    } else {
+        ROW_STATUS_NORMAL
+    }
+}
+
+fn can_uninstall_app(app: &InstalledApp) -> bool {
+    if app.source_kind == SourceKind::Uwp {
+        return !app.package_id.trim().is_empty()
+            && !app.flags.contains(AppFlags::SYSTEM_COMPONENT);
+    }
+    CommandSpec::from_installed_app(app).is_ok()
+}
+
+fn app_identity_key(app: &InstalledApp) -> String {
+    if !app.registry_path.trim().is_empty() {
+        return app.registry_path.clone();
+    }
+    if !app.package_id.trim().is_empty() {
+        return format!("{:?}:{}", app.source_kind, app.package_id);
+    }
+    if !app.key_name.trim().is_empty() {
+        return format!("{:?}:{}", app.source_kind, app.key_name);
+    }
+    String::new()
 }
 
 fn resolve_existing_install_location(raw: &str) -> Option<PathBuf> {
@@ -334,6 +488,11 @@ fn build_detail_ui(
         .map(|r| (r.icon.clone(), r.has_icon))
         .unwrap_or_default();
 
+    let signature_alert = matches!(
+        app.signature_status,
+        SignatureStatus::Unsigned | SignatureStatus::Invalid
+    );
+
     AppDetailUi {
         app_id: app_id as i32,
         has_selection: true,
@@ -348,6 +507,12 @@ fn build_detail_ui(
         date_inferred: app.install_date_inferred,
         scope_text: SharedString::from(app.scope.map(|s| s.to_string()).unwrap_or_default()),
         category_text: SharedString::from(category_label(app.category())),
+        source_text: SharedString::from(format_source_detail_text(app)),
+        package_id: SharedString::from(app.package_id.as_str()),
+        signature_status: SharedString::from(app.signature_status.label()),
+        signature_signer: SharedString::from(app.signature_signer.as_str()),
+        signature_alert,
+        last_used_date: SharedString::from(app.last_used_date.as_str()),
         registry_path: SharedString::from(app.registry_path.as_str()),
         install_location: SharedString::from(app.install_location.as_str()),
         install_location_exists: resolve_existing_install_location(&app.install_location).is_some(),
@@ -359,7 +524,7 @@ fn build_detail_ui(
         help_link: SharedString::from(app.help_link.as_str()),
         comments: SharedString::from(app.comments.as_str()),
         can_open_homepage: resolve_homepage_url(app).is_some(),
-        can_uninstall: CommandSpec::from_installed_app(app).is_ok(),
+        can_uninstall: can_uninstall_app(app),
         is_broken: app.flags.contains(AppFlags::BROKEN_UNINSTALLER),
         broken_eligible,
         broken_ineligible_reason,
@@ -377,15 +542,8 @@ fn build_cached_entry(
     let publisher_lc = app.publisher.to_lowercase();
     let version_lc = app.version.to_lowercase();
 
-    let row_status = if app.flags.contains(AppFlags::BROKEN_UNINSTALLER) {
-        ROW_STATUS_BROKEN
-    } else if is_installed_within_days(&app.install_date, today, RECENT_INSTALL_DAYS) {
-        ROW_STATUS_RECENT
-    } else {
-        ROW_STATUS_NORMAL
-    };
-
-    let source_badge = app.scope.map(|s| s.to_string()).unwrap_or_default();
+    let row_status = compute_row_status(app, today);
+    let source_badge = format_source_badge(app);
 
     let row = AppRowUi {
         app_id: idx as i32,
@@ -398,7 +556,13 @@ fn build_cached_entry(
         size_text: SharedString::from(app.size_display()),
         install_date: SharedString::from(app.install_date.as_str()),
         date_inferred: app.install_date_inferred,
+        last_used_date: SharedString::from(app.last_used_date.as_str()),
         source_badge: SharedString::from(source_badge),
+        signature_text: SharedString::from(if app.signature_status == SignatureStatus::Unknown {
+            ""
+        } else {
+            app.signature_status.label()
+        }),
         row_status,
     };
 
@@ -463,18 +627,18 @@ impl State {
     }
 
     fn set_apps(&mut self, apps: Vec<InstalledApp>, scan_ms: f64) {
-        // 刷新列表时尽量按注册表路径保留尚存条目的勾选与选中状态
-        let prev_checked_paths: HashSet<String> = self
+        // 刷新列表时尽量按稳定唯一键保留尚存条目的勾选与选中状态
+        let prev_checked_keys: HashSet<String> = self
             .checked
             .iter()
-            .filter_map(|&idx| self.apps.get(idx).map(|a| a.registry_path.clone()))
-            .filter(|p| !p.is_empty())
+            .filter_map(|&idx| self.apps.get(idx).map(app_identity_key))
+            .filter(|k| !k.is_empty())
             .collect();
-        let prev_selected_path = self
+        let prev_selected_key = self
             .selected_app_id
             .and_then(|idx| self.apps.get(idx))
-            .map(|a| a.registry_path.clone())
-            .filter(|p| !p.is_empty());
+            .map(app_identity_key)
+            .filter(|k| !k.is_empty());
 
         let mut new_checked = HashSet::new();
         let mut new_selected = None;
@@ -486,18 +650,20 @@ impl State {
             match app.category() {
                 AppCategory::Apps => counts.apps += 1,
                 AppCategory::SystemComponents => counts.system_components += 1,
+                AppCategory::Store => counts.store += 1,
+                AppCategory::Portable => counts.portable += 1,
                 AppCategory::HiddenAndUpdates => counts.hidden_and_updates += 1,
                 AppCategory::Broken => counts.broken += 1,
             }
 
-            let is_checked = !app.registry_path.is_empty()
-                && prev_checked_paths.contains(app.registry_path.as_str());
+            let id_key = app_identity_key(app);
+            let is_checked = !id_key.is_empty() && prev_checked_keys.contains(id_key.as_str());
             if is_checked {
                 new_checked.insert(idx);
             }
             if new_selected.is_none()
-                && let Some(sel_path) = &prev_selected_path
-                && app.registry_path == *sel_path
+                && let Some(sel_key) = &prev_selected_key
+                && id_key == *sel_key
             {
                 new_selected = Some(idx);
             }
@@ -533,6 +699,23 @@ impl State {
             return false;
         }
         if self.filters.broken && !app.flags.contains(AppFlags::BROKEN_UNINSTALLER) {
+            return false;
+        }
+        if self.filters.unused_180d
+            && !is_unused_over_days(
+                app.last_used_timestamp,
+                self.now_unix_secs,
+                HALF_YEAR_UNUSED_DAYS,
+            )
+        {
+            return false;
+        }
+        if self.filters.unsigned
+            && !matches!(
+                app.signature_status,
+                SignatureStatus::Unsigned | SignatureStatus::Invalid
+            )
+        {
             return false;
         }
         true
@@ -586,7 +769,15 @@ impl State {
                         sa.cmp(&sb)
                     }
                     4 => apps[a].install_date.cmp(&apps[b].install_date),
-                    5 => apps[a].scope.cmp(&apps[b].scope),
+                    5 => apps[a]
+                        .last_used_timestamp
+                        .unwrap_or(0)
+                        .cmp(&apps[b].last_used_timestamp.unwrap_or(0)),
+                    6 => apps[a]
+                        .source_kind
+                        .cmp(&apps[b].source_kind)
+                        .then_with(|| apps[a].scope.cmp(&apps[b].scope))
+                        .then_with(|| apps[a].source_badges.cmp(&apps[b].source_badges)),
                     _ => Ordering::Equal,
                 };
                 let primary = if asc { ord } else { ord.reverse() };
@@ -628,16 +819,20 @@ impl State {
         }
     }
 
-    /// 增量应用后台图标与目录真实体积批次；返回 `(是否是当前代次, 是否刷新了当前选中详情)`。
+    /// 增量应用后台图标、目录体积、数字签名、最近使用时间及 Winget 注解批次；
+    /// 返回 `(是否是当前代次, 是否刷新了当前选中详情)`。
     fn apply_enrich_batch(&mut self, batch: EnrichBatch) -> (bool, bool) {
         if batch.generation != self.enrich_scheduler.current_generation() {
             return (false, false);
         }
 
         let mut selected_updated = false;
+        let mut need_recompute = false;
+        let mut need_rebuild_search = false;
+
         for upd in batch.updates {
             let idx = upd.app_id;
-            if idx >= self.cached_rows.len() {
+            if idx >= self.cached_rows.len() || idx >= self.apps.len() {
                 continue;
             }
             let mut row_changed = false;
@@ -654,7 +849,48 @@ impl State {
                 }
                 self.cached_rows[idx].size_text = SharedString::from(format_dir_size_bytes(bytes));
                 row_changed = true;
+                if self.filters.gt_1gb || matches!(self.sort, Some((3, _))) {
+                    need_recompute = true;
+                }
             }
+            if let Some((status, signer)) = upd.signature {
+                self.apps[idx].signature_status = status;
+                self.apps[idx].signature_signer = signer;
+                self.cached_rows[idx].row_status = compute_row_status(&self.apps[idx], self.today);
+                self.cached_rows[idx].signature_text =
+                    SharedString::from(if status == SignatureStatus::Unknown {
+                        ""
+                    } else {
+                        status.label()
+                    });
+                row_changed = true;
+                if self.filters.unsigned {
+                    need_recompute = true;
+                }
+            }
+            if let Some((date_str, ts)) = upd.last_used {
+                self.apps[idx].last_used_date = date_str.clone();
+                self.apps[idx].last_used_timestamp = ts;
+                self.cached_rows[idx].last_used_date = SharedString::from(date_str);
+                row_changed = true;
+                if self.filters.unused_180d || matches!(self.sort, Some((5, _))) {
+                    need_recompute = true;
+                }
+            }
+            if let Some((pkg_id, badges)) = upd.winget_annotation {
+                if self.apps[idx].package_id != pkg_id {
+                    self.apps[idx].package_id = pkg_id;
+                    need_rebuild_search = true;
+                }
+                self.apps[idx].source_badges = badges;
+                self.cached_rows[idx].source_badge =
+                    SharedString::from(format_source_badge(&self.apps[idx]));
+                row_changed = true;
+                if matches!(self.sort, Some((6, _))) {
+                    need_recompute = true;
+                }
+            }
+
             if row_changed {
                 if let Some(vis_idx) = self.visible.iter().position(|&i| i == idx) {
                     self.rows_model
@@ -664,6 +900,16 @@ impl State {
                     selected_updated = true;
                 }
             }
+        }
+
+        if need_rebuild_search {
+            self.search_index = SearchIndex::new(&self.apps);
+            if !self.query.trim().is_empty() {
+                need_recompute = true;
+            }
+        }
+        if need_recompute {
+            self.recompute();
         }
 
         self.enrich_size_status = batch.progress.size_status_text();
@@ -720,6 +966,8 @@ impl State {
 fn refresh_view(ui: &AppWindow, state: &State) {
     ui.set_count_apps(state.counts.apps as i32);
     ui.set_count_system(state.counts.system_components as i32);
+    ui.set_count_store(state.counts.store as i32);
+    ui.set_count_portable(state.counts.portable as i32);
     ui.set_count_hidden(state.counts.hidden_and_updates as i32);
     ui.set_count_broken(state.counts.broken as i32);
     ui.set_current_row(state.selected_visible_row());
@@ -728,7 +976,7 @@ fn refresh_view(ui: &AppWindow, state: &State) {
     ui.set_status_text(state.status().into());
 }
 
-/// 在后台线程扫描注册表，完成后回到 UI 线程更新——窗口先出来，数据随后填充。
+/// 在后台线程多源扫描已安装程序（注册表 + UWP + Scoop + Choco + Winget 缓存），完成后回到 UI 线程更新。
 fn start_scan(ui: &AppWindow) {
     start_scan_with_notice(ui, None);
 }
@@ -736,7 +984,7 @@ fn start_scan(ui: &AppWindow) {
 fn start_scan_with_notice(ui: &AppWindow, notice: Option<String>) {
     ui.set_busy(true);
     if notice.is_none() {
-        ui.set_status_text("正在读取已安装程序…".into());
+        ui.set_status_text("正在读取已安装程序（注册表 / 商店 / 便携包）…".into());
     }
     with_state(|st| {
         st.enrich_scheduler.cancel();
@@ -745,13 +993,14 @@ fn start_scan_with_notice(ui: &AppWindow, notice: Option<String>) {
 
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let result = registry::scan_installed_apps();
+        let result = scan_primary_sources();
         let scan_ms = result.elapsed.as_secs_f64() * 1000.0;
         let apps = result.apps;
 
         let _ = weak.upgrade_in_event_loop(move |ui| {
             let (apps_for_enrich, visible_for_enrich) = with_state(|st| {
                 st.today = local_today();
+                st.now_unix_secs = current_unix_secs();
                 st.set_apps(apps, scan_ms);
                 refresh_view(&ui, st);
                 if let Some(msg) = notice {
@@ -773,19 +1022,41 @@ fn start_enrichment(ui: &AppWindow, apps: Vec<InstalledApp>, visible_order: Vec<
                 let weak_ui = weak.clone();
                 let _ = weak.upgrade_in_event_loop(move |ui| {
                     let _ = &weak_ui;
-                    let (applied, detail_updated, detail_ui, status_text) = with_state(|st| {
-                        let (applied, detail_updated) = st.apply_enrich_batch(batch);
-                        if !applied {
-                            return (false, false, AppDetailUi::default(), String::new());
-                        }
-                        let detail = if detail_updated {
-                            st.current_detail_ui()
-                        } else {
-                            AppDetailUi::default()
-                        };
-                        (true, detail_updated, detail, st.status())
-                    });
+                    let (applied, detail_updated, detail_ui, status_text, visible_row, counts) =
+                        with_state(|st| {
+                            let (applied, detail_updated) = st.apply_enrich_batch(batch);
+                            if !applied {
+                                return (
+                                    false,
+                                    false,
+                                    AppDetailUi::default(),
+                                    String::new(),
+                                    -1,
+                                    st.counts,
+                                );
+                            }
+                            let detail = if detail_updated {
+                                st.current_detail_ui()
+                            } else {
+                                AppDetailUi::default()
+                            };
+                            (
+                                true,
+                                detail_updated,
+                                detail,
+                                st.status(),
+                                st.selected_visible_row(),
+                                st.counts,
+                            )
+                        });
                     if applied {
+                        ui.set_current_row(visible_row);
+                        ui.set_count_apps(counts.apps as i32);
+                        ui.set_count_system(counts.system_components as i32);
+                        ui.set_count_store(counts.store as i32);
+                        ui.set_count_portable(counts.portable as i32);
+                        ui.set_count_hidden(counts.hidden_and_updates as i32);
+                        ui.set_count_broken(counts.broken as i32);
                         if detail_updated {
                             ui.set_detail(detail_ui);
                         }
@@ -876,7 +1147,62 @@ fn format_uninstall_error(app_name: &str, err: &UninstallError) -> String {
     }
 }
 
+fn spawn_uwp_uninstall_runner(ui: &AppWindow, app: InstalledApp) {
+    let app_name = app.display_name().to_owned();
+    let package_id = app.package_id.trim().to_owned();
+    if package_id.is_empty() {
+        ui.set_status_text(format!("无法卸载 UWP 应用「{app_name}」：缺少 PackageFullName").into());
+        return;
+    }
+
+    ui.set_busy(true);
+    ui.set_waiting_uninstall(true);
+    ui.set_waiting_uninstall_text(format!("正在卸载 UWP 应用「{app_name}」…").into());
+    ui.set_status_text(format!("正在通过 Windows PackageManager 卸载「{app_name}」…").into());
+
+    let weak = ui.as_weak();
+    let weak_prog = weak.clone();
+    let app_name_prog = app_name.clone();
+    std::thread::spawn(move || {
+        let res = uninstall_uwp_package_with_progress(
+            &package_id,
+            false,
+            Some(move |pct: u32| {
+                let name = app_name_prog.clone();
+                let _ = weak_prog.upgrade_in_event_loop(move |ui| {
+                    ui.set_waiting_uninstall_text(
+                        format!("正在卸载 UWP 应用「{name}」… {pct}%").into(),
+                    );
+                });
+            }),
+        );
+
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            ui.set_waiting_uninstall(false);
+            ui.set_waiting_uninstall_text("".into());
+            match res {
+                Ok(report) => {
+                    start_scan_with_notice(&ui, Some(report.message));
+                }
+                Err(err) => {
+                    ui.set_busy(false);
+                    ui.set_status_text(format!("卸载 UWP 应用「{app_name}」失败：{err}").into());
+                }
+            }
+        });
+    });
+}
+
 fn spawn_uninstall_precheck(ui: &AppWindow, app: InstalledApp) {
+    if app.source_kind == SourceKind::Uwp {
+        if app.flags.contains(AppFlags::SYSTEM_COMPONENT) {
+            ui.set_status_text("系统签名的受保护 UWP 组件暂不支持直接卸载".into());
+            return;
+        }
+        spawn_uwp_uninstall_runner(ui, app);
+        return;
+    }
+
     let spec = match CommandSpec::from_installed_app(&app) {
         Ok(s) => s,
         Err(e) => {
@@ -1354,13 +1680,15 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // 切换快捷筛选胶囊（多选叠加）
     let weak = ui.as_weak();
-    ui.on_filter_changed(move |recent_7d, gt_1gb, broken| {
+    ui.on_filter_changed(move |recent_7d, gt_1gb, broken, unused_180d, unsigned| {
         let ui = weak.unwrap();
         with_state(|st| {
             st.filters = QuickFilters {
                 recent_7d,
                 gt_1gb,
                 broken,
+                unused_180d,
+                unsigned,
             };
             st.recompute();
             refresh_view(&ui, st);
@@ -1860,8 +2188,8 @@ mod tests {
             .collect();
         assert_eq!(ver_sorted, vec![2, 1, 0]);
 
-        // 按来源升序排序：MachineX64 (1) -> MachineX86 (2) -> User (0)
-        st.sort = Some((5, true));
+        // 按来源升序排序：col 6 对应来源（MachineX64 (1) -> MachineX86 (2) -> User (0)）
+        st.sort = Some((6, true));
         st.recompute();
         let scope_sorted: Vec<i32> = (0..3)
             .map(|r| st.rows_model.row_data(r).unwrap().app_id)
@@ -1904,6 +2232,40 @@ mod tests {
                 name: "System Broken Driver".into(),
                 uninstall_string: r"C:\Missing\drv.exe".into(),
                 flags: AppFlags::SYSTEM_COMPONENT | AppFlags::BROKEN_UNINSTALLER,
+                ..Default::default()
+            },
+            // Store (2：普通商店 UWP)
+            InstalledApp {
+                key_name: "Contoso.StoreApp_1.0.0.0_x64__8wekyb3d8bbwe".into(),
+                name: "Contoso Store".into(),
+                source_kind: SourceKind::Uwp,
+                source_badges: vec!["商店".into()],
+                package_id: "Contoso.StoreApp_1.0.0.0_x64__8wekyb3d8bbwe".into(),
+                ..Default::default()
+            },
+            InstalledApp {
+                key_name: "Fabrikam.Photo_2.0.0.0_x64__8wekyb3d8bbwe".into(),
+                name: "Fabrikam Photo".into(),
+                source_kind: SourceKind::Uwp,
+                source_badges: vec!["商店".into()],
+                package_id: "Fabrikam.Photo_2.0.0.0_x64__8wekyb3d8bbwe".into(),
+                ..Default::default()
+            },
+            // Portable (2：独立 Scoop 与 Chocolatey)
+            InstalledApp {
+                key_name: "scoop:ripgrep".into(),
+                name: "ripgrep".into(),
+                source_kind: SourceKind::Scoop,
+                source_badges: vec!["scoop".into()],
+                package_id: "ripgrep".into(),
+                ..Default::default()
+            },
+            InstalledApp {
+                key_name: "choco:7zip.portable".into(),
+                name: "7-Zip Portable".into(),
+                source_kind: SourceKind::Chocolatey,
+                source_badges: vec!["choco".into()],
+                package_id: "7zip.portable".into(),
                 ..Default::default()
             },
             // HiddenAndUpdates (3：更新补丁、无 DisplayName、无卸载命令)
@@ -1950,6 +2312,8 @@ mod tests {
 
         assert_eq!(st.counts.apps, 2);
         assert_eq!(st.counts.system_components, 2);
+        assert_eq!(st.counts.store, 2);
+        assert_eq!(st.counts.portable, 2);
         assert_eq!(st.counts.hidden_and_updates, 3);
         assert_eq!(st.counts.broken, 2);
         assert_eq!(st.counts.total(), total);
@@ -1958,8 +2322,10 @@ mod tests {
         for (tab_idx, expected_cat, expected_len) in [
             (0, AppCategory::Apps, 2),
             (1, AppCategory::SystemComponents, 2),
-            (2, AppCategory::HiddenAndUpdates, 3),
-            (3, AppCategory::Broken, 2),
+            (2, AppCategory::Store, 2),
+            (3, AppCategory::Portable, 2),
+            (4, AppCategory::HiddenAndUpdates, 3),
+            (5, AppCategory::Broken, 2),
         ] {
             st.active_category = category_from_index(tab_idx);
             assert_eq!(st.active_category, expected_cat);
@@ -2039,17 +2405,15 @@ mod tests {
         // 1) 仅开启「最近 7 天安装」
         st.filters = QuickFilters {
             recent_7d: true,
-            gt_1gb: false,
-            broken: false,
+            ..Default::default()
         };
         st.recompute();
         assert_eq!(st.visible, vec![0, 1]);
 
         // 2) 仅开启「体积 > 1GB」
         st.filters = QuickFilters {
-            recent_7d: false,
             gt_1gb: true,
-            broken: false,
+            ..Default::default()
         };
         st.recompute();
         assert_eq!(st.visible, vec![0, 2]);
@@ -2058,7 +2422,7 @@ mod tests {
         st.filters = QuickFilters {
             recent_7d: true,
             gt_1gb: true,
-            broken: false,
+            ..Default::default()
         };
         st.recompute();
         assert_eq!(st.visible, vec![0]);
@@ -2232,8 +2596,7 @@ mod tests {
                     rgba: vec![255; 16],
                 }),
                 dir_size_bytes: Some(2 * 1024 * 1024 * 1024),
-                icon_from_cache: false,
-                size_from_cache: false,
+                ..Default::default()
             }],
             progress: EnrichProgress {
                 generation,
@@ -2242,6 +2605,7 @@ mod tests {
                 sizes_done: 1,
                 sizes_total: 3,
                 finished: false,
+                ..Default::default()
             },
         });
         assert!(applied);
@@ -2259,5 +2623,126 @@ mod tests {
         st.filters.gt_1gb = true;
         st.recompute();
         assert_eq!(st.visible, vec![0]);
+    }
+
+    #[test]
+    fn unsigned_and_unused_180d_filters_badges_and_enrich_backfill() {
+        let now = 1_800_000_000u64;
+        let apps = vec![
+            // 0: 未校验签名 (Unknown)，无最近使用记录 -> 不得被「无有效签名」或「半年未用」误命中
+            InstalledApp {
+                key_name: "unknown_app".into(),
+                scope: Some(Scope::MachineX64),
+                name: "Unknown Sig App".into(),
+                uninstall_string: r"C:\Unknown\uninst.exe".into(),
+                source_badges: vec!["winget".into()],
+                package_id: "Vendor.UnknownApp".into(),
+                ..Default::default()
+            },
+            // 1: 无签名 (Unsigned)，200 天前使用 -> row_status=3 + 命中「无有效签名」+ 命中「半年未用」
+            InstalledApp {
+                key_name: "unsigned_old".into(),
+                scope: Some(Scope::User),
+                name: "Unsigned Old Tool".into(),
+                uninstall_string: r"C:\Unsigned\uninst.exe".into(),
+                signature_status: SignatureStatus::Unsigned,
+                last_used_date: "2025-11-01".into(),
+                last_used_timestamp: Some(now - 200 * 86_400),
+                ..Default::default()
+            },
+            // 2: 签名无效 (Invalid)，10 天前使用 -> row_status=3 + 命中「无有效签名」，不命中「半年未用」
+            InstalledApp {
+                key_name: "invalid_recent".into(),
+                scope: Some(Scope::MachineX64),
+                name: "Invalid Recent App".into(),
+                uninstall_string: r"C:\Invalid\uninst.exe".into(),
+                signature_status: SignatureStatus::Invalid,
+                last_used_date: "2026-06-01".into(),
+                last_used_timestamp: Some(now - 10 * 86_400),
+                ..Default::default()
+            },
+            // 3: 有效签名 (Valid)，190 天前使用 -> row_status=0 + 命中「半年未用」
+            InstalledApp {
+                key_name: "valid_old".into(),
+                scope: Some(Scope::MachineX64),
+                name: "Valid Old App".into(),
+                uninstall_string: r"C:\Valid\uninst.exe".into(),
+                signature_status: SignatureStatus::Valid,
+                signature_signer: "Contoso Corp".into(),
+                last_used_date: "2025-11-11".into(),
+                last_used_timestamp: Some(now - 190 * 86_400),
+                ..Default::default()
+            },
+        ];
+
+        assert_eq!(format_source_badge(&apps[0]), "系统 (64位) · [winget]");
+        let store_demo = InstalledApp {
+            source_kind: SourceKind::Uwp,
+            source_badges: vec!["商店".into()],
+            ..Default::default()
+        };
+        assert_eq!(format_source_badge(&store_demo), "商店");
+        let scoop_demo = InstalledApp {
+            source_kind: SourceKind::Scoop,
+            source_badges: vec!["scoop".into()],
+            ..Default::default()
+        };
+        assert_eq!(format_source_badge(&scoop_demo), "便携 · [scoop]");
+
+        let mut st = State {
+            now_unix_secs: now,
+            ..Default::default()
+        };
+        st.set_apps(apps, 3.5);
+
+        assert_eq!(st.cached_rows[0].row_status, ROW_STATUS_NORMAL);
+        assert_eq!(st.cached_rows[1].row_status, ROW_STATUS_UNSIGNED);
+        assert_eq!(st.cached_rows[2].row_status, ROW_STATUS_UNSIGNED);
+        assert_eq!(st.cached_rows[3].row_status, ROW_STATUS_NORMAL);
+
+        // 1) 「无有效签名」仅匹配明确校验为 Unsigned / Invalid 的条目（Unknown 绝不被误筛选）
+        st.filters = QuickFilters {
+            unsigned: true,
+            ..Default::default()
+        };
+        st.recompute();
+        assert_eq!(st.visible, vec![1, 2]);
+
+        // 2) 「半年未用」仅匹配明确具有 last_used_timestamp 且距今 > 180 天的条目
+        st.filters = QuickFilters {
+            unused_180d: true,
+            ..Default::default()
+        };
+        st.recompute();
+        assert_eq!(st.visible, vec![1, 3]);
+
+        // 3) 叠加「无有效签名」+「半年未用」
+        st.filters = QuickFilters {
+            unsigned: true,
+            unused_180d: true,
+            ..Default::default()
+        };
+        st.recompute();
+        assert_eq!(st.visible, vec![1]);
+
+        // 4) 后台回填：把 idx=0 的签名从 Unknown 更新为 Unsigned，应立即刷新 row_status=3 并重新入筛
+        use enrich_worker::{EnrichProgress, EnrichUpdate};
+        let generation = st.enrich_scheduler.current_generation();
+        st.apply_enrich_batch(EnrichBatch {
+            generation,
+            updates: vec![EnrichUpdate {
+                app_id: 0,
+                signature: Some((SignatureStatus::Unsigned, String::new())),
+                last_used: Some(("2025-10-01".into(), Some(now - 220 * 86_400))),
+                ..Default::default()
+            }],
+            progress: EnrichProgress {
+                generation,
+                finished: true,
+                ..Default::default()
+            },
+        });
+        assert_eq!(st.cached_rows[0].row_status, ROW_STATUS_UNSIGNED);
+        assert_eq!(st.visible, vec![0, 1]);
     }
 }

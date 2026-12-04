@@ -183,6 +183,7 @@ pub(crate) fn read_app_from_key(scope: Scope, key_name: String, key: &Key) -> In
         comments: s("Comments"),
         is_msi,
         flags,
+        ..Default::default()
     }
 }
 
@@ -272,7 +273,7 @@ fn reflection_key(app: &InstalledApp) -> Option<ReflectionKey> {
 
 fn dedup_priority_rank(app: &InstalledApp) -> u8 {
     let cat_rank = match app.category() {
-        AppCategory::Apps => 4,
+        AppCategory::Apps | AppCategory::Store | AppCategory::Portable => 4,
         AppCategory::Broken => 3,
         AppCategory::SystemComponents => 2,
         AppCategory::HiddenAndUpdates => 1,

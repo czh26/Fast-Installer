@@ -1,8 +1,9 @@
 //! uninstaller-core：与 UI 无关的核心逻辑。
 //!
-//! - [`cache`]：便携模式数据目录解析、图标像素与目录真实体积磁盘缓存
-//! - [`enrich`]：后台图标提取（RGBA）与低优先级目录真实体积计算
+//! - [`cache`]：便携模式数据目录解析、图标像素、目录体积与数字签名磁盘缓存
+//! - [`enrich`]：后台图标提取（RGBA）、目录真实体积、WinTrust 数字签名与最近使用时间
 //! - [`registry`]：从注册表并行枚举已安装程序
+//! - [`sources`]：多来源枚举与归并（注册表 + UWP/MSIX + Scoop + Winget + Chocolatey）
 //! - [`broken_entry`]：失效卸载条目的安全校验、备份导出、注册表定位与清理
 //! - [`uninstall`]：解析、启动并基于 Job Object 等待卸载进程树
 //! - [`unlock`]：基于 Restart Manager 探测与安全解除文件占用
@@ -20,6 +21,7 @@ pub mod model;
 pub mod registry;
 pub mod safety;
 pub mod search;
+pub mod sources;
 pub mod uninstall;
 pub mod unlock;
 
@@ -29,14 +31,20 @@ pub use broken_entry::{
     remove_broken_entry,
 };
 pub use cache::{
-    CacheError, DIR_SIZE_CACHE_HEADER, DirSizeCache, ICON_CACHE_HEADER, IconCache, IconPixels,
-    PORTABLE_FLAG_FILE, cache_dir, compute_dir_size_cache_key, compute_icon_cache_key, data_dir,
-    data_dir_with, data_dir_with_exe, dir_last_write_time, dir_size_cache_key_for_path,
-    icon_cache_key_for_file, is_portable_mode, is_portable_mode_for_exe,
+    CacheError, CachedSignature, DIR_SIZE_CACHE_HEADER, DirSizeCache, ICON_CACHE_HEADER, IconCache,
+    IconPixels, PORTABLE_FLAG_FILE, SIGNATURE_CACHE_HEADER, SignatureCache, cache_dir,
+    compute_dir_size_cache_key, compute_icon_cache_key, compute_signature_cache_key, data_dir,
+    data_dir_with, data_dir_with_exe, default_signature_cache_path, dir_last_write_time,
+    dir_size_cache_key_for_path, icon_cache_key_for_file, is_portable_mode,
+    is_portable_mode_for_exe, signature_cache_key_for_file,
 };
 pub use enrich::{
-    EnrichError, IconSource, compute_dir_size_bytes, extract_icon_rgba, is_protected_dir_for_size,
-    parse_display_icon, resolve_app_icon_source, resolve_icon_file_path,
+    EnrichError, HALF_YEAR_UNUSED_DAYS, IconSource, LastUsedIndex, SignatureCheckResult,
+    UserAssistRecord, collect_last_used_index, compute_dir_size_bytes, extract_icon_rgba,
+    is_protected_dir_for_size, is_unused_over_days, parse_display_icon, parse_prefetch_exe_name,
+    parse_userassist_record, resolve_app_icon_source, resolve_icon_file_path,
+    resolve_msix_logo_path, resolve_signature_target_exe, rot13_decode, verify_app_signature,
+    verify_file_signature,
 };
 
 pub use leftovers::{
@@ -45,7 +53,7 @@ pub use leftovers::{
 };
 pub use model::{
     AppCategory, AppFlags, Confidence, DataNature, Evidence, InstalledApp, LeftoverItem,
-    LeftoverKind, LeftoverLocation, Scope,
+    LeftoverKind, LeftoverLocation, Scope, SignatureStatus, SourceKind,
 };
 pub use registry::{RegistryError, ScanResult};
 pub use safety::{
@@ -59,6 +67,12 @@ pub use safety::{
 pub use search::{
     SCORE_EXACT_PREFIX, SCORE_EXE_OR_KEY_MATCH, SCORE_NAME_FUZZY, SCORE_PINYIN_FULL,
     SCORE_PINYIN_INITIALS_FULL, SCORE_PUBLISHER_MATCH, SearchHit, SearchIndex,
+};
+pub use sources::{
+    AllSourcesScanResult, MergeExample, MergeOutput, MergeReason, SourceError, SourceStats,
+    WingetEntry, WingetLocalDbInfo, annotate_with_winget, inspect_local_state_dbs,
+    is_scoop_available, is_winget_available, scan_all_sources, scan_primary_sources,
+    uninstall_uwp_package, uninstall_uwp_package_with_progress,
 };
 pub use uninstall::{
     CommandSpec, CompletionFallback, RunOptions, RunOutcome, UninstallCompletionStatus,
