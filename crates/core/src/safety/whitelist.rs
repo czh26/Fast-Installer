@@ -569,7 +569,7 @@ impl CoreWhitelist {
 
     /// 检查注册表路径是否命中保护白名单。
     pub fn check_registry(&self, hive: RegistryHive, key_path: &str) -> Option<WhitelistMatch> {
-        self.check_registry_with_skip(hive, key_path, None)
+        self.check_registry_with_skip(hive, key_path, None, false)
     }
 
     fn check_registry_with_skip(
@@ -577,6 +577,7 @@ impl CoreWhitelist {
         hive: RegistryHive,
         key_path: &str,
         skip_prefix_ci: Option<&str>,
+        allow_exact_container_for_value: bool,
     ) -> Option<WhitelistMatch> {
         let clean = key_path.trim().trim_matches('\\');
         if clean.is_empty() {
@@ -585,16 +586,18 @@ impl CoreWhitelist {
         let unwrapped = unwrap_wow6432_node(clean);
 
         for candidate in [clean, unwrapped.as_str()] {
-            for (rule_hive, exact_key, desc) in &self.protected_registry_exact {
-                if rule_hive.is_some_and(|h| h != hive) {
-                    continue;
-                }
-                if ordinal_eq(candidate, exact_key) {
-                    return Some(WhitelistMatch {
-                        kind: WhitelistRuleKind::RegistryPrefix,
-                        rule: (*exact_key).to_owned(),
-                        reason: format!("命中注册表保护白名单（{desc}）：{clean}"),
-                    });
+            if !allow_exact_container_for_value {
+                for (rule_hive, exact_key, desc) in &self.protected_registry_exact {
+                    if rule_hive.is_some_and(|h| h != hive) {
+                        continue;
+                    }
+                    if ordinal_eq(candidate, exact_key) {
+                        return Some(WhitelistMatch {
+                            kind: WhitelistRuleKind::RegistryPrefix,
+                            rule: (*exact_key).to_owned(),
+                            reason: format!("命中注册表保护白名单（{desc}）：{clean}"),
+                        });
+                    }
                 }
             }
 
@@ -705,7 +708,10 @@ impl CoreWhitelist {
             } => {
                 let skip_prefix =
                     scoped_p2_container_prefix(item.kind, *hive, key_path, value_name.as_deref());
-                if let Some(hit) = self.check_registry_with_skip(*hive, key_path, skip_prefix) {
+                let allow_exact_for_val = value_name.is_some();
+                if let Some(hit) =
+                    self.check_registry_with_skip(*hive, key_path, skip_prefix, allow_exact_for_val)
+                {
                     return Some(hit);
                 }
                 if let Some(val) = value_name {
@@ -1053,7 +1059,7 @@ fn scoped_p2_container_prefix(
     }
 }
 
-fn is_critical_windows_service(name: &str) -> bool {
+pub(crate) fn is_critical_windows_service(name: &str) -> bool {
     const CRITICAL: &[&str] = &[
         "wuauserv",
         "bits",
@@ -1420,5 +1426,38 @@ mod tests {
             data_nature: Default::default(),
         };
         assert!(wl.check_item(&compat_val, None).is_none());
+
+        // 3) Startup Run 单值允许删除（供 P3-3 启动项隔离删除），但 Run 整个容器键仍必须被拦截
+        let run_single_val = LeftoverItem {
+            id: "run-val".into(),
+            kind: LeftoverKind::RegValue,
+            location: LeftoverLocation::Registry {
+                hive: RegistryHive::Hkcu,
+                view: RegistryView::Native64,
+                key_path: r"Software\Microsoft\Windows\CurrentVersion\Run".into(),
+                value_name: Some("DemoAppHelper".into()),
+            },
+            size_bytes: 0,
+            evidence: Vec::new(),
+            confidence: Default::default(),
+            data_nature: Default::default(),
+        };
+        assert!(wl.check_item(&run_single_val, None).is_none());
+
+        let run_whole_key = LeftoverItem {
+            id: "run-key".into(),
+            kind: LeftoverKind::RegValue,
+            location: LeftoverLocation::Registry {
+                hive: RegistryHive::Hkcu,
+                view: RegistryView::Native64,
+                key_path: r"Software\Microsoft\Windows\CurrentVersion\Run".into(),
+                value_name: None,
+            },
+            size_bytes: 0,
+            evidence: Vec::new(),
+            confidence: Default::default(),
+            data_nature: Default::default(),
+        };
+        assert!(wl.check_item(&run_whole_key, None).is_some());
     }
 }

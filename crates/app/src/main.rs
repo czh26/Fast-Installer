@@ -7,7 +7,9 @@ mod drag_drop;
 mod enrich_worker;
 mod force_clean_ui;
 mod i18n;
+mod startup_ui;
 mod trace_ui;
+mod tray_monitor;
 mod undo_ui;
 mod unlock_ui;
 mod worker;
@@ -217,6 +219,18 @@ struct State {
     settings: AppSettings,
     /// 窗口初始创建时从操作系统检测到的默认深浅色状态（用于切换「跟随系统」）。
     system_is_dark: bool,
+    /// P3-3 启动项枚举缓存及当前筛选视图。
+    startup_items: Vec<uninstaller_core::startup::StartupItem>,
+    startup_visible: Vec<usize>,
+    startup_filter_index: i32,
+    startup_search: String,
+    startup_loaded_once: bool,
+    /// P3-3 Explorer 右键菜单枚举缓存及当前筛选视图。
+    cm_items: Vec<uninstaller_core::startup::ContextMenuItem>,
+    cm_visible: Vec<usize>,
+    cm_filter_index: i32,
+    cm_search: String,
+    cm_loaded_once: bool,
 }
 
 impl Default for State {
@@ -266,6 +280,16 @@ impl Default for State {
             active_unlock_window: None,
             settings,
             system_is_dark: false,
+            startup_items: Vec::new(),
+            startup_visible: Vec::new(),
+            startup_filter_index: 0,
+            startup_search: String::new(),
+            startup_loaded_once: false,
+            cm_items: Vec::new(),
+            cm_visible: Vec::new(),
+            cm_filter_index: 0,
+            cm_search: String::new(),
+            cm_loaded_once: false,
         }
     }
 }
@@ -3352,12 +3376,404 @@ fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_settings_retention_days(settings.quarantine_retention_days as i32);
     ui.set_settings_max_gb(settings.quarantine_max_gb as i32);
     ui.set_settings_restore_point_before_batch(settings.create_restore_point_before_batch);
+    let tray_active =
+        settings.startup_tray_monitor && uninstaller_core::is_tray_monitor_autostart_enabled();
+    ui.set_settings_tray_monitor_enabled(tray_active);
+}
+
+fn apply_startup_view(ui: &AppWindow, st: &mut State) {
+    st.startup_visible = startup_ui::filter_startup_indices(
+        &st.startup_items,
+        st.startup_filter_index,
+        &st.startup_search,
+    );
+    let counts = startup_ui::summarize_startup_items(&st.startup_items);
+    let rows: Vec<StartupRowUi> = st
+        .startup_visible
+        .iter()
+        .filter_map(|&idx| st.startup_items.get(idx))
+        .map(|it| {
+            let kind_idx = match it.source_kind {
+                uninstaller_core::startup::StartupSourceKind::RegistryRun => 0,
+                uninstaller_core::startup::StartupSourceKind::StartupFolder => 1,
+                uninstaller_core::startup::StartupSourceKind::ScheduledTask => 2,
+                uninstaller_core::startup::StartupSourceKind::AutoService => 3,
+            };
+            StartupRowUi {
+                row_id: it.id.clone().into(),
+                name: it.name.clone().into(),
+                command: it.command.clone().into(),
+                target_path: it
+                    .target_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+                    .into(),
+                source_label: it.source_label.clone().into(),
+                source_kind_index: kind_idx,
+                signature_text: startup_ui::format_signature_label(
+                    it.signature_status,
+                    it.publisher.as_deref(),
+                )
+                .into(),
+                associated_app: it.associated_app_name.clone().unwrap_or_default().into(),
+                enabled: it.enabled,
+                target_exists: it.target_exists,
+                needs_elevation: it.needs_elevation,
+                can_toggle: it.approved_key.is_some()
+                    || matches!(
+                        it.source_kind,
+                        uninstaller_core::startup::StartupSourceKind::ScheduledTask
+                            | uninstaller_core::startup::StartupSourceKind::AutoService
+                    ),
+            }
+        })
+        .collect();
+    ui.set_startup_rows(ModelRc::new(VecModel::from(rows)));
+    ui.set_startup_total_count(counts.total as i32);
+    ui.set_startup_enabled_count(counts.enabled as i32);
+    ui.set_startup_broken_count(counts.broken as i32);
+    sync_startup_detail_selection(ui, st, -1);
+}
+
+fn sync_startup_detail_selection(ui: &AppWindow, st: &State, visible_idx: i32) {
+    let selected = usize::try_from(visible_idx)
+        .ok()
+        .and_then(|pos| st.startup_visible.get(pos).copied())
+        .and_then(|idx| st.startup_items.get(idx));
+    if let Some(it) = selected {
+        ui.set_startup_detail_title(format!("{}（{}）", it.name, it.source_label).into());
+        ui.set_startup_detail_command(it.command.clone().into());
+        ui.set_startup_detail_target_path(
+            it.target_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+                .into(),
+        );
+        ui.set_startup_detail_signature(
+            startup_ui::format_signature_label(it.signature_status, it.publisher.as_deref()).into(),
+        );
+    } else {
+        ui.set_startup_selected_index(-1);
+        ui.set_startup_detail_title("".into());
+        ui.set_startup_detail_command("".into());
+        ui.set_startup_detail_target_path("".into());
+        ui.set_startup_detail_signature("".into());
+    }
+}
+
+fn apply_cm_view(ui: &AppWindow, st: &mut State) {
+    st.cm_visible =
+        startup_ui::filter_context_menu_indices(&st.cm_items, st.cm_filter_index, &st.cm_search);
+    let counts = startup_ui::summarize_context_menu_items(&st.cm_items);
+    let rows: Vec<ContextMenuRowUi> = st
+        .cm_visible
+        .iter()
+        .filter_map(|&idx| st.cm_items.get(idx))
+        .map(|it| ContextMenuRowUi {
+            row_id: it.id.clone().into(),
+            label: it.label.clone().into(),
+            key_name: it.key_name.clone().into(),
+            raw_target: it.raw_target.clone().into(),
+            container_label: it.container_label.clone().into(),
+            kind_label: it.kind.label().into(),
+            is_com: it.kind == uninstaller_core::startup::ContextMenuKind::ComHandler,
+            scope_label: it.scope.label().into(),
+            signature_text: startup_ui::format_signature_label(
+                it.signature_status,
+                it.publisher.as_deref(),
+            )
+            .into(),
+            associated_app: it.associated_app_name.clone().unwrap_or_default().into(),
+            enabled: it.enabled,
+            is_broken: it.is_broken,
+            needs_elevation: it.needs_elevation,
+        })
+        .collect();
+    ui.set_cm_rows(ModelRc::new(VecModel::from(rows)));
+    ui.set_cm_total_count(counts.total as i32);
+    ui.set_cm_enabled_count(counts.enabled as i32);
+    ui.set_cm_broken_count(counts.broken as i32);
+    sync_cm_detail_selection(ui, st, -1);
+}
+
+fn sync_cm_detail_selection(ui: &AppWindow, st: &State, visible_idx: i32) {
+    let selected = usize::try_from(visible_idx)
+        .ok()
+        .and_then(|pos| st.cm_visible.get(pos).copied())
+        .and_then(|idx| st.cm_items.get(idx));
+    if let Some(it) = selected {
+        let reg_display = match &it.location {
+            LeftoverLocation::Registry { hive, key_path, .. } => format!(
+                "{}\\{key_path}",
+                if *hive == uninstaller_core::ipc::RegistryHive::Hkcu {
+                    "HKCU"
+                } else {
+                    "HKLM"
+                }
+            ),
+            _ => it.location.display_path(),
+        };
+        ui.set_cm_detail_title(format!("{} · {}", it.label, it.container_label).into());
+        ui.set_cm_detail_reg_path(reg_display.into());
+        ui.set_cm_detail_target(it.raw_target.clone().into());
+    } else {
+        ui.set_cm_selected_index(-1);
+        ui.set_cm_detail_title("".into());
+        ui.set_cm_detail_reg_path("".into());
+        ui.set_cm_detail_target("".into());
+    }
+}
+
+fn spawn_startup_scan(ui: &AppWindow) {
+    ui.set_startup_loading(true);
+    ui.set_startup_status_text("正在扫描系统启动项（Run/启动文件夹/计划任务/第三方服务）…".into());
+    let apps = with_state(|st| st.apps.clone());
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let t0 = Instant::now();
+        let opts = uninstaller_core::startup::StartupScanOptions {
+            installed_apps: apps,
+            ..Default::default()
+        };
+        let items = uninstaller_core::scan_startup_items(&opts);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            let count = items.len();
+            with_state(|st| {
+                st.startup_items = items;
+                st.startup_loaded_once = true;
+                apply_startup_view(&ui, st);
+            });
+            ui.set_startup_loading(false);
+            ui.set_startup_status_text(
+                format!("启动项枚举完成（共 {count} 项，耗时 {elapsed_ms:.0} ms）").into(),
+            );
+        });
+    });
+}
+
+fn spawn_cm_scan(ui: &AppWindow) {
+    ui.set_cm_loading(true);
+    ui.set_cm_status_text("正在枚举 HKCU / HKLM 右键菜单扩展与解析本地化标签…".into());
+    let apps = with_state(|st| st.apps.clone());
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let t0 = Instant::now();
+        let items = uninstaller_core::scan_context_menu_items(&apps);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            let count = items.len();
+            with_state(|st| {
+                st.cm_items = items;
+                st.cm_loaded_once = true;
+                apply_cm_view(&ui, st);
+            });
+            ui.set_cm_loading(false);
+            ui.set_cm_status_text(
+                format!("右键菜单扫描完成（共 {count} 项，耗时 {elapsed_ms:.0} ms）").into(),
+            );
+        });
+    });
+}
+
+fn spawn_startup_toggle(ui: &AppWindow, id: String, target_enabled: bool) {
+    let maybe = with_state(|st| {
+        st.startup_items
+            .iter()
+            .find(|i| i.id == id)
+            .cloned()
+            .map(|item| (item, st.elevated_client.clone()))
+    });
+    let Some((item, client)) = maybe else {
+        return;
+    };
+    ui.set_startup_loading(true);
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let res =
+            uninstaller_core::set_startup_item_enabled(&item, target_enabled, false, Some(&client));
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            ui.set_startup_loading(false);
+            match res {
+                Ok(out) => {
+                    with_state(|st| {
+                        if let Some(found) = st.startup_items.iter_mut().find(|i| i.id == id) {
+                            found.enabled = out.enabled;
+                        }
+                        apply_startup_view(&ui, st);
+                    });
+                    ui.set_startup_status_text(out.message.clone().into());
+                    ui.set_status_text(out.message.into());
+                }
+                Err(err) => {
+                    let msg = format!("切换启动项状态失败：{err}");
+                    ui.set_startup_status_text(msg.clone().into());
+                    ui.set_status_text(msg.into());
+                }
+            }
+        });
+    });
+}
+
+fn spawn_startup_delete(ui: &AppWindow, id: String) {
+    let maybe = with_state(|st| {
+        st.startup_items
+            .iter()
+            .find(|i| i.id == id)
+            .cloned()
+            .map(|item| (item, st.elevated_client.clone()))
+    });
+    let Some((item, client)) = maybe else {
+        return;
+    };
+    ui.set_startup_loading(true);
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let res = uninstaller_core::delete_startup_items(&[item], false, Some(&client));
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            ui.set_startup_loading(false);
+            match res {
+                Ok(rep) if rep.deleted_count > 0 => {
+                    with_state(|st| {
+                        st.startup_items.retain(|i| i.id != id);
+                        apply_startup_view(&ui, st);
+                    });
+                    spawn_undo_refresh(&ui, false);
+                    let msg = "已将启动项备份并移入自管隔离区（可在「撤销中心」一键还原）";
+                    ui.set_startup_status_text(msg.into());
+                    ui.set_status_text(msg.into());
+                }
+                Ok(rep) => {
+                    let reason = rep
+                        .failed_items
+                        .first()
+                        .map(|(_, r)| r.as_str())
+                        .unwrap_or("未删除任何条目");
+                    let msg = format!("删除启动项未执行：{reason}");
+                    ui.set_startup_status_text(msg.clone().into());
+                    ui.set_status_text(msg.into());
+                }
+                Err(err) => {
+                    let msg = format!("隔离删除启动项失败：{err}");
+                    ui.set_startup_status_text(msg.clone().into());
+                    ui.set_status_text(msg.into());
+                }
+            }
+        });
+    });
+}
+
+fn spawn_cm_toggle(ui: &AppWindow, id: String, target_enabled: bool) {
+    let maybe = with_state(|st| {
+        st.cm_items
+            .iter()
+            .find(|i| i.id == id)
+            .cloned()
+            .map(|item| (item, st.elevated_client.clone()))
+    });
+    let Some((item, client)) = maybe else {
+        return;
+    };
+    ui.set_cm_loading(true);
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let res =
+            uninstaller_core::set_context_menu_enabled(&item, target_enabled, false, Some(&client));
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            ui.set_cm_loading(false);
+            match res {
+                Ok(out) => {
+                    with_state(|st| {
+                        if let Some(found) = st.cm_items.iter_mut().find(|i| i.id == id) {
+                            found.enabled = out.enabled;
+                        }
+                        apply_cm_view(&ui, st);
+                    });
+                    ui.set_cm_status_text(out.message.clone().into());
+                    ui.set_status_text(out.message.into());
+                }
+                Err(err) => {
+                    let msg = format!("切换右键菜单状态失败：{err}");
+                    ui.set_cm_status_text(msg.clone().into());
+                    ui.set_status_text(msg.into());
+                }
+            }
+        });
+    });
+}
+
+fn spawn_cm_delete_items(
+    ui: &AppWindow,
+    items_to_delete: Vec<uninstaller_core::startup::ContextMenuItem>,
+    action_label: String,
+) {
+    if items_to_delete.is_empty() {
+        return;
+    }
+    let client = with_state(|st| st.elevated_client.clone());
+    let deleted_ids: HashSet<String> = items_to_delete.iter().map(|i| i.id.clone()).collect();
+    ui.set_cm_loading(true);
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let res = uninstaller_core::delete_broken_context_menu_items(
+            &items_to_delete,
+            false,
+            Some(&client),
+        );
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            ui.set_cm_loading(false);
+            match res {
+                Ok(rep) if rep.deleted_count > 0 => {
+                    let failed_set: HashSet<String> =
+                        rep.failed_items.iter().map(|(id, _)| id.clone()).collect();
+                    with_state(|st| {
+                        st.cm_items.retain(|it| {
+                            !deleted_ids.contains(&it.id) || failed_set.contains(&it.id)
+                        });
+                        apply_cm_view(&ui, st);
+                    });
+                    spawn_undo_refresh(&ui, false);
+                    let msg = format!(
+                        "{action_label}完成（共移入隔离区 {} 项，支持在「撤销中心」还原）",
+                        rep.deleted_count
+                    );
+                    ui.set_cm_status_text(msg.clone().into());
+                    ui.set_status_text(msg.into());
+                }
+                Ok(rep) => {
+                    let reason = rep
+                        .failed_items
+                        .first()
+                        .map(|(_, r)| r.as_str())
+                        .unwrap_or("未删除任何条目");
+                    let msg = format!("{action_label}未执行：{reason}");
+                    ui.set_cm_status_text(msg.clone().into());
+                    ui.set_status_text(msg.into());
+                }
+                Err(err) => {
+                    let msg = format!("{action_label}失败：{err}");
+                    ui.set_cm_status_text(msg.clone().into());
+                    ui.set_status_text(msg.into());
+                }
+            }
+        });
+    });
 }
 
 fn main() -> Result<(), slint::PlatformError> {
     if let Some(worker_res) = worker::maybe_run_from_args(std::env::args().skip(1)) {
         if let Err(err) = worker_res {
             eprintln!("[elevated-worker] 退出：{err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    if let Some(tray_res) = tray_monitor::maybe_run_from_args(std::env::args_os().skip(1)) {
+        if let Err(err) = tray_res {
+            eprintln!("[tray-monitor] 退出：{err}");
             std::process::exit(1);
         }
         return Ok(());
@@ -4347,6 +4763,9 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_settings_log_dir_text(default_log_dir().display().to_string().into());
         sync_settings_to_ui(&ui, &settings);
         ui.set_settings_unlock_menu_enabled(unlock_ui::is_explorer_context_menu_enabled());
+        ui.set_settings_tray_monitor_enabled(
+            settings.startup_tray_monitor && uninstaller_core::is_tray_monitor_autostart_enabled(),
+        );
         ui.set_settings_status_message("".into());
         ui.set_settings_drawer_visible(true);
     });
@@ -4388,12 +4807,14 @@ fn main() -> Result<(), slint::PlatformError> {
     let weak = ui.as_weak();
     ui.on_settings_save_requested(move |theme_idx, lang_idx, days, gb, rp| {
         let ui = weak.unwrap();
+        let tray_monitor_flag = with_state(|st| st.settings.startup_tray_monitor);
         let next_settings = AppSettings {
             theme: AppTheme::from_index(theme_idx),
             language: AppLanguage::from_index(lang_idx),
             quarantine_retention_days: u64::try_from(days.max(1)).unwrap_or(14),
             quarantine_max_gb: u64::try_from(gb.max(1)).unwrap_or(5),
             create_restore_point_before_batch: rp,
+            startup_tray_monitor: tray_monitor_flag,
         }
         .normalized();
 
@@ -4469,6 +4890,175 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_status_text(msg.into());
             }
         }
+    });
+
+    // 自启动轻量托盘监控开关（可选、默认关闭，修改 HKCU\...\Run 并实时启停 --tray-monitor）
+    let weak = ui.as_weak();
+    ui.on_settings_toggle_tray_monitor(move |enabled| {
+        let ui = weak.unwrap();
+        let res: Result<String, String> = (|| {
+            let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
+            uninstaller_core::set_tray_monitor_autostart(&exe, enabled)
+                .map_err(|e| e.to_string())?;
+            with_state(|st| {
+                st.settings.startup_tray_monitor = enabled;
+                let _ = st.settings.save_default();
+                st.startup_loaded_once = false;
+            });
+            if enabled {
+                let _ = tray_monitor::ensure_tray_monitor_running(&exe);
+                Ok("已开启开机自启动监控并激活系统托盘守护（--tray-monitor）".to_owned())
+            } else {
+                let _ = tray_monitor::stop_tray_monitor_process();
+                Ok("已关闭开机自启动监控并退出托盘守护".to_owned())
+            }
+        })();
+        match res {
+            Ok(msg) => {
+                ui.set_settings_tray_monitor_enabled(enabled);
+                ui.set_settings_status_message(msg.clone().into());
+                ui.set_status_text(msg.into());
+            }
+            Err(err) => {
+                let actual = uninstaller_core::is_tray_monitor_autostart_enabled();
+                ui.set_settings_tray_monitor_enabled(actual);
+                let msg = format!("切换自启动监控失败：{err}");
+                ui.set_settings_status_message(msg.clone().into());
+                ui.set_status_text(msg.into());
+            }
+        }
+    });
+
+    // 顶层视图切换与启动项 / 右键菜单交互回调
+    let weak = ui.as_weak();
+    ui.on_main_nav_tab_changed(move |tab_idx| {
+        let ui = weak.unwrap();
+        if tab_idx == 1 {
+            let need_scan = with_state(|st| !st.startup_loaded_once);
+            if need_scan {
+                spawn_startup_scan(&ui);
+            }
+        } else if tab_idx == 2 {
+            let need_scan = with_state(|st| !st.cm_loaded_once);
+            if need_scan {
+                spawn_cm_scan(&ui);
+            }
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_startup_refresh_requested(move || {
+        let ui = weak.unwrap();
+        spawn_startup_scan(&ui);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_startup_filter_changed(move |filter_idx| {
+        let ui = weak.unwrap();
+        with_state(|st| {
+            st.startup_filter_index = filter_idx;
+            apply_startup_view(&ui, st);
+        });
+    });
+
+    let weak = ui.as_weak();
+    ui.on_startup_search_changed(move |q: SharedString| {
+        let ui = weak.unwrap();
+        with_state(|st| {
+            st.startup_search = q.to_string();
+            apply_startup_view(&ui, st);
+        });
+    });
+
+    let weak = ui.as_weak();
+    ui.on_startup_row_selected(move |vis_idx| {
+        let ui = weak.unwrap();
+        with_state(|st| sync_startup_detail_selection(&ui, st, vis_idx));
+    });
+
+    let weak = ui.as_weak();
+    ui.on_startup_toggle_enabled_requested(move |id: SharedString, enabled| {
+        let ui = weak.unwrap();
+        spawn_startup_toggle(&ui, id.to_string(), enabled);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_startup_delete_requested(move |id: SharedString| {
+        let ui = weak.unwrap();
+        spawn_startup_delete(&ui, id.to_string());
+    });
+
+    let weak = ui.as_weak();
+    ui.on_startup_locate_target_requested(move |id: SharedString| {
+        let ui = weak.unwrap();
+        let target_str = with_state(|st| {
+            st.startup_items
+                .iter()
+                .find(|i| i.id == id.as_str())
+                .and_then(|i| i.target_path.as_ref())
+                .map(|p| p.display().to_string())
+        });
+        if let Some(path_str) = target_str {
+            open_leftover_location(&ui, &path_str);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_cm_refresh_requested(move || {
+        let ui = weak.unwrap();
+        spawn_cm_scan(&ui);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_cm_filter_changed(move |filter_idx| {
+        let ui = weak.unwrap();
+        with_state(|st| {
+            st.cm_filter_index = filter_idx;
+            apply_cm_view(&ui, st);
+        });
+    });
+
+    let weak = ui.as_weak();
+    ui.on_cm_search_changed(move |q: SharedString| {
+        let ui = weak.unwrap();
+        with_state(|st| {
+            st.cm_search = q.to_string();
+            apply_cm_view(&ui, st);
+        });
+    });
+
+    let weak = ui.as_weak();
+    ui.on_cm_row_selected(move |vis_idx| {
+        let ui = weak.unwrap();
+        with_state(|st| sync_cm_detail_selection(&ui, st, vis_idx));
+    });
+
+    let weak = ui.as_weak();
+    ui.on_cm_toggle_enabled_requested(move |id: SharedString, enabled| {
+        let ui = weak.unwrap();
+        spawn_cm_toggle(&ui, id.to_string(), enabled);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_cm_delete_requested(move |id: SharedString| {
+        let ui = weak.unwrap();
+        let maybe_item = with_state(|st| st.cm_items.iter().find(|i| i.id == id.as_str()).cloned());
+        if let Some(it) = maybe_item {
+            spawn_cm_delete_items(&ui, vec![it], "清理右键菜单项".to_owned());
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_cm_cleanup_broken_requested(move || {
+        let ui = weak.unwrap();
+        let broken: Vec<_> = with_state(|st| {
+            st.cm_items
+                .iter()
+                .filter(|i| i.is_broken)
+                .cloned()
+                .collect()
+        });
+        spawn_cm_delete_items(&ui, broken, "一键清理失效断链右键菜单".to_owned());
     });
 
     // 按文件夹 / .exe 强制清理（P2-3 ForceCleanDialog）
@@ -5535,5 +6125,30 @@ mod tests {
         };
         st.recompute();
         assert_eq!(st.visible, vec![0]);
+    }
+
+    #[test]
+    fn startup_and_context_menu_views_compile_cleanly() {
+        slint::slint! {
+            #[edition = "1.19"]
+            import { StartupView, StartupRowUi } from "ui/startup_view.slint";
+            import { ContextMenuView, ContextMenuRowUi } from "ui/context_menu_view.slint";
+            export component P33ViewsHarness inherits Window {
+                width: 960px;
+                height: 640px;
+                StartupView {
+                    width: 480px;
+                    height: 640px;
+                    total-count: 1;
+                }
+                ContextMenuView {
+                    x: 480px;
+                    width: 480px;
+                    height: 640px;
+                    broken-count: 1;
+                }
+            }
+        }
+        let _ = std::any::type_name::<P33ViewsHarness>();
     }
 }

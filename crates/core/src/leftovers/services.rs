@@ -277,7 +277,10 @@ pub fn resolve_svchost_service_dll_in_key(params_key: &Key, system_root: &Path) 
     Some(parsed.executable_path)
 }
 
-fn resolve_svchost_service_dll(service_name: &str, system_root: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_svchost_service_dll(
+    service_name: &str,
+    system_root: &Path,
+) -> Option<PathBuf> {
     let sub = format!(r"SYSTEM\CurrentControlSet\Services\{service_name}\Parameters");
     let key = LOCAL_MACHINE.options().read().open(&sub).ok()?;
     resolve_svchost_service_dll_in_key(&key, system_root)
@@ -416,13 +419,13 @@ pub(crate) fn scan_services(
 }
 
 #[derive(Debug)]
-struct EnumeratedService {
-    service_name: String,
-    display_name: String,
-    service_type: u32,
+pub(crate) struct EnumeratedService {
+    pub(crate) service_name: String,
+    pub(crate) display_name: String,
+    pub(crate) service_type: u32,
 }
 
-fn enum_all_services(scm: SC_HANDLE) -> Result<Vec<EnumeratedService>, String> {
+pub(crate) fn enum_all_services(scm: SC_HANDLE) -> Result<Vec<EnumeratedService>, String> {
     let mut bytes_needed = 0u32;
     let mut count = 0u32;
     let mut resume = 0u32;
@@ -574,7 +577,7 @@ fn query_service_description_readonly(svc: SC_HANDLE) -> String {
     pwstr_to_string(desc.lpDescription)
 }
 
-fn pwstr_to_string(p: PWSTR) -> String {
+pub(crate) fn pwstr_to_string(p: PWSTR) -> String {
     if p.is_null() {
         return String::new();
     }

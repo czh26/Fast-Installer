@@ -321,6 +321,7 @@ pub fn maybe_run_from_args_list(args: &[OsString]) -> Option<i32> {
     if crate::drag_drop::parse_locate_arg(args.iter().skip(1).map(|a| a.to_string_lossy()))
         .is_some()
         || crate::unlock_ui::parse_unlock_args(args.iter().skip(1)).is_some()
+        || crate::tray_monitor::is_tray_monitor_args(args.iter().skip(1))
     {
         return None;
     }

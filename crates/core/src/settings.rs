@@ -155,6 +155,9 @@ pub struct AppSettings {
     pub quarantine_max_gb: u64,
     /// 批量卸载队列开始前是否异步尝试创建 Windows 系统还原点（默认关闭）。
     pub create_restore_point_before_batch: bool,
+    /// 是否启用轻量后台自启动监控托盘守护（默认关闭；开启后随开机启动并通过托盘气泡提示新增启动项）。
+    #[serde(default)]
+    pub startup_tray_monitor: bool,
 }
 
 impl Default for AppSettings {
@@ -165,6 +168,7 @@ impl Default for AppSettings {
             quarantine_retention_days: DEFAULT_RETENTION_DAYS,
             quarantine_max_gb: DEFAULT_QUARANTINE_MAX_GB.max(1),
             create_restore_point_before_batch: false,
+            startup_tray_monitor: false,
         }
     }
 }
@@ -316,6 +320,7 @@ mod tests {
         assert_eq!(fallback.quarantine_retention_days, 14);
         assert_eq!(fallback.quarantine_max_gb, 5);
         assert!(!fallback.create_restore_point_before_batch);
+        assert!(!fallback.startup_tray_monitor);
 
         // 2) 保存越界数值时应自动归一化并往返一致
         let custom = AppSettings {
@@ -324,6 +329,7 @@ mod tests {
             quarantine_retention_days: 0,
             quarantine_max_gb: 9999,
             create_restore_point_before_batch: true,
+            startup_tray_monitor: true,
         };
         custom.save_to(&file).unwrap();
 
@@ -333,6 +339,7 @@ mod tests {
         assert_eq!(loaded.quarantine_retention_days, MIN_RETENTION_DAYS);
         assert_eq!(loaded.quarantine_max_gb, MAX_QUARANTINE_MAX_GB);
         assert!(loaded.create_restore_point_before_batch);
+        assert!(loaded.startup_tray_monitor);
 
         let policy = loaded.retention_policy();
         assert_eq!(policy.max_age_days, MIN_RETENTION_DAYS);
@@ -349,6 +356,7 @@ mod tests {
         assert_eq!(partial.quarantine_retention_days, 14);
         assert_eq!(partial.quarantine_max_gb, 5);
         assert!(!partial.create_restore_point_before_batch);
+        assert!(!partial.startup_tray_monitor);
 
         // 4) 损坏 JSON 容错加载返回默认值
         fs::write(&file, b"{broken json").unwrap();

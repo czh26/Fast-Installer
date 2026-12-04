@@ -105,6 +105,7 @@ export component SettingsDrawer inherits Rectangle {
     in-out property <int> max-gb: 5;
     in-out property <bool> restore-point-before-batch: false;
     in-out property <bool> explorer-unlock-menu-enabled: false;
+    in-out property <bool> startup-tray-monitor-enabled: false;
     in property <string> status-message: "";
 
     callback close-requested();
@@ -116,6 +117,7 @@ export component SettingsDrawer inherits Rectangle {
     callback open-log-dir-requested();
     callback copy-data-dir-requested(string);
     callback toggle-explorer-unlock-menu(bool);
+    callback toggle-startup-tray-monitor(bool);
 
     private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
 
@@ -609,6 +611,41 @@ export component SettingsDrawer inherits Rectangle {
 
                                 Text {
                                     text: @tr("说明：仅写入当前用户 HKCU\\Software\\Classes\\*\\shell\\FastUnlock 与 Directory\\shell\\FastUnlock，无需管理员权限；多选文件时自动 250ms 合并到同一解除占用窗口。");
+                                    font-size: 11px;
+                                    color: root.dark ? #9CA3AF : #6B7280;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // 2.6 开机自启动实时托盘监控（可选、默认关闭）
+                        Rectangle {
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Palette.border;
+                            background: root.dark ? #FFFFFF06 : #F8FAFC;
+
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 6px;
+
+                                Text {
+                                    text: @tr("自启动后台监控（轻量托盘守护，默认关闭）");
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                    color: Palette.foreground;
+                                }
+
+                                CheckBox {
+                                    text: @tr("开启轻量托盘自启动监控（开机运行 --tray-monitor）");
+                                    checked <=> root.startup-tray-monitor-enabled;
+                                    toggled => {
+                                        root.toggle-startup-tray-monitor(self.checked);
+                                    }
+                                }
+
+                                Text {
+                                    text: @tr("说明：开启后写入 HKCU\\...\\Run（FastUninstallerTrayMonitor），兼容 Windows StartupApproved 禁用且可从「启动项」页面关闭。托盘模式不加载主界面与软件列表，发现新增开机启动项时弹出气泡并提供「保留 / 立即禁用」。");
                                     font-size: 11px;
                                     color: root.dark ? #9CA3AF : #6B7280;
                                     wrap: word-wrap;

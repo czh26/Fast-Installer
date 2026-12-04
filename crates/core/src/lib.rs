@@ -34,6 +34,7 @@ pub mod safety;
 pub mod search;
 pub mod settings;
 pub mod sources;
+pub mod startup;
 pub mod trace;
 pub mod uninstall;
 pub mod unlock;
@@ -133,6 +134,29 @@ pub use sources::{
     WingetEntry, WingetLocalDbInfo, annotate_with_winget, inspect_local_state_dbs,
     is_scoop_available, is_winget_available, scan_all_sources, scan_primary_sources,
     uninstall_uwp_package, uninstall_uwp_package_with_progress,
+};
+pub use startup::{
+    CONTEXT_MENU_ALLOWED_CONTAINERS, ContextMenuDeleteReport, ContextMenuItem, ContextMenuKind,
+    ContextMenuScanRoot, ContextMenuScope, ContextMenuToggleOutcome,
+    DEFAULT_TRAY_MONITOR_EVENT_NAME, DEFAULT_TRAY_MONITOR_MUTEX_NAME, DetectionActionState,
+    FolderStartupSnapshot, ProcessMemoryReport, RegistryRunSnapshot, StartupApprovedKey,
+    StartupApprovedState, StartupDeleteReport, StartupDetection, StartupDisabledServiceRecord,
+    StartupDisabledServicesStore, StartupError, StartupItem, StartupMonitorConfig,
+    StartupMonitorHandle, StartupScanOptions, StartupSnapshot, StartupSnapshotDiff,
+    StartupSourceKind, StartupToggleOutcome, TRAY_MONITOR_RUN_VALUE_NAME, TaskStartupSnapshot,
+    capture_folder_snapshot, capture_registry_run_snapshot, capture_startup_baseline,
+    delete_broken_context_menu_items, delete_broken_context_menu_items_with_options,
+    delete_startup_items, delete_startup_items_with_options, diff_folder_snapshots,
+    diff_registry_run_snapshots, diff_task_snapshots, encode_startup_approved_disabled,
+    encode_startup_approved_enabled, is_tray_monitor_autostart_enabled,
+    is_tray_monitor_autostart_enabled_at, parse_startup_approved_bytes, query_process_memory_info,
+    query_startup_approved_at, resolve_indirect_string, scan_context_menu_items,
+    scan_context_menu_items_at, scan_startup_items, set_context_menu_enabled,
+    set_context_menu_enabled_at, set_startup_approved_at, set_startup_item_enabled,
+    set_startup_item_enabled_with_store, set_tray_monitor_autostart, set_tray_monitor_autostart_at,
+    start_startup_monitor, worker_exec_context_menu_set_extension_blocked,
+    worker_exec_context_menu_set_legacy_disable, worker_exec_startup_set_approved,
+    worker_exec_startup_set_service_start_type, worker_exec_startup_set_task_enabled,
 };
 pub use trace::{
     ActiveTraceSession, DEFAULT_MSI_IDLE_WAIT_MS, DEFAULT_USN_MAX_RECORDS_PER_VOLUME,

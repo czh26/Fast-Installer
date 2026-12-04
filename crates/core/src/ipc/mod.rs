@@ -503,6 +503,10 @@ pub(crate) fn validate_and_normalize_reg_value_parent(
             lower_unwrapped.as_str(),
             "software\\microsoft\\windows\\currentversion\\run"
                 | "software\\microsoft\\windows\\currentversion\\runonce"
+                | "software\\microsoft\\windows\\currentversion\\explorer\\startupapproved\\run"
+                | "software\\microsoft\\windows\\currentversion\\explorer\\startupapproved\\run32"
+                | "software\\microsoft\\windows\\currentversion\\explorer\\startupapproved\\startupfolder"
+                | "software\\microsoft\\windows\\currentversion\\shell extensions\\blocked"
                 | "software\\registeredapplications"
                 | "software\\microsoft\\windows\\currentversion\\shareddlls"
                 | "software\\microsoft\\windows\\currentversion\\installer\\folders"
@@ -525,8 +529,25 @@ fn is_protected_registry_path(hive: RegistryHive, lower: &str) -> bool {
     const EXACT_PROTECTED: &[&str] = &[
         "software\\classes",
         "software\\classes\\*",
+        "software\\classes\\*\\shell",
+        "software\\classes\\*\\shellex",
+        "software\\classes\\*\\shellex\\contextmenuhandlers",
         "software\\classes\\directory",
+        "software\\classes\\directory\\shell",
+        "software\\classes\\directory\\shellex",
+        "software\\classes\\directory\\shellex\\contextmenuhandlers",
+        "software\\classes\\directory\\background",
+        "software\\classes\\directory\\background\\shell",
+        "software\\classes\\directory\\background\\shellex",
+        "software\\classes\\directory\\background\\shellex\\contextmenuhandlers",
+        "software\\classes\\drive",
+        "software\\classes\\drive\\shell",
         "software\\classes\\folder",
+        "software\\classes\\folder\\shell",
+        "software\\classes\\allfilesystemobjects",
+        "software\\classes\\allfilesystemobjects\\shell",
+        "software\\classes\\allfilesystemobjects\\shellex",
+        "software\\classes\\allfilesystemobjects\\shellex\\contextmenuhandlers",
         "software\\classes\\exefile",
         "software\\classes\\clsid",
         "software\\classes\\typelib",
@@ -543,6 +564,11 @@ fn is_protected_registry_path(hive: RegistryHive, lower: &str) -> bool {
         "software\\microsoft\\windows\\currentversion\\uninstall",
         "software\\microsoft\\windows\\currentversion\\run",
         "software\\microsoft\\windows\\currentversion\\runonce",
+        "software\\microsoft\\windows\\currentversion\\explorer\\startupapproved",
+        "software\\microsoft\\windows\\currentversion\\explorer\\startupapproved\\run",
+        "software\\microsoft\\windows\\currentversion\\explorer\\startupapproved\\run32",
+        "software\\microsoft\\windows\\currentversion\\explorer\\startupapproved\\startupfolder",
+        "software\\microsoft\\windows\\currentversion\\shell extensions\\blocked",
         "software\\microsoft\\windows\\currentversion\\app paths",
         "software\\microsoft\\windows\\currentversion\\shareddlls",
         "software\\microsoft\\windows\\currentversion\\installer",
