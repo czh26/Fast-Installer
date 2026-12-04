@@ -63,19 +63,55 @@ const CRITICAL_SYSTEM_EXE_NAMES: &[&str] = &[
 /// 文件占用探测与解除过程中的错误类型。
 #[derive(Debug, Error)]
 pub enum UnlockError {
-    /// 试图关闭或强杀受硬编码保护的系统关键进程。
-    #[error("安全策略禁止结束系统关键进程：{name}（PID={pid}）")]
+    /// 试图关闭句柄或强杀受硬编码保护的系统关键进程。
+    #[error("安全策略禁止操作系统关键进程：{name}（PID={pid}），仅允许安排重启后删除/重命名")]
     CriticalSystemProcessProtected { pid: u32, name: String },
 
-    /// 传入参数不合法（例如试图结束卸载器自身进程）。
+    /// 目标进程受内核 PPL（Protected Process Light）或权限边界保护。
+    #[error("目标进程受系统保护（{name}，PID={pid}）：{reason}")]
+    ProtectedProcess {
+        pid: u32,
+        name: String,
+        reason: String,
+    },
+
+    /// 传入参数不合法（例如试图结束卸载器自身进程或空句柄）。
     #[error("非法解锁参数：{0}")]
     InvalidArgument(String),
+
+    /// 当前操作需要管理员权限但未提供提权客户端。
+    #[error("当前操作需要管理员权限：{0}")]
+    ElevationRequired(String),
+
+    /// 用户在 UAC 授权提示中取消了提权。
+    #[error("已取消管理员提权")]
+    ElevationCancelled,
+
+    /// 提权 Worker IPC 通信或远端执行失败。
+    #[error("提权工作进程调用失败：{0}")]
+    Ipc(#[from] crate::ipc::IpcError),
+
+    /// 事务隔离区文件操作失败。
+    #[error("隔离区清理失败：{0}")]
+    Quarantine(#[from] crate::quarantine::QuarantineError),
+
+    /// 安全策略（如系统目录黑名单/白名单）阻止了目标文件操作。
+    #[error("安全策略阻止操作：{0}")]
+    Safety(#[from] crate::safety::SafetyError),
 
     /// Restart Manager API 调用失败。
     #[error("Restart Manager 调用失败（{context}，错误码 {code}）：{message}")]
     RestartManager {
         context: &'static str,
         code: u32,
+        message: String,
+    },
+
+    /// NT 内核原生 API 返回失败状态码。
+    #[error("NT 内核调用失败（{context}，NTSTATUS={status:#010x}）：{message}")]
+    NtStatus {
+        context: &'static str,
+        status: i32,
         message: String,
     },
 
@@ -93,7 +129,10 @@ pub enum UnlockError {
 }
 
 impl UnlockError {
-    fn from_rm_error(context: &'static str, err: windows::Win32::Foundation::WIN32_ERROR) -> Self {
+    pub(crate) fn from_rm_error(
+        context: &'static str,
+        err: windows::Win32::Foundation::WIN32_ERROR,
+    ) -> Self {
         let win_err = WinError::from(err);
         Self::RestartManager {
             context,
@@ -102,7 +141,7 @@ impl UnlockError {
         }
     }
 
-    fn from_win32_error(context: &'static str, err: WinError) -> Self {
+    pub(crate) fn from_win32_error(context: &'static str, err: WinError) -> Self {
         Self::Win32 {
             context,
             code: err.code().0 as u32,
@@ -188,12 +227,12 @@ pub struct ShutdownReport {
 }
 
 /// RAII 包装 Restart Manager 会话句柄，析构时自动调用 `RmEndSession`。
-struct RmSession {
-    handle: u32,
+pub(crate) struct RmSession {
+    pub(crate) handle: u32,
 }
 
 impl RmSession {
-    fn start() -> Result<Self, UnlockError> {
+    pub(crate) fn start() -> Result<Self, UnlockError> {
         let mut handle = 0u32;
         let mut session_key = [0u16; (CCH_RM_SESSION_KEY as usize) + 1];
         // SAFETY: `handle` 为有效可写 `u32`，`session_key` 长度满足 `CCH_RM_SESSION_KEY + 1`。
@@ -570,7 +609,7 @@ fn push_unique_win32_path(path: &Path, out: &mut Vec<String>, seen_lower: &mut H
     }
 }
 
-fn strip_verbatim_prefix(path: &str) -> String {
+pub(crate) fn strip_verbatim_prefix(path: &str) -> String {
     if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{unc}")
     } else if let Some(rest) = path.strip_prefix(r"\\?\") {
@@ -580,7 +619,7 @@ fn strip_verbatim_prefix(path: &str) -> String {
     }
 }
 
-fn query_process_exe_path(pid: u32) -> Option<String> {
+pub(crate) fn query_process_exe_path(pid: u32) -> Option<String> {
     if pid == 0 || pid == 4 {
         return None;
     }
@@ -603,7 +642,7 @@ fn query_process_exe_path(pid: u32) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
-fn snapshot_process_exe_names() -> std::collections::HashMap<u32, String> {
+pub(crate) fn snapshot_process_exe_names() -> std::collections::HashMap<u32, String> {
     let mut map = std::collections::HashMap::new();
     // SAFETY: 创建全系统进程快照，返回句柄由 `OwnedHandle` 管理。
     let Ok(raw_snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
@@ -636,14 +675,14 @@ fn snapshot_process_exe_names() -> std::collections::HashMap<u32, String> {
     map
 }
 
-fn query_process_creation_time(pid: u32) -> Option<u64> {
+pub(crate) fn query_process_creation_time(pid: u32) -> Option<u64> {
     // SAFETY: 仅申请 `PROCESS_QUERY_LIMITED_INFORMATION`，由 `OwnedHandle` 释放。
     let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let handle = OwnedHandle::from_raw(raw)?;
     query_handle_creation_time(&handle)
 }
 
-fn query_handle_creation_time(handle: &OwnedHandle) -> Option<u64> {
+pub(crate) fn query_handle_creation_time(handle: &OwnedHandle) -> Option<u64> {
     let mut creation = FILETIME::default();
     let mut exit = FILETIME::default();
     let mut kernel = FILETIME::default();
@@ -670,7 +709,7 @@ fn resolve_creation_time(locker: &Locker) -> Option<u64> {
     }
 }
 
-fn is_target_process_alive(pid: u32, expected_creation_time: u64) -> bool {
+pub(crate) fn is_target_process_alive(pid: u32, expected_creation_time: u64) -> bool {
     // SAFETY: 仅申请同步与有限查询权限，句柄由 `OwnedHandle` 接管。
     let Ok(raw) = (unsafe {
         OpenProcess(
@@ -697,7 +736,7 @@ fn is_target_process_alive(pid: u32, expected_creation_time: u64) -> bool {
     unsafe { WaitForSingleObject(handle.raw(), 0) == windows::Win32::Foundation::WAIT_TIMEOUT }
 }
 
-fn wait_for_processes_exit(lockers: &[&Locker], max_wait: Duration) {
+pub(crate) fn wait_for_processes_exit(lockers: &[&Locker], max_wait: Duration) {
     let start = Instant::now();
     while start.elapsed() < max_wait {
         if lockers
@@ -710,7 +749,10 @@ fn wait_for_processes_exit(lockers: &[&Locker], max_wait: Duration) {
     }
 }
 
-fn terminate_target_process(pid: u32, expected_creation_time: u64) -> Result<(), UnlockError> {
+pub(crate) fn terminate_target_process(
+    pid: u32,
+    expected_creation_time: u64,
+) -> Result<(), UnlockError> {
     // SAFETY: 申请终结与查询/同步权限，句柄交由 `OwnedHandle` 管理。
     let raw = unsafe {
         OpenProcess(
@@ -764,7 +806,7 @@ unsafe extern "system" fn enum_window_post_close(hwnd: HWND, lparam: LPARAM) -> 
     BOOL(1)
 }
 
-fn send_wm_close_to_pid(pid: u32) -> bool {
+pub(crate) fn send_wm_close_to_pid(pid: u32) -> bool {
     let mut state = EnumWindowsState {
         target_pid: pid,
         posted: false,
@@ -775,16 +817,16 @@ fn send_wm_close_to_pid(pid: u32) -> bool {
     state.posted
 }
 
-fn utf16_array_to_string(buf: &[u16]) -> String {
+pub(crate) fn utf16_array_to_string(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end]).trim().to_owned()
 }
 
-fn filetime_to_u64(ft: FILETIME) -> u64 {
+pub(crate) fn filetime_to_u64(ft: FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
 }
 
-fn u64_to_filetime(val: u64) -> FILETIME {
+pub(crate) fn u64_to_filetime(val: u64) -> FILETIME {
     FILETIME {
         dwLowDateTime: (val & 0xFFFF_FFFF) as u32,
         dwHighDateTime: (val >> 32) as u32,
@@ -809,7 +851,7 @@ fn is_windows_system32_dir(parent_lower: &str) -> bool {
     trimmed == sys32
 }
 
-fn system32_dir_lower() -> &'static str {
+pub(crate) fn system32_dir_lower() -> &'static str {
     static SYS32: OnceLock<String> = OnceLock::new();
     SYS32
         .get_or_init(|| {
@@ -826,7 +868,7 @@ fn system32_dir_lower() -> &'static str {
         .as_str()
 }
 
-fn windows_root_dir_lower() -> &'static str {
+pub(crate) fn windows_root_dir_lower() -> &'static str {
     static WINDIR: OnceLock<String> = OnceLock::new();
     WINDIR
         .get_or_init(|| {

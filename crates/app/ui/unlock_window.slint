@@ -1,0 +1,90 @@
+import { UnlockPanel, UnlockRowUi } from "./unlock_panel.slint";
+
+export { UnlockRowUi }
+
+// 独立轻量「解除文件占用」极速窗口（`uninstaller.exe unlock <路径...>` 入口直接创建并显示）。
+export component UnlockWindow inherits Window {
+    title: "解除文件占用 — Fast Uninstaller";
+    preferred-width: 900px;
+    preferred-height: 600px;
+    min-width: 720px;
+    min-height: 460px;
+
+    in property <string> target-summary: "";
+    in property <[string]> target-paths;
+    in property <int> target-count: 0;
+    in property <bool> multi-select-merging: false;
+    in property <bool> scanning: false;
+    in property <bool> deep-scanning: false;
+    in property <bool> action-busy: false;
+    in property <bool> deep-scan-included: false;
+    in property <bool> has-explorer-locker: false;
+    in property <bool> has-critical-locker: false;
+    in property <int> closeable-count: 0;
+    in property <string> status-message: "正在初始化占用扫描…";
+    in property <string> warning-banner: "";
+    in property <string> probe-stats-text: "";
+    in property <[UnlockRowUi]> rows;
+    in-out property <string> rename-dest-text: "";
+
+    in property <bool> confirm-visible: false;
+    in property <string> confirm-title: "";
+    in property <string> confirm-message: "";
+    in property <string> confirm-button-label: "确定执行";
+    in property <bool> confirm-danger: true;
+
+    callback refresh-requested();
+    callback deep-scan-requested();
+    callback close-all-requested();
+    callback close-handle-row-requested(string);
+    callback end-process-row-requested(string);
+    callback delete-on-reboot-requested();
+    callback unlock-and-delete-requested();
+    callback unlock-and-rename-requested(string);
+    callback restart-explorer-requested();
+    callback confirm-accepted();
+    callback confirm-cancelled();
+    callback close-requested();
+    callback copy-path-requested(string);
+
+    UnlockPanel {
+        width: 100%;
+        height: 100%;
+        target-summary: root.target-summary;
+        target-paths: root.target-paths;
+        target-count: root.target-count;
+        multi-select-merging: root.multi-select-merging;
+        scanning: root.scanning;
+        deep-scanning: root.deep-scanning;
+        action-busy: root.action-busy;
+        deep-scan-included: root.deep-scan-included;
+        has-explorer-locker: root.has-explorer-locker;
+        has-critical-locker: root.has-critical-locker;
+        closeable-count: root.closeable-count;
+        status-message: root.status-message;
+        warning-banner: root.warning-banner;
+        probe-stats-text: root.probe-stats-text;
+        rows: root.rows;
+        rename-dest-text <=> root.rename-dest-text;
+        show-close-button: true;
+        confirm-visible: root.confirm-visible;
+        confirm-title: root.confirm-title;
+        confirm-message: root.confirm-message;
+        confirm-button-label: root.confirm-button-label;
+        confirm-danger: root.confirm-danger;
+
+        refresh-requested => { root.refresh-requested(); }
+        deep-scan-requested => { root.deep-scan-requested(); }
+        close-all-requested => { root.close-all-requested(); }
+        close-handle-row-requested(id) => { root.close-handle-row-requested(id); }
+        end-process-row-requested(id) => { root.end-process-row-requested(id); }
+        delete-on-reboot-requested => { root.delete-on-reboot-requested(); }
+        unlock-and-delete-requested => { root.unlock-and-delete-requested(); }
+        unlock-and-rename-requested(dest) => { root.unlock-and-rename-requested(dest); }
+        restart-explorer-requested => { root.restart-explorer-requested(); }
+        confirm-accepted => { root.confirm-accepted(); }
+        confirm-cancelled => { root.confirm-cancelled(); }
+        close-requested => { root.close-requested(); }
+        copy-path-requested(p) => { root.copy-path-requested(p); }
+    }
+}

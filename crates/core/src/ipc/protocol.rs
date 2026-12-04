@@ -260,6 +260,40 @@ pub enum Request {
         broadcast: bool,
         dry_run: bool,
     },
+    /// 提权执行全局内核句柄（三级过滤）与已加载模块/内存映射（Channels B+C）深度占用探测
+    UnlockDeepProbe {
+        paths: Vec<String>,
+        skip_pids: Vec<u32>,
+    },
+    /// 提权远程关闭指定进程的单个内核句柄（先强制核验关键系统进程禁区）
+    UnlockCloseHandle {
+        pid: u32,
+        handle_value: u64,
+        dry_run: bool,
+    },
+    /// 提权结束指定进程（先平滑关闭等待 3 秒，仅在 `force_kill=true` 时强杀，禁止触碰关键系统进程）
+    UnlockEndProcess {
+        pid: u32,
+        creation_time: u64,
+        force_kill: bool,
+        dry_run: bool,
+    },
+    /// 提权登记重启后重命名或移动文件（`MoveFileExW(..., MOVEFILE_DELAY_UNTIL_REBOOT)`）
+    UnlockRenameOnReboot {
+        from_path: String,
+        to_path: String,
+        replace_existing: bool,
+        dry_run: bool,
+    },
+    /// 提权执行解锁后的文件重命名或移动
+    UnlockMoveOrRename {
+        from_path: String,
+        to_path: String,
+        replace_existing: bool,
+        dry_run: bool,
+    },
+    /// 提权通过 Restart Manager 重启资源管理器
+    UnlockRestartExplorer { dry_run: bool },
     /// Debug 专用：创建或清理名为 `FastUninstallerTest_*` 的管理员手测系统对象
     #[cfg(debug_assertions)]
     DebugSetupTestObjects {
@@ -378,6 +412,33 @@ pub enum Response {
         backup_raw_bytes: Vec<u8>,
         backup_value_name: String,
         removed_index: Option<usize>,
+        message: String,
+    },
+    /// 对 [`Request::UnlockDeepProbe`] 的执行结果
+    UnlockDeepProbeResult {
+        result: Box<crate::unlock::DeepProbeResult>,
+    },
+    /// 对 [`Request::UnlockCloseHandle`] / [`Request::UnlockRenameOnReboot`] / [`Request::UnlockRestartExplorer`] 的执行结果
+    UnlockActionResult {
+        succeeded: bool,
+        dry_run: bool,
+        message: String,
+    },
+    /// 对 [`Request::UnlockEndProcess`] 的执行结果
+    UnlockEndProcessResult {
+        exited: bool,
+        closed_gracefully: bool,
+        terminated_forcefully: bool,
+        needs_force_confirmation: bool,
+        dry_run: bool,
+        message: String,
+    },
+    /// 对 [`Request::UnlockMoveOrRename`] 的执行结果
+    UnlockMoveResult {
+        succeeded: bool,
+        sharing_violation: bool,
+        access_denied: bool,
+        dry_run: bool,
         message: String,
     },
     /// Debug 专用测试对象操作结果
@@ -683,6 +744,34 @@ mod tests {
                 broadcast: true,
                 dry_run: true,
             },
+            Request::UnlockDeepProbe {
+                paths: vec![r"C:\Temp\locked.dll".to_owned()],
+                skip_pids: vec![1234],
+            },
+            Request::UnlockCloseHandle {
+                pid: 4321,
+                handle_value: 0x44,
+                dry_run: true,
+            },
+            Request::UnlockEndProcess {
+                pid: 4321,
+                creation_time: 123_456_789,
+                force_kill: false,
+                dry_run: true,
+            },
+            Request::UnlockRenameOnReboot {
+                from_path: r"C:\Temp\a.dll".to_owned(),
+                to_path: r"C:\Temp\b.dll".to_owned(),
+                replace_existing: true,
+                dry_run: true,
+            },
+            Request::UnlockMoveOrRename {
+                from_path: r"C:\Temp\a.dll".to_owned(),
+                to_path: r"C:\Temp\b.dll".to_owned(),
+                replace_existing: false,
+                dry_run: true,
+            },
+            Request::UnlockRestartExplorer { dry_run: true },
             Request::Shutdown,
         ];
 
@@ -793,6 +882,29 @@ mod tests {
                 backup_value_name: "Path".to_owned(),
                 removed_index: Some(1),
                 message: "已更新 PATH".to_owned(),
+            },
+            Response::UnlockDeepProbeResult {
+                result: Box::default(),
+            },
+            Response::UnlockActionResult {
+                succeeded: true,
+                dry_run: false,
+                message: "已关闭句柄".to_owned(),
+            },
+            Response::UnlockEndProcessResult {
+                exited: true,
+                closed_gracefully: true,
+                terminated_forcefully: false,
+                needs_force_confirmation: false,
+                dry_run: false,
+                message: "已平滑关闭进程".to_owned(),
+            },
+            Response::UnlockMoveResult {
+                succeeded: true,
+                sharing_violation: false,
+                access_denied: false,
+                dry_run: false,
+                message: "已重命名".to_owned(),
             },
             Response::Ack,
             Response::Error {
