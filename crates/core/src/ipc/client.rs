@@ -74,6 +74,14 @@ impl ElevatedClient {
         }
     }
 
+    /// 判断当前是否已持有一个活跃连接的提权 Worker 管道会话。
+    pub fn has_active_session(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
     /// 确保提权 Worker 已就绪；若尚未启动或已断开，则按需提权启动并完成 PID 与令牌握手。
     pub fn ensure_started(&self) -> Result<(), IpcError> {
         let user_ctx = self.get_or_capture_user_ctx()?;

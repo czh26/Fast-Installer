@@ -23,6 +23,7 @@ use uninstaller_core::quarantine::{
     worker_exec_restore_service_registry, worker_exec_restore_task,
     worker_exec_schedule_delete_on_reboot,
 };
+use uninstaller_core::trace::{worker_exec_query_usn_cursors, worker_exec_read_usn_delta};
 use uninstaller_core::uninstall::runner::{
     CommandSpec, IPC_ERR_CODE_MSI_BUSY, RunOptions, UninstallError, is_msi_command,
     is_msi_installer_busy, run_local_process_tree,
@@ -504,6 +505,11 @@ fn dispatch_request(user_ctx: UserContext, payload: Request) -> Response {
             broadcast,
             dry_run,
         )),
+        Request::QueryUsnCursors => worker_exec_query_usn_cursors(),
+        Request::ReadUsnDelta {
+            cursors,
+            max_records_per_volume,
+        } => worker_exec_read_usn_delta(&cursors, max_records_per_volume),
         #[cfg(debug_assertions)]
         Request::DebugSetupTestObjects {
             install_dir,

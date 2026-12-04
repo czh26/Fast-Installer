@@ -137,19 +137,66 @@ fn elevated_worker_binary_smoke_test() {
     assert_eq!(missing_res.id, 4);
     assert!(matches!(missing_res.payload, Response::Error { .. }));
 
-    // 4. Shutdown -> Ack
+    // 3c. QueryUsnCursors & ReadUsnDelta IPC 服务端链路验证
     write_frame(
         &mut pipe,
         &RequestEnvelope {
             version: PROTOCOL_VERSION,
             id: 5,
+            user_ctx: user_ctx.clone(),
+            payload: Request::QueryUsnCursors,
+        },
+    )
+    .expect("发送 QueryUsnCursors 失败");
+    let cursors_res: ResponseEnvelope =
+        read_frame(&mut pipe).expect("读取 QueryUsnCursors 响应失败");
+    assert_eq!(cursors_res.id, 5);
+    let cursors = match cursors_res.payload {
+        Response::UsnCursorsResult { volumes } => {
+            assert!(!volumes.is_empty(), "本机应至少枚举到一个固定卷游标状态");
+            volumes
+        }
+        other => panic!("期望 UsnCursorsResult，实际收到：{other:?}"),
+    };
+
+    write_frame(
+        &mut pipe,
+        &RequestEnvelope {
+            version: PROTOCOL_VERSION,
+            id: 6,
+            user_ctx: user_ctx.clone(),
+            payload: Request::ReadUsnDelta {
+                cursors,
+                max_records_per_volume: 256,
+            },
+        },
+    )
+    .expect("发送 ReadUsnDelta 失败");
+    let delta_res: ResponseEnvelope = read_frame(&mut pipe).expect("读取 ReadUsnDelta 响应失败");
+    assert_eq!(delta_res.id, 6);
+    match delta_res.payload {
+        Response::UsnDeltaResult { volumes } => {
+            assert!(
+                !volumes.is_empty(),
+                "ReadUsnDelta 应返回对应分卷增量状态列表"
+            );
+        }
+        other => panic!("期望 UsnDeltaResult，实际收到：{other:?}"),
+    }
+
+    // 4. Shutdown -> Ack
+    write_frame(
+        &mut pipe,
+        &RequestEnvelope {
+            version: PROTOCOL_VERSION,
+            id: 7,
             user_ctx,
             payload: Request::Shutdown,
         },
     )
     .expect("发送 Shutdown 失败");
     let ack: ResponseEnvelope = read_frame(&mut pipe).expect("读取 Shutdown Ack 失败");
-    assert_eq!(ack.id, 5);
+    assert_eq!(ack.id, 7);
     assert_eq!(ack.payload, Response::Ack);
 
     drop(pipe);

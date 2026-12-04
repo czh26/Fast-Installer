@@ -4,6 +4,7 @@
 //! - [`enrich`]：后台图标提取（RGBA）、目录真实体积、WinTrust 数字签名与最近使用时间
 //! - [`registry`]：从注册表并行枚举已安装程序
 //! - [`sources`]：多来源枚举与归并（注册表 + UWP/MSIX + Scoop + Winget + Chocolatey）
+//! - [`trace`]：Install & Trace 混合式安装追踪（USN V2/V3 + 注册表/目录快照 + 噪音过滤）
 //! - [`broken_entry`]：失效卸载条目的安全校验、备份导出、注册表定位与清理
 //! - [`uninstall`]：解析、启动并基于 Job Object 等待卸载进程树
 //! - [`unlock`]：基于 Restart Manager 探测与安全解除文件占用
@@ -27,6 +28,7 @@ pub mod registry;
 pub mod safety;
 pub mod search;
 pub mod sources;
+pub mod trace;
 pub mod uninstall;
 pub mod unlock;
 pub mod workflow;
@@ -101,6 +103,26 @@ pub use sources::{
     WingetEntry, WingetLocalDbInfo, annotate_with_winget, inspect_local_state_dbs,
     is_scoop_available, is_winget_available, scan_all_sources, scan_primary_sources,
     uninstall_uwp_package, uninstall_uwp_package_with_progress,
+};
+pub use trace::{
+    ActiveTraceSession, DEFAULT_MSI_IDLE_WAIT_MS, DEFAULT_USN_MAX_RECORDS_PER_VOLUME,
+    DirFallbackEntry, DirSnapshot, DirSnapshotConfig, DirWatchReport, DirWatcherConfig,
+    FixedVolumeInfo, NoiseCategory, NoiseFilterConfig, NoiseMatch, NoiseMatcher, NoiseRule,
+    RawDirNotifyRecord, RawUsnRecord, RegHotspotNode, RegSnapshotDiff, RegTwoLevelRoot,
+    RegValueDigest, RegistryChangeAction, RegistrySnapshot, RegistrySnapshotConfig,
+    RegistryTestRootMapping, TRACKED_USN_REASON_MASK, TraceChangeSource, TraceError,
+    TraceFileAction, TraceFileChange, TraceIntegrity, TraceLog, TraceOptions, TraceRegChange,
+    TraceSummary, UserModeDirWatcher, UsnFileId, UsnJournalState, UsnResolvedEvent,
+    VolumeTraceStatus, VolumeUsnCursor, VolumeUsnDelta, WatchedDirEvent, annotate_traced_apps,
+    annotate_traced_apps_in, capture_dir_snapshot, capture_registry_snapshot,
+    collapse_notify_records, compute_file_sha256, diff_dir_snapshots, diff_registry_snapshots,
+    enumerate_fixed_volumes, finish_trace, is_app_traced, list_all_traces, list_all_traces_in,
+    list_trace_summaries, list_trace_summaries_in, list_traced_app_ids, list_traced_app_ids_in,
+    load_trace_for_app, load_trace_for_app_in, parse_file_notify_information,
+    parse_read_usn_journal_output, parse_usn_records_buffer, query_all_volume_usn_cursors,
+    query_volume_usn_cursor, read_usn_deltas, read_volume_usn_delta, run_install_and_trace,
+    sanitize_app_id, save_trace_log, save_trace_log_in, start_trace, traces_dir, wait_for_msi_idle,
+    worker_exec_query_usn_cursors, worker_exec_read_usn_delta,
 };
 pub use uninstall::{
     BatchAppCleanupOutcome, BatchAppCleanupSelection, BatchAppLeftovers, BatchBackend,

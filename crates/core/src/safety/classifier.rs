@@ -1458,7 +1458,7 @@ fn classify_confidence(
     //    - ExecutableNameMatch（排除跨软件冲突或混装目录）
     for ev in &item.evidence {
         match ev {
-            Evidence::UninstallKeySelf => return Confidence::High,
+            Evidence::TracedInstall { .. } | Evidence::UninstallKeySelf => return Confidence::High,
             Evidence::PathEqualsInstallLocation | Evidence::PathUnderInstallLocation => {
                 if install_valid {
                     return Confidence::High;
@@ -3056,5 +3056,106 @@ mod tests {
         let v_val = evaluate_item(&delete_ext_val, &ctx);
         assert!(v_val.allowed, "{:?}", v_val.reasons);
         assert_eq!(v_val.confidence, Confidence::High);
+    }
+
+    #[test]
+    fn traced_install_evidence_gives_high_confidence_but_still_blocked_by_whitelist_and_trie() {
+        let mut whitelist = CoreWhitelist::empty();
+        whitelist.add_path_prefix(
+            Path::new(r"C:\Program Files (x86)\Microsoft\EdgeWebView"),
+            "Edge WebView2",
+        );
+        whitelist.add_path_prefix(
+            Path::new(r"C:\Windows\System32\vcruntime140.dll"),
+            "VC++ Runtime",
+        );
+
+        let other_app = InstalledApp {
+            key_name: "OtherApp".into(),
+            name: "Other App".into(),
+            install_location: r"C:\Program Files\SharedVendor\OtherApp".into(),
+            ..Default::default()
+        };
+        let target_app = InstalledApp {
+            key_name: "MyTracedApp".into(),
+            name: "MyTracedApp".into(),
+            publisher: "SharedVendor".into(),
+            install_location: r"C:\Program Files\SharedVendor\MyTracedApp".into(),
+            ..Default::default()
+        };
+
+        let mut blacklist = KnownFoldersBlacklist::empty_for_test();
+        blacklist.add_protected_exact_dir(Path::new(r"C:\Windows\System32"), "System32");
+
+        let ctx = SafetyContext::for_test(target_app, vec![other_app], blacklist)
+            .with_whitelist(whitelist);
+
+        let trace_ev = Evidence::TracedInstall {
+            trace_id: "tr_test_1".into(),
+            summary: "安装追踪记录".into(),
+        };
+
+        // 1) WebView2 与 VC++ 即使带有 TracedInstall 高权重证据，仍必须被 CoreWhitelist 拦截
+        let webview_item = LeftoverItem {
+            id: "wv".into(),
+            kind: LeftoverKind::Dir,
+            location: LeftoverLocation::Path(PathBuf::from(
+                r"C:\Program Files (x86)\Microsoft\EdgeWebView",
+            )),
+            size_bytes: 1024,
+            evidence: vec![trace_ev.clone()],
+            confidence: Default::default(),
+            data_nature: Default::default(),
+        };
+        let v_wv = evaluate_item(&webview_item, &ctx);
+        assert!(!v_wv.allowed, "WebView2 必须被核心白名单阻断");
+        assert!(!v_wv.default_checked);
+        assert_eq!(v_wv.confidence, Confidence::High);
+
+        let vcrt_item = LeftoverItem {
+            id: "vcrt".into(),
+            kind: LeftoverKind::File,
+            location: LeftoverLocation::Path(PathBuf::from(
+                r"C:\Windows\System32\vcruntime140.dll",
+            )),
+            size_bytes: 2048,
+            evidence: vec![trace_ev.clone()],
+            confidence: Default::default(),
+            data_nature: Default::default(),
+        };
+        let v_vcrt = evaluate_item(&vcrt_item, &ctx);
+        assert!(!v_vcrt.allowed, "VC++ 系统 DLL 必须被安全引擎阻断");
+        assert!(!v_vcrt.default_checked);
+
+        // 2) 同厂商他软目录（前缀树冲突）即使带有 TracedInstall，也必须被 PathPrefixTrie 阻断
+        let shared_other = LeftoverItem {
+            id: "other".into(),
+            kind: LeftoverKind::File,
+            location: LeftoverLocation::Path(PathBuf::from(
+                r"C:\Program Files\SharedVendor\OtherApp\shared.dll",
+            )),
+            size_bytes: 512,
+            evidence: vec![trace_ev.clone()],
+            confidence: Default::default(),
+            data_nature: Default::default(),
+        };
+        assert!(!evaluate_item(&shared_other, &ctx).allowed);
+
+        // 3) 自有安装目录下的普通程序文件带有 TracedInstall -> High + ProgramResidue + default_checked
+        let own_file = LeftoverItem {
+            id: "own".into(),
+            kind: LeftoverKind::File,
+            location: LeftoverLocation::Path(PathBuf::from(
+                r"C:\Program Files\SharedVendor\MyTracedApp\mytraced.exe",
+            )),
+            size_bytes: 4096,
+            evidence: vec![trace_ev],
+            confidence: Default::default(),
+            data_nature: Default::default(),
+        };
+        let v_own = evaluate_item(&own_file, &ctx);
+        assert!(v_own.allowed, "{:?}", v_own.reasons);
+        assert_eq!(v_own.confidence, Confidence::High);
+        assert!(v_own.default_checked);
     }
 }

@@ -930,7 +930,7 @@ fn build_command_line(file: &str, params: &str) -> String {
     }
 }
 
-fn is_current_process_elevated() -> bool {
+pub(crate) fn is_current_process_elevated() -> bool {
     let mut raw_token = HANDLE::default();
     // SAFETY: `GetCurrentProcess()` 返回当前进程伪句柄，无需释放；`raw_token` 交由 `OwnedHandle` 管理。
     let open_ok =

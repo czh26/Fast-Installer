@@ -140,6 +140,95 @@ pub enum IpcFileOpMode {
     Shred,
 }
 
+/// 固定磁盘卷 USN 日志状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IpcVolumeUsnState {
+    /// NTFS 卷已开启 USN 日志，可正常增量追踪。
+    Active,
+    /// 非 NTFS（如 ReFS/FAT32/exFAT）或未开启 USN 日志。
+    Unsupported,
+    /// 权限不足，无法打开卷或读取 USN 日志。
+    AccessDenied,
+    /// 安装期间 USN 日志被删除重建或 `UsnJournalID` 变更。
+    JournalReset,
+    /// 安装前记录的 `NextUsn` 已被系统覆盖截断（`< FirstUsn`）。
+    JournalTruncated,
+    /// 读取过程中达到单卷记录数上限或发生其他错误。
+    ReadError,
+}
+
+/// 单个本地固定磁盘卷在某个时间点的 USN 游标信息。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcVolumeUsnCursor {
+    /// 盘符（如 `"C:"`）。
+    pub drive: String,
+    /// 文件系统名称（如 `"NTFS"`、`"ReFS"`、`"FAT32"`）。
+    pub filesystem: String,
+    /// 卷状态。
+    pub state: IpcVolumeUsnState,
+    /// USN 日志实例 ID（`UsnJournalID`）。
+    pub journal_id: u64,
+    /// 当前日志中最早有效游标（`FirstUsn`）。
+    pub first_usn: i64,
+    /// 下次增量读取起始游标（`NextUsn`）。
+    pub next_usn: i64,
+    /// 不支持或降级时的简体中文说明。
+    pub note: String,
+}
+
+/// USN 文件引用编号（兼容 V2 的 64 位与 V3 的 128 位 `FILE_ID_128`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IpcUsnFileId {
+    /// 64 位 NTFS 文件引用编号（`USN_RECORD_V2`）。
+    Id64(u64),
+    /// 128 位扩展文件引用编号（`USN_RECORD_V3` / `FILE_ID_128`）。
+    Id128([u8; 16]),
+}
+
+/// 经提权 Worker 解析并折叠后的单个 USN 文件变动事件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcUsnFileEvent {
+    /// 完整还原后的规范路径（若文件及父目录均已删除无法打开，则为 `None`）。
+    pub path: Option<String>,
+    /// USN 记录中的原始文件名。
+    pub file_name: String,
+    /// 文件引用 ID。
+    pub file_ref: IpcUsnFileId,
+    /// 父目录引用 ID。
+    pub parent_ref: IpcUsnFileId,
+    /// 是否为目录（`FILE_ATTRIBUTE_DIRECTORY`）。
+    pub is_dir: bool,
+    /// 是否包含创建或新名称移入事件（`FILE_CREATE` 或 `RENAME_NEW_NAME`）。
+    pub created: bool,
+    /// 是否包含数据写入或扩展事件（`DATA_OVERWRITE` / `DATA_EXTEND` / `DATA_TRUNCATION`）。
+    pub modified: bool,
+    /// 是否包含删除或旧名移出事件（`FILE_DELETE` / `RENAME_OLD_NAME`）。
+    pub deleted: bool,
+    /// 汇总后的原始 `USN_REASON_*` 掩码。
+    pub reason_mask: u32,
+}
+
+/// 单个固定磁盘卷的 USN 增量读取结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcVolumeUsnDelta {
+    /// 盘符（如 `"C:"`）。
+    pub drive: String,
+    /// 文件系统名称（如 `"NTFS"`、`"ReFS"`）。
+    pub filesystem: String,
+    /// 读取后的卷状态。
+    pub state: IpcVolumeUsnState,
+    /// 本次读取到的原始记录条数。
+    pub raw_records_read: u64,
+    /// 本次增量读取终止游标。
+    pub end_usn: i64,
+    /// 是否因达到单卷记录数上限而被截断。
+    pub truncated: bool,
+    /// 解析并折叠后的文件事件列表。
+    pub events: Vec<IpcUsnFileEvent>,
+    /// 状态说明。
+    pub note: String,
+}
+
 /// 主进程发往提权 Worker（或握手阶段反向发送）的请求负载。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
@@ -259,6 +348,13 @@ pub enum Request {
         restore_raw: Option<(u32, Vec<u8>)>,
         broadcast: bool,
         dry_run: bool,
+    },
+    /// 查询本机全部固定磁盘卷的 NTFS USN 日志游标
+    QueryUsnCursors,
+    /// 根据安装前记录的 USN 游标读取安装期增量变更记录并还原完整路径
+    ReadUsnDelta {
+        cursors: Vec<IpcVolumeUsnCursor>,
+        max_records_per_volume: u32,
     },
     /// Debug 专用：创建或清理名为 `FastUninstallerTest_*` 的管理员手测系统对象
     #[cfg(debug_assertions)]
@@ -380,6 +476,10 @@ pub enum Response {
         removed_index: Option<usize>,
         message: String,
     },
+    /// 对 [`Request::QueryUsnCursors`] 的响应
+    UsnCursorsResult { volumes: Vec<IpcVolumeUsnCursor> },
+    /// 对 [`Request::ReadUsnDelta`] 的响应
+    UsnDeltaResult { volumes: Vec<IpcVolumeUsnDelta> },
     /// Debug 专用测试对象操作结果
     #[cfg(debug_assertions)]
     DebugTestObjectsResult {
@@ -683,6 +783,19 @@ mod tests {
                 broadcast: true,
                 dry_run: true,
             },
+            Request::QueryUsnCursors,
+            Request::ReadUsnDelta {
+                cursors: vec![IpcVolumeUsnCursor {
+                    drive: "C:".to_owned(),
+                    filesystem: "NTFS".to_owned(),
+                    state: IpcVolumeUsnState::Active,
+                    journal_id: 12345,
+                    first_usn: 0,
+                    next_usn: 4096,
+                    note: String::new(),
+                }],
+                max_records_per_volume: 100_000,
+            },
             Request::Shutdown,
         ];
 
@@ -793,6 +906,39 @@ mod tests {
                 backup_value_name: "Path".to_owned(),
                 removed_index: Some(1),
                 message: "已更新 PATH".to_owned(),
+            },
+            Response::UsnCursorsResult {
+                volumes: vec![IpcVolumeUsnCursor {
+                    drive: "C:".to_owned(),
+                    filesystem: "NTFS".to_owned(),
+                    state: IpcVolumeUsnState::Active,
+                    journal_id: 999,
+                    first_usn: 100,
+                    next_usn: 8192,
+                    note: String::new(),
+                }],
+            },
+            Response::UsnDeltaResult {
+                volumes: vec![IpcVolumeUsnDelta {
+                    drive: "C:".to_owned(),
+                    filesystem: "NTFS".to_owned(),
+                    state: IpcVolumeUsnState::Active,
+                    raw_records_read: 1,
+                    end_usn: 8256,
+                    truncated: false,
+                    events: vec![IpcUsnFileEvent {
+                        path: Some(r"C:\Program Files\Demo\app.exe".to_owned()),
+                        file_name: "app.exe".to_owned(),
+                        file_ref: IpcUsnFileId::Id64(42),
+                        parent_ref: IpcUsnFileId::Id64(5),
+                        is_dir: false,
+                        created: true,
+                        modified: false,
+                        deleted: false,
+                        reason_mask: 0x100,
+                    }],
+                    note: String::new(),
+                }],
             },
             Response::Ack,
             Response::Error {
