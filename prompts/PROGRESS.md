@@ -15,9 +15,9 @@
 | P1 | P1-4 零误删安全引擎 | `task/p1-4` | `c37c15c` | 已合并 (`57c8fa0`+) | 通过 (104 测) | `PathPrefixTrie` + 硬黑名单 + 白名单 + `SafetyApproved<T>` + 5 分组预览弹窗 |
 | P1 | P1-5 事务隔离区与撤销中心 | `task/p1-5` | `ff34b73` | 已合并 (`main`+挂接) | 通过 (135 测) | 事务隔离区+`.reg`备份+还原点+Worker提权IPC+`UndoDrawer`/崩溃横幅挂接 |
 | P2 | P2-4 多来源聚合与信息富化 | `task/p2-4` | `199b06c` | 已合并 (`main`) | 通过 (135 测) | 314 项聚合(Apps=63/Sys=162/Store=72/Hidden=17)、Winget=42、最近使用&WinTrust |
-| P1 | P1-6 串联完整卸载主流程 | — | — | 待开始 | — | — |
-| P2 | P2-1 安装器指纹识别与批量队列 | — | — | 待开始 | — | — |
-| P2 | P2-2 系统级对象残留清理 | — | — | 待开始 | — | — |
+| P1 | P1-6 串联完整卸载主流程 | `task/p1-6` | `982f625` | 已合并 (`main`) | 通过 (142 测) | `workflow.rs`+`logger.rs`(10MB×5轮转)+交互式`LeftoverDialog`+结果弹窗+`NebulaEditor` 端到端闭环与逐字节还原 |
+| P2 | P2-1 安装器指纹识别与批量队列 | `task/p2-1` | `4abe4be` | 已合并 (`2364a35`+) | 通过 (157 测) | `pelite` PE识别(MSI=109/NSIS=21/Inno=8/Burn=5/Unknown=171)、NSIS `_?=`、`Global\_MSIExecute`/1618重试+`BatchQueueDialog` |
+| P2 | P2-2 系统级对象残留清理 | `task/p2-2` | `385e636` | 已合并 (`a93008a`+) | 通过 (178测,1忽略) | 服务/驱动BSOD红字预警、计划任务XML、防火墙、`PATH`原类型移除、COM并行(758ms)/Assoc/MSI Packed GUID/`SharedDLLs` |
 | P2 | P2-3 强制清理入口与拖放定位 | — | — | 待开始 | — | — |
 | P2 | P2-5 CLI、导出与便携模式 | — | — | 待开始 | — | — |
 | P3 | P3-1 Install & Trace 安装追踪 | — | — | 待开始 | — | — |
