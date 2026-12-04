@@ -1,10 +1,28 @@
 //! 程序卸载调度与命令行解析模块。
 //!
+//! - [`detector`]：安装器类型指纹识别（MSI / NSIS / Inno / WiX Burn / InstallShield / Squirrel）与静默命令行构造；
+//! - [`queue`]：批量串行静默/交互卸载队列引擎（占用预检、MSI 互斥锁等待与 1618 重试、分软件残留汇总与独立事务）；
 //! - [`runner`]：基于 Windows Job Object 的进程树等待、MSI 互斥量探测、提权 Worker 委托与静默期兜底判定；
 //! - 本模块继续导出历史公共函数 [`uninstall_command`]、[`split_command`]、[`expand_env`]，并保留已弃用的 [`launch_uninstaller`]。
 
+pub mod detector;
+pub mod queue;
 pub mod runner;
 
+pub use detector::{
+    DirSignatures, InstallerKind, PeFingerprint, detect, detect_from_signals,
+    extract_pe_fingerprint, extract_pe_fingerprint_from_bytes, inspect_dir_signatures,
+    is_product_code_guid, silent_command, silent_command_with_pe,
+};
+pub use queue::{
+    BatchAppCleanupOutcome, BatchAppCleanupSelection, BatchAppLeftovers, BatchBackend,
+    BatchItemStatus, BatchLockerAction, BatchLockerPolicy, BatchLockerResolver, BatchQueueConfig,
+    BatchQueueControl, BatchQueueEvent, BatchQueueItem, BatchQueueReport, BatchUninstallMode,
+    INTERACTIVE_UNINSTALL_PROMPT, MSI_EXIT_ALREADY_RUNNING, MSI_EXIT_REBOOT_INITIATED,
+    MSI_EXIT_REBOOT_REQUIRED, MSI_EXIT_SUCCESS, MSI_EXIT_USER_CANCELLED, RealBatchBackend,
+    execute_batch_leftover_cleanups, map_uninstall_outcome, run_batch_queue,
+    run_batch_queue_with_backend,
+};
 pub use runner::{
     CommandSpec, CompletionFallback, RunOptions, RunOutcome, UninstallCompletionStatus,
     UninstallError, is_msi_installer_busy, run_and_wait_tree, run_local_process_tree,

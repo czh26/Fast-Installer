@@ -1,0 +1,1116 @@
+import { Button, CheckBox, HorizontalBox, Palette, ScrollView, VerticalBox } from "std-widgets.slint";
+import { LeftoverRowUi } from "./leftover_dialog.slint";
+
+// status-code 约定（对应 core::uninstall::BatchItemStatus）：
+// 0 = Pending（等待）
+// 1 = Running（进行中）
+// 2 = Succeeded（成功）
+// 3 = RebootRequired（需要重启）
+// 4 = Failed（失败）
+// 5 = Skipped（已跳过）
+export struct BatchQueueItemUi {
+    item-id: string,
+    app-name: string,
+    version: string,
+    installer-kind-label: string,
+    installer-kind-full: string,
+    can-silent: bool,
+    is-silent: bool,
+    mode-label: string,
+    mode-locked-reason: string,
+    status-code: int,
+    status-label: string,
+    status-detail: string,
+    exit-code-text: string,
+    can-toggle-mode: bool,
+}
+
+export struct BatchLeftoverGroupUi {
+    item-id: string,
+    app-name: string,
+    installer-kind-label: string,
+    uninstall-status-label: string,
+    high-count: int,
+    personal-count: int,
+    medium-count: int,
+    low-count: int,
+    blocked-count: int,
+    total-count: int,
+    selected-count: int,
+    selected-size-text: string,
+    skipped-note: string,
+    tx-status-text: string,
+}
+
+component BatchStatusBadge inherits Rectangle {
+    in property <string> label;
+    in property <int> status-code;
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    height: 22px;
+    min-width: 64px;
+    border-radius: 11px;
+    background: status-code == 1
+        ? (root.dark ? #1E3A8A : #DBEAFE)
+        : (status-code == 2
+            ? (root.dark ? #14532D : #DCFCE7)
+            : (status-code == 3
+                ? (root.dark ? #78350F : #FEF3C7)
+                : (status-code == 4
+                    ? (root.dark ? #7F1D1D : #FEE2E2)
+                    : (status-code == 5
+                        ? (root.dark ? #3F3F46 : #E5E7EB)
+                        : (root.dark ? #27272A : #F3F4F6)))));
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+
+        Text {
+            text: root.label;
+            font-size: 11px;
+            font-weight: 700;
+            color: status-code == 1
+                ? (root.dark ? #BFDBFE : #1D4ED8)
+                : (status-code == 2
+                    ? (root.dark ? #86EFAC : #15803D)
+                    : (status-code == 3
+                        ? (root.dark ? #FCD34D : #B45309)
+                        : (status-code == 4
+                            ? (root.dark ? #FCA5A5 : #B91C1C)
+                            : (status-code == 5
+                                ? (root.dark ? #D4D4D8 : #4B5563)
+                                : (root.dark ? #A1A1AA : #6B7280)))));
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component InstallerKindBadge inherits Rectangle {
+    in property <string> short-label;
+    in property <string> full-label;
+    in property <bool> is-unknown: false;
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    height: 22px;
+    min-width: 72px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: root.is-unknown
+        ? (root.dark ? #F59E0B66 : #D9770666)
+        : (root.dark ? #60A5FA44 : #2563EB33);
+    background: root.is-unknown
+        ? (root.dark ? #451A03 : #FFFBEB)
+        : (root.dark ? #1E293B : #EFF6FF);
+
+    Tooltip {
+        text: @markdown("识别到的安装器类型：\{root.full-label}");
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+
+        Text {
+            text: root.short-label;
+            font-size: 11px;
+            font-weight: 600;
+            color: root.is-unknown
+                ? (root.dark ? #FCD34D : #B45309)
+                : (root.dark ? #93C5FD : #1D4ED8);
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component BatchModeSwitch inherits Rectangle {
+    in property <bool> can-silent: true;
+    in property <bool> is-silent: false;
+    in property <bool> can-toggle: true;
+    in property <string> locked-reason: "";
+    callback mode-selected(bool);
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    private property <string> effective-lock-tip: root.locked-reason != ""
+        ? root.locked-reason
+        : "未知安装器未提供静默参数，仅允许交互卸载";
+
+    width: 120px;
+    height: 26px;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: !root.can-silent
+        ? (root.dark ? #F59E0B55 : #D9770655)
+        : (root.dark ? #FFFFFF20 : #00000018);
+    background: root.dark ? #18191E : #F8FAFC;
+
+    if !root.can-silent : Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 5px;
+        background: root.dark ? #451A0380 : #FEF3C7;
+
+        Tooltip {
+            text: @markdown("\{root.effective-lock-tip}");
+        }
+
+        Text {
+            text: "仅交互 (锁定)";
+            font-size: 11px;
+            font-weight: 600;
+            color: root.dark ? #FCD34D : #92400E;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.can-silent : HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 4px;
+            background: root.is-silent
+                ? Palette.accent-background
+                : (silent-touch.has-hover && root.can-toggle
+                    ? (root.dark ? #FFFFFF14 : #0000000A)
+                    : transparent);
+
+            silent-touch := TouchArea {
+                enabled: root.can-toggle;
+                mouse-cursor: root.can-toggle ? pointer : default;
+                clicked => {
+                    if (!root.is-silent) {
+                        root.mode-selected(true);
+                    }
+                }
+            }
+
+            Text {
+                text: "静默";
+                font-size: 11px;
+                font-weight: root.is-silent ? 700 : 500;
+                color: root.is-silent
+                    ? #FFFFFF
+                    : (root.can-toggle
+                        ? Palette.foreground
+                        : (root.dark ? #52525B : #9CA3AF));
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 4px;
+            background: !root.is-silent
+                ? (root.dark ? #D97706 : #F59E0B)
+                : (inter-touch.has-hover && root.can-toggle
+                    ? (root.dark ? #FFFFFF14 : #0000000A)
+                    : transparent);
+
+            inter-touch := TouchArea {
+                enabled: root.can-toggle;
+                mouse-cursor: root.can-toggle ? pointer : default;
+                clicked => {
+                    if (root.is-silent) {
+                        root.mode-selected(false);
+                    }
+                }
+            }
+
+            Text {
+                text: "交互";
+                font-size: 11px;
+                font-weight: !root.is-silent ? 700 : 500;
+                color: !root.is-silent
+                    ? #FFFFFF
+                    : (root.can-toggle
+                        ? Palette.foreground
+                        : (root.dark ? #52525B : #9CA3AF));
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+component BatchQueueRow inherits Rectangle {
+    in property <BatchQueueItemUi> item;
+    in property <int> row-index: 0;
+    callback toggle-mode(string, bool);
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    min-height: 58px;
+    border-radius: 6px;
+    border-width: root.item.status-code == 1 ? 1px : 0px;
+    border-color: Palette.accent-background;
+    background: root.item.status-code == 1
+        ? (root.dark ? #1E293B : #EFF6FF)
+        : (mod(root.row-index, 2) == 0
+            ? transparent
+            : (root.dark ? #FFFFFF06 : #00000004));
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 10px;
+
+        // 序号
+        Text {
+            width: 24px;
+            text: (root.row-index + 1) + ".";
+            font-size: 11.5px;
+            color: root.dark ? #9CA3AF : #6B7280;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+        }
+
+        // 软件名称 + 状态明细
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+
+            HorizontalLayout {
+                spacing: 6px;
+
+                Text {
+                    text: root.item.app-name;
+                    font-size: 12.5px;
+                    font-weight: 700;
+                    color: Palette.foreground;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+
+                if root.item.version != "" : Text {
+                    text: root.item.version;
+                    font-size: 11px;
+                    color: root.dark ? #9CA3AF : #6B7280;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.item.status-detail;
+                    font-size: 11px;
+                    font-weight: root.item.status-code == 1 && !root.item.is-silent ? 700 : 400;
+                    color: root.item.status-code == 4
+                        ? (root.dark ? #FCA5A5 : #B91C1C)
+                        : (root.item.status-code == 1 && !root.item.is-silent
+                            ? (root.dark ? #FCD34D : #B45309)
+                            : (root.dark ? #9CA3AF : #6B7280));
+                    wrap: word-wrap;
+                }
+
+                if root.item.exit-code-text != "" : Text {
+                    text: root.item.exit-code-text;
+                    font-size: 10.5px;
+                    color: root.dark ? #CBD5E1 : #475569;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // 安装器类型
+        InstallerKindBadge {
+            y: (parent.height - self.height) / 2;
+            short-label: root.item.installer-kind-label;
+            full-label: root.item.installer-kind-full;
+            is-unknown: !root.item.can-silent;
+        }
+
+        // 静默 / 交互切换（Unknown 锁定仅交互）
+        BatchModeSwitch {
+            y: (parent.height - self.height) / 2;
+            can-silent: root.item.can-silent;
+            is-silent: root.item.is-silent;
+            can-toggle: root.item.can-toggle-mode;
+            locked-reason: root.item.mode-locked-reason;
+            mode-selected(silent) => {
+                root.toggle-mode(root.item.item-id, silent);
+            }
+        }
+
+        // 队列执行状态标签
+        BatchStatusBadge {
+            y: (parent.height - self.height) / 2;
+            label: root.item.status-label;
+            status-code: root.item.status-code;
+        }
+    }
+}
+
+component BatchLeftoverGroupCard inherits Rectangle {
+    in property <BatchLeftoverGroupUi> group;
+    in property <bool> selected: false;
+    callback clicked();
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    min-height: 92px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: root.selected
+        ? Palette.accent-background
+        : (touch.has-hover
+            ? (root.dark ? #FFFFFF28 : #00000024)
+            : (root.dark ? #FFFFFF14 : #00000012));
+    background: root.selected
+        ? (root.dark ? #1E293B : #EFF6FF)
+        : (touch.has-hover
+            ? (root.dark ? #FFFFFF0A : #00000006)
+            : (root.dark ? #23252C : #FFFFFF));
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 4px;
+
+        HorizontalLayout {
+            spacing: 6px;
+
+            Text {
+                horizontal-stretch: 1;
+                text: root.group.app-name;
+                font-size: 12.5px;
+                font-weight: 700;
+                color: Palette.foreground;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                height: 18px;
+                border-radius: 9px;
+                background: root.dark ? #FFFFFF14 : #E5E7EB;
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    Text {
+                        text: root.group.installer-kind-label + " · " + root.group.uninstall-status-label;
+                        font-size: 10px;
+                        font-weight: 600;
+                        color: Palette.foreground;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        Text {
+            text: "🟢 程序 " + root.group.high-count
+                + " · 🛡️ 个人 " + root.group.personal-count
+                + " · 🟡 疑似 " + root.group.medium-count
+                + " · 🔴 低 " + root.group.low-count
+                + " · ⛔ 阻止 " + root.group.blocked-count;
+            font-size: 10.5px;
+            color: root.dark ? #9CA3AF : #6B7280;
+            wrap: word-wrap;
+        }
+
+        HorizontalLayout {
+            spacing: 6px;
+
+            Text {
+                horizontal-stretch: 1;
+                text: "将清理 " + root.group.selected-count + " / " + root.group.total-count + " 项（" + root.group.selected-size-text + "）";
+                font-size: 11px;
+                font-weight: 600;
+                color: root.group.selected-count > 0
+                    ? (root.dark ? #86EFAC : #15803D)
+                    : (root.dark ? #9CA3AF : #6B7280);
+                overflow: elide;
+            }
+        }
+
+        if root.group.tx-status-text != "" : Text {
+            text: root.group.tx-status-text;
+            font-size: 10.5px;
+            color: root.dark ? #93C5FD : #1D4ED8;
+            wrap: word-wrap;
+        }
+
+        if root.group.skipped-note != "" : Text {
+            text: "跳过提示：" + root.group.skipped-note;
+            font-size: 10px;
+            color: root.dark ? #FBBF24 : #B45309;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component BatchLeftoverGroupHeader inherits Rectangle {
+    in property <string> title;
+    in property <int> count;
+    in property <color> badge-color;
+    in property <bool> show-select-actions: false;
+    in property <bool> show-collapse-toggle: false;
+    in property <bool> busy: false;
+    in-out property <bool> expanded: true;
+    callback select-all();
+    callback select-none();
+    callback toggle-expanded();
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    height: 30px;
+    border-radius: 4px;
+    background: root.dark ? #252730 : #F3F4F6;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        Rectangle {
+            width: 8px;
+            height: 8px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            background: root.badge-color;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.title + " (" + root.count + ")";
+            font-size: 12px;
+            font-weight: 700;
+            color: Palette.foreground;
+            vertical-alignment: center;
+        }
+
+        if root.show-select-actions && root.count > 0 : HorizontalLayout {
+            spacing: 6px;
+            Button {
+                text: "全选";
+                enabled: !root.busy;
+                clicked => {
+                    root.select-all();
+                }
+            }
+            Button {
+                text: "全不选";
+                enabled: !root.busy;
+                clicked => {
+                    root.select-none();
+                }
+            }
+        }
+
+        if root.show-collapse-toggle && root.count > 0 : Button {
+            text: root.expanded ? "折叠" : "展开";
+            clicked => {
+                root.expanded = !root.expanded;
+                root.toggle-expanded();
+            }
+        }
+    }
+}
+
+component BatchLeftoverItemRow inherits Rectangle {
+    in property <LeftoverRowUi> item;
+    in property <bool> read-only: false;
+    in property <int> row-index: 0;
+    callback toggled(string, bool);
+    callback open-location(string);
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    private property <string> tip-text: root.item.blocked && root.item.reason != ""
+        ? (root.item.location + "\n\n阻止原因: " + root.item.reason + "\n证据: " + root.item.evidence-full)
+        : (root.item.location + "\n\n证据: " + root.item.evidence-full);
+
+    min-height: 46px;
+    background: mod(root.row-index, 2) == 0
+        ? transparent
+        : (root.dark ? #FFFFFF06 : #00000004);
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 4px;
+        padding-bottom: 4px;
+        spacing: 8px;
+
+        if !root.item.blocked : CheckBox {
+            checked: root.item.checked;
+            enabled: !root.read-only;
+            toggled => {
+                root.toggled(root.item.id, self.checked);
+            }
+        }
+
+        Rectangle {
+            width: 66px;
+            height: 20px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            background: root.item.blocked
+                ? (root.dark ? #EF444428 : #FEE2E2)
+                : (root.dark ? #FFFFFF14 : #E5E7EB);
+
+            Text {
+                text: root.item.kind-label;
+                font-size: 10.5px;
+                font-weight: 600;
+                color: root.item.blocked
+                    ? (root.dark ? #FCA5A5 : #B91C1C)
+                    : Palette.foreground;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+
+            Tooltip {
+                text: @markdown("\{root.tip-text}");
+            }
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+
+                Text {
+                    text: root.item.location;
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: Palette.foreground;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: root.item.blocked && root.item.reason != ""
+                        ? ("⛔ 阻止原因: " + root.item.reason)
+                        : root.item.evidence-summary;
+                    font-size: 11px;
+                    color: root.item.blocked
+                        ? (root.dark ? #FCA5A5 : #B91C1C)
+                        : (root.dark ? #9CA3AF : #6B7280);
+                    overflow: elide;
+                }
+            }
+        }
+
+        if root.item.size-text != "" : Text {
+            width: 68px;
+            text: root.item.size-text;
+            font-size: 11px;
+            color: root.dark ? #CBD5E1 : #475569;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+
+        Button {
+            text: "定位";
+            clicked => {
+                root.open-location(root.item.location);
+            }
+        }
+    }
+}
+
+/// 批量串行静默/交互卸载队列与分软件残留合并确认弹窗（P2-1）。
+///
+/// 协调者只需将本组件挂入 `app.slint` 顶层，并绑定 `batch_ui::BatchQueueController`：
+/// - 阶段 0（队列执行）：展示全部待卸载软件、识别到的安装器类型、每项「静默 / 交互」切换（`Unknown` 锁定仅交互）、
+///   等待 / 进行中 / 成功 / 需要重启 / 失败 / 已跳过状态、「跳过当前」与「取消剩余」，以及交互态提示「请在弹出的卸载窗口中完成操作」；
+/// - 阶段 1（分软件残留合并确认）：对所有成功/需要重启软件汇总残留分组统计，明确标注「每软件独立触发隔离区事务」，一次确认统一清理。
+export component BatchQueueDialog inherits Rectangle {
+    in property <bool> visible-modal: false;
+    // 0 = 队列进度与配置；1 = 分软件残留合并确认
+    in-out property <int> active-phase: 0;
+    in property <bool> queue-started: false;
+    in property <bool> queue-running: false;
+    in property <bool> queue-finished: false;
+    in property <bool> scanning-leftovers: false;
+    in property <bool> cleanup-running: false;
+    in property <bool> cleanup-finished: false;
+    in property <bool> can-skip-current: false;
+    in property <bool> cancel-requested: false;
+
+    in property <string> title-text: "批量串行卸载队列";
+    in property <string> queue-summary-text: "";
+    in property <string> interactive-prompt: "";
+    in property <string> msi-wait-message: "";
+    in property <string> leftover-summary-text: "";
+    in property <string> transaction-notice-text: "确认清理后，系统将为每款软件分别开启一条独立隔离区事务（便于后续在撤销中心单独还原）。";
+    in property <string> status-message: "";
+
+    in property <[BatchQueueItemUi]> queue-items;
+    in property <[BatchLeftoverGroupUi]> leftover-groups;
+    in-out property <string> active-leftover-group-id: "";
+    in property <string> active-leftover-group-title: "";
+    in-out property <bool> active-show-low: false;
+    in property <[LeftoverRowUi]> active-high-rows;
+    in property <[LeftoverRowUi]> active-personal-rows;
+    in property <[LeftoverRowUi]> active-medium-rows;
+    in property <[LeftoverRowUi]> active-low-rows;
+    in property <[LeftoverRowUi]> active-blocked-rows;
+    in property <int> total-selected-leftovers: 0;
+    in property <string> total-selected-size-text: "0 B";
+    in property <int> selected-apps-for-cleanup: 0;
+
+    callback start-queue-requested();
+    callback set-item-mode(string, bool);
+    callback skip-current-requested();
+    callback cancel-remaining-requested();
+    callback select-leftover-group(string);
+    callback toggle-leftover-item(string, string, bool);
+    callback toggle-leftover-group(string, int, bool);
+    callback open-location(string);
+    callback confirm-batch-cleanup-requested();
+    callback open-undo-center-requested();
+    callback close-requested();
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    if root.visible-modal : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #00000078;
+
+        TouchArea { }
+
+        Rectangle {
+            width: min(1020px, root.width - 40px);
+            height: min(700px, root.height - 40px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Palette.border;
+            background: Palette.background;
+            drop-shadow-blur: 20px;
+            drop-shadow-color: #00000048;
+
+            VerticalBox {
+                padding: 16px;
+                spacing: 10px;
+
+                // 1. 顶部标题与阶段切换
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+
+                        Text {
+                            text: root.title-text;
+                            font-size: 16px;
+                            font-weight: 700;
+                            color: Palette.foreground;
+                        }
+
+                        if root.queue-summary-text != "" : Text {
+                            text: root.queue-summary-text;
+                            font-size: 11.5px;
+                            color: root.dark ? #9CA3AF : #6B7280;
+                            overflow: elide;
+                        }
+                    }
+
+                    // 队列完成后允许在「队列执行清单」与「分软件残留合并确认」间切换
+                    if root.queue-finished && root.leftover-groups.length > 0 : HorizontalLayout {
+                        spacing: 6px;
+
+                        Button {
+                            text: "队列清单 (" + root.queue-items.length + ")";
+                            primary: root.active-phase == 0;
+                            clicked => {
+                                root.active-phase = 0;
+                            }
+                        }
+
+                        Button {
+                            text: "残留汇总确认 (" + root.leftover-groups.length + " 款)";
+                            primary: root.active-phase == 1;
+                            clicked => {
+                                root.active-phase = 1;
+                            }
+                        }
+                    }
+
+                    Button {
+                        text: "关闭";
+                        enabled: !root.queue-running && !root.cleanup-running;
+                        clicked => {
+                            root.close-requested();
+                        }
+                    }
+                }
+
+                // 2. 交互式卸载提示横幅（「请在弹出的卸载窗口中完成操作」）
+                if root.interactive-prompt != "" : Rectangle {
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: root.dark ? #F59E0B80 : #D9770680;
+                    background: root.dark ? #451A03 : #FFFBEB;
+
+                    HorizontalLayout {
+                        padding: 10px;
+                        spacing: 8px;
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "⚠ " + root.interactive-prompt;
+                            font-size: 12.5px;
+                            font-weight: 700;
+                            color: root.dark ? #FCD34D : #92400E;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // 3. MSI 全局锁等待 / 1618 重试横幅
+                if root.msi-wait-message != "" : Rectangle {
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: root.dark ? #60A5FA80 : #2563EB66;
+                    background: root.dark ? #1E293B : #EFF6FF;
+
+                    HorizontalLayout {
+                        padding: 10px;
+                        spacing: 8px;
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "⏳ " + root.msi-wait-message;
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: root.dark ? #BFDBFE : #1D4ED8;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // =========================================================
+                // 视图 A（active-phase == 0）：批量串行队列清单与实时进度
+                // =========================================================
+                if root.active-phase == 0 : Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Palette.border;
+                    clip: true;
+
+                    ScrollView {
+                        VerticalLayout {
+                            alignment: start;
+                            padding: 6px;
+                            spacing: 4px;
+
+                            for item[idx] in root.queue-items : BatchQueueRow {
+                                item: item;
+                                row-index: idx;
+                                toggle-mode(id, silent) => {
+                                    root.set-item-mode(id, silent);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // =========================================================
+                // 视图 B（active-phase == 1）：分软件残留合并统计与独立事务确认
+                // =========================================================
+                if root.active-phase == 1 : VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 8px;
+
+                    // 每软件独立事务说明条
+                    Rectangle {
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: root.dark ? #3B82F666 : #2563EB44;
+                        background: root.dark ? #172554 : #EFF6FF;
+
+                        VerticalLayout {
+                            padding: 9px;
+                            spacing: 3px;
+
+                            Text {
+                                text: "📦 分软件残留合并统计 · 每软件独立事务说明";
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: root.dark ? #BFDBFE : #1D4ED8;
+                            }
+
+                            Text {
+                                text: root.transaction-notice-text;
+                                font-size: 11.5px;
+                                color: root.dark ? #DBEAFE : #1E40AF;
+                                wrap: word-wrap;
+                            }
+
+                            if root.leftover-summary-text != "" : Text {
+                                text: root.leftover-summary-text;
+                                font-size: 11.5px;
+                                font-weight: 600;
+                                color: Palette.foreground;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // 左：各软件残留统计卡片；右：选中软件 5 分组明细
+                    HorizontalLayout {
+                        vertical-stretch: 1;
+                        spacing: 10px;
+
+                        Rectangle {
+                            width: 320px;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Palette.border;
+                            background: root.dark ? #1A1C22 : #F8FAFC;
+                            clip: true;
+
+                            ScrollView {
+                                VerticalLayout {
+                                    alignment: start;
+                                    padding: 6px;
+                                    spacing: 6px;
+
+                                    for grp in root.leftover-groups : BatchLeftoverGroupCard {
+                                        group: grp;
+                                        selected: grp.item-id == root.active-leftover-group-id;
+                                        clicked => {
+                                            root.active-leftover-group-id = grp.item-id;
+                                            root.select-leftover-group(grp.item-id);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Palette.border;
+                            background: Palette.background;
+                            clip: true;
+
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 8px;
+
+                                if root.active-leftover-group-title != "" : Text {
+                                    text: root.active-leftover-group-title;
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                    color: Palette.foreground;
+                                    overflow: elide;
+                                }
+
+                                Rectangle {
+                                    vertical-stretch: 1;
+                                    border-radius: 5px;
+                                    border-width: 1px;
+                                    border-color: Palette.border;
+                                    clip: true;
+
+                                    ScrollView {
+                                        VerticalLayout {
+                                            alignment: start;
+                                            padding: 6px;
+                                            spacing: 4px;
+
+                                            // 1. 🟢 高置信程序残留
+                                            if root.active-high-rows.length > 0 : BatchLeftoverGroupHeader {
+                                                title: "🟢 程序残留（高置信度，默认勾选）";
+                                                count: root.active-high-rows.length;
+                                                badge-color: #22C55E;
+                                                show-select-actions: !root.cleanup-finished;
+                                                busy: root.cleanup-running;
+                                                select-all => { root.toggle-leftover-group(root.active-leftover-group-id, 0, true); }
+                                                select-none => { root.toggle-leftover-group(root.active-leftover-group-id, 0, false); }
+                                            }
+                                            for item[idx] in root.active-high-rows : BatchLeftoverItemRow {
+                                                item: item;
+                                                read-only: root.cleanup-running || root.cleanup-finished;
+                                                row-index: idx;
+                                                toggled(id, checked) => {
+                                                    root.toggle-leftover-item(root.active-leftover-group-id, id, checked);
+                                                }
+                                                open-location(loc) => { root.open-location(loc); }
+                                            }
+
+                                            // 2. 🛡️ 个人数据
+                                            if root.active-personal-rows.length > 0 : BatchLeftoverGroupHeader {
+                                                title: "🛡️ 个人数据 / 存档 / 用户配置（强保护，默认不勾选）";
+                                                count: root.active-personal-rows.length;
+                                                badge-color: #3B82F6;
+                                                show-select-actions: !root.cleanup-finished;
+                                                busy: root.cleanup-running;
+                                                select-all => { root.toggle-leftover-group(root.active-leftover-group-id, 1, true); }
+                                                select-none => { root.toggle-leftover-group(root.active-leftover-group-id, 1, false); }
+                                            }
+                                            for item[idx] in root.active-personal-rows : BatchLeftoverItemRow {
+                                                item: item;
+                                                read-only: root.cleanup-running || root.cleanup-finished;
+                                                row-index: idx;
+                                                toggled(id, checked) => {
+                                                    root.toggle-leftover-item(root.active-leftover-group-id, id, checked);
+                                                }
+                                                open-location(loc) => { root.open-location(loc); }
+                                            }
+
+                                            // 3. 🟡 疑似（中置信度）
+                                            if root.active-medium-rows.length > 0 : BatchLeftoverGroupHeader {
+                                                title: "🟡 疑似关联项（中置信度，建议复核）";
+                                                count: root.active-medium-rows.length;
+                                                badge-color: #F59E0B;
+                                                show-select-actions: !root.cleanup-finished;
+                                                busy: root.cleanup-running;
+                                                select-all => { root.toggle-leftover-group(root.active-leftover-group-id, 2, true); }
+                                                select-none => { root.toggle-leftover-group(root.active-leftover-group-id, 2, false); }
+                                            }
+                                            for item[idx] in root.active-medium-rows : BatchLeftoverItemRow {
+                                                item: item;
+                                                read-only: root.cleanup-running || root.cleanup-finished;
+                                                row-index: idx;
+                                                toggled(id, checked) => {
+                                                    root.toggle-leftover-item(root.active-leftover-group-id, id, checked);
+                                                }
+                                                open-location(loc) => { root.open-location(loc); }
+                                            }
+
+                                            // 4. 🔴 低置信度（默认折叠）
+                                            if root.active-low-rows.length > 0 : BatchLeftoverGroupHeader {
+                                                title: "🔴 低置信度（弱关键词命中，默认折叠）";
+                                                count: root.active-low-rows.length;
+                                                badge-color: #EF4444;
+                                                show-collapse-toggle: true;
+                                                expanded <=> root.active-show-low;
+                                            }
+                                            if root.active-show-low && root.active-low-rows.length > 0 : VerticalLayout {
+                                                spacing: 2px;
+                                                for item[idx] in root.active-low-rows : BatchLeftoverItemRow {
+                                                    item: item;
+                                                    read-only: root.cleanup-running || root.cleanup-finished;
+                                                    row-index: idx;
+                                                    toggled(id, checked) => {
+                                                        root.toggle-leftover-item(root.active-leftover-group-id, id, checked);
+                                                    }
+                                                    open-location(loc) => { root.open-location(loc); }
+                                                }
+                                            }
+
+                                            // 5. ⛔ 已阻止
+                                            if root.active-blocked-rows.length > 0 : BatchLeftoverGroupHeader {
+                                                title: "⛔ 安全策略已阻止（只读展示阻断原因）";
+                                                count: root.active-blocked-rows.length;
+                                                badge-color: #6B7280;
+                                            }
+                                            for item[idx] in root.active-blocked-rows : BatchLeftoverItemRow {
+                                                item: item;
+                                                read-only: true;
+                                                row-index: idx;
+                                                open-location(loc) => { root.open-location(loc); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4. 底部操作栏与状态反馈
+                HorizontalBox {
+                    padding: 0;
+                    spacing: 8px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.status-message;
+                        font-size: 12px;
+                        color: root.dark ? #CBD5E1 : #475569;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    if !root.queue-started && root.queue-items.length > 0 : Button {
+                        text: "开始批量卸载 (" + root.queue-items.length + ")";
+                        primary: true;
+                        clicked => {
+                            root.start-queue-requested();
+                        }
+                    }
+
+                    if root.queue-running : Button {
+                        text: "跳过当前";
+                        enabled: root.can-skip-current && !root.scanning-leftovers;
+                        clicked => {
+                            root.skip-current-requested();
+                        }
+                    }
+
+                    if root.queue-running : Button {
+                        text: root.cancel-requested ? "正在取消剩余…" : "取消剩余";
+                        enabled: !root.cancel-requested && !root.scanning-leftovers;
+                        clicked => {
+                            root.cancel-remaining-requested();
+                        }
+                    }
+
+                    if root.queue-finished && !root.cleanup-finished && root.leftover-groups.length > 0 : Button {
+                        text: "跳过清理";
+                        enabled: !root.cleanup-running;
+                        clicked => {
+                            root.close-requested();
+                        }
+                    }
+
+                    if root.queue-finished && !root.cleanup-finished && root.leftover-groups.length > 0 : Button {
+                        text: "确认统一清理 (" + root.total-selected-leftovers + " 项 / " + root.selected-apps-for-cleanup + " 个独立事务 · " + root.total-selected-size-text + ")";
+                        primary: true;
+                        enabled: !root.cleanup-running && root.total-selected-leftovers > 0;
+                        clicked => {
+                            root.confirm-batch-cleanup-requested();
+                        }
+                    }
+
+                    if root.cleanup-finished : Button {
+                        text: "在撤销中心查看";
+                        clicked => {
+                            root.open-undo-center-requested();
+                        }
+                    }
+
+                    if root.queue-finished && (root.cleanup-finished || root.leftover-groups.length == 0) : Button {
+                        text: "完成关闭";
+                        primary: true;
+                        clicked => {
+                            root.close-requested();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
