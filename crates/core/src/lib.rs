@@ -4,12 +4,14 @@
 //! - [`uninstall`]：解析、启动并基于 Job Object 等待卸载进程树
 //! - [`unlock`]：基于 Restart Manager 探测与安全解除文件占用
 //! - [`leftovers`]：只读残留扫描引擎（文件、快捷方式与注册表）
+//! - [`search`]：多音字拼音与 `nucleo` 模糊打分搜索引擎
 //! - [`ipc`]：普通权限主进程与提权 Worker 之间的安全命名管道 IPC
 
 pub mod ipc;
 pub mod leftovers;
 pub mod model;
 pub mod registry;
+pub mod search;
 pub mod uninstall;
 pub mod unlock;
 
@@ -22,6 +24,10 @@ pub use model::{
     LeftoverKind, LeftoverLocation, Scope,
 };
 pub use registry::{RegistryError, ScanResult};
+pub use search::{
+    SCORE_EXACT_PREFIX, SCORE_EXE_OR_KEY_MATCH, SCORE_NAME_FUZZY, SCORE_PINYIN_FULL,
+    SCORE_PINYIN_INITIALS_FULL, SCORE_PUBLISHER_MATCH, SearchHit, SearchIndex,
+};
 pub use uninstall::{
     CommandSpec, CompletionFallback, RunOptions, RunOutcome, UninstallCompletionStatus,
     UninstallError, is_msi_installer_busy, run_and_wait_tree,
