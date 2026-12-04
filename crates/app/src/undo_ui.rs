@@ -243,6 +243,19 @@ impl UndoCenterController {
             .unwrap_or_else(default_quarantine_root)
     }
 
+    /// 返回当前生效的隔离区保留策略。
+    #[allow(dead_code)]
+    pub fn retention_policy(&self) -> RetentionPolicy {
+        self.retention_policy
+    }
+
+    /// 动态更新隔离区保留策略并返回最新视图快照（供设置页联动调用）。
+    #[allow(dead_code)]
+    pub fn set_retention_policy(&mut self, policy: RetentionPolicy) -> UndoCenterSnapshot {
+        self.retention_policy = policy;
+        self.snapshot()
+    }
+
     /// 扫描磁盘刷新事务列表、总占用容量及 `Pending` 崩溃事务检测状态。
     pub fn refresh(&mut self) -> Result<UndoCenterSnapshot, QuarantineError> {
         let root = self.effective_root();

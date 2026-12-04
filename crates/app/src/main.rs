@@ -2,7 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod batch_ui;
+mod cli;
 mod enrich_worker;
+mod i18n;
 mod undo_ui;
 mod worker;
 
@@ -20,6 +22,7 @@ use enrich_worker::{
     EnrichBatch, EnrichScheduler, format_dir_size_bytes, icon_pixels_to_slint_image,
 };
 use slint::{Image, Model, ModelRc, SharedString, VecModel};
+use uninstaller_core::cache::IconPixels;
 use uninstaller_core::ipc::{ElevatedClient, IpcError};
 use uninstaller_core::model::format_size_kb;
 use uninstaller_core::safety::{EvaluatedItem, SafetyContext, evaluate_leftovers};
@@ -27,21 +30,33 @@ use uninstaller_core::uninstall::{
     BatchItemStatus, BatchLockerPolicy, BatchQueueConfig, expand_env,
 };
 use uninstaller_core::{
-    AppCategory, AppFlags, BrokenEntryError, CleanupExecutionResult, CleanupOptions, CommandSpec,
-    DeleteMode, FailedCleanupItem, HALF_YEAR_UNUSED_DAYS, InstalledApp, LeftoverKind,
-    LeftoverLocation, LeftoverSession, Locker, LockerAppType, LogEntry, LogOutcome, LogStep,
-    QuarantineError, RunOptions, SafetyGroup, ScanContext, Scope, SearchIndex, SignatureStatus,
+    AppCategory, AppFlags, AppLanguage, AppSettings, AppTheme, BrokenEntryError,
+    CleanupExecutionResult, CleanupOptions, CommandSpec, DeleteMode, ExportFormat,
+    FailedCleanupItem, HALF_YEAR_UNUSED_DAYS, InstalledApp, LeftoverKind, LeftoverLocation,
+    LeftoverSession, Locker, LockerAppType, LogEntry, LogOutcome, LogStep, QuarantineError,
+    ReportMetadata, RunOptions, SafetyGroup, ScanContext, Scope, SearchIndex, SignatureStatus,
     SourceKind, UninstallError, UninstallPreflight, UninstallerStepDisposition, WorkflowError,
-    check_broken_entry_eligible, current_operation_log_path, default_log_dir,
-    execute_checked_cleanup, find_lockers, format_bytes_human, global_logger, is_unused_over_days,
-    open_in_regedit, prepare_uninstall, remove_broken_entry, run_uninstaller_and_assess,
-    scan_and_evaluate_current, scan_leftovers, scan_primary_sources,
-    schedule_reboot_deletes_for_tx, shutdown_lockers, uninstall_uwp_package_with_progress,
+    build_report_entries_with_kinds, check_broken_entry_eligible, collect_report_icons,
+    collect_report_installer_kinds, create_restore_point_async, current_operation_log_path,
+    data_dir, default_log_dir, execute_checked_cleanup, find_lockers, format_bytes_human,
+    global_logger, is_portable_mode, is_unused_over_days, open_in_regedit, prepare_uninstall,
+    remove_broken_entry, run_uninstaller_and_assess, scan_and_evaluate_current, scan_leftovers,
+    scan_primary_sources, schedule_reboot_deletes_for_tx, shutdown_lockers,
+    uninstall_uwp_package_with_progress, write_report_to_file,
+};
+use windows::Win32::Foundation::ERROR_CANCELLED;
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::{
+    FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FileSaveDialog, IFileSaveDialog, SIGDN_FILESYSPATH,
+    ShellExecuteW,
+};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 slint::include_modules!();
 
@@ -126,6 +141,8 @@ struct State {
     apps: Vec<InstalledApp>,
     /// 预先构建的基础 UI 行缓存，搜索/排序/切标签时直接复用，避免重复 `format!`。
     cached_rows: Vec<AppRowUi>,
+    /// 后台提取或缓存命中的图标 RGBA8 像素（供离线 HTML 报告导出直接复用）。
+    cached_icon_pixels: Vec<Option<IconPixels>>,
     /// 后台计算得到的真实安装目录字节数（`None` 表示尚未计算或回退 `EstimatedSize`）。
     real_size_bytes: Vec<Option<u64>>,
     /// 多音字拼音 + `nucleo` 模糊打分索引。
@@ -179,13 +196,20 @@ struct State {
     undo_controller: Arc<Mutex<undo_ui::UndoCenterController>>,
     /// 批量卸载队列控制器（每次打开「批量卸载」弹窗创建）。
     batch_controller: Arc<Mutex<Option<batch_ui::BatchQueueController>>>,
+    /// 持久化应用设置（主题、语言框架、隔离区保留策略、批量还原点）。
+    settings: AppSettings,
+    /// 窗口初始创建时从操作系统检测到的默认深浅色状态（用于切换「跟随系统」）。
+    system_is_dark: bool,
 }
 
 impl Default for State {
     fn default() -> Self {
+        let settings = AppSettings::load_default();
+        let retention = settings.retention_policy();
         Self {
             apps: Vec::new(),
             cached_rows: Vec::new(),
+            cached_icon_pixels: Vec::new(),
             real_size_bytes: Vec::new(),
             search_index: SearchIndex::new(&[]),
             sort_keys: Vec::new(),
@@ -212,8 +236,12 @@ impl Default for State {
             active_delete_mode: DeleteMode::Quarantine,
             active_cleanup_result: None,
             uninstall_cancel: None,
-            undo_controller: Arc::new(Mutex::new(undo_ui::UndoCenterController::new())),
+            undo_controller: Arc::new(Mutex::new(undo_ui::UndoCenterController::with_config(
+                None, retention,
+            ))),
             batch_controller: Arc::new(Mutex::new(None)),
+            settings,
+            system_is_dark: false,
         }
     }
 }
@@ -724,6 +752,7 @@ impl State {
         self.selected_app_id = new_selected;
         self.counts = counts;
         self.search_index = SearchIndex::new(&apps);
+        self.cached_icon_pixels = vec![None; apps.len()];
         self.real_size_bytes = vec![None; apps.len()];
         self.enrich_size_status = None;
         self.apps = apps;
@@ -887,6 +916,9 @@ impl State {
             if let Some(pixels) = upd.icon
                 && let Some(img) = icon_pixels_to_slint_image(&pixels)
             {
+                if let Some(slot) = self.cached_icon_pixels.get_mut(idx) {
+                    *slot = Some(pixels);
+                }
                 self.cached_rows[idx].icon = img;
                 self.cached_rows[idx].has_icon = true;
                 row_changed = true;
@@ -1816,11 +1848,13 @@ fn spawn_execute_leftover_cleanup(ui: &AppWindow) {
             session.evaluated.clone(),
             selected_ids,
             st.active_delete_mode,
+            st.settings.retention_policy(),
             st.elevated_client.clone(),
         ))
     });
 
-    let Some((app, evaluated, selected_ids, delete_mode, client)) = payload else {
+    let Some((app, evaluated, selected_ids, delete_mode, retention_policy, client)) = payload
+    else {
         ui.set_status_text("请先勾选至少一条需要清理的残留项目".into());
         return;
     };
@@ -1840,6 +1874,7 @@ fn spawn_execute_leftover_cleanup(ui: &AppWindow) {
     std::thread::spawn(move || {
         let opts = CleanupOptions {
             delete_mode,
+            retention_policy: Some(retention_policy),
             ..Default::default()
         };
         let res = execute_checked_cleanup(
@@ -2490,8 +2525,13 @@ fn open_batch_queue_dialog(ui: &AppWindow) {
 }
 
 fn start_batch_queue(ui: &AppWindow) {
-    let (batch_holder, client) =
-        with_state(|st| (st.batch_controller.clone(), st.elevated_client.clone()));
+    let (batch_holder, client, create_rp) = with_state(|st| {
+        (
+            st.batch_controller.clone(),
+            st.elevated_client.clone(),
+            st.settings.create_restore_point_before_batch,
+        )
+    });
     let launch = {
         let mut guard = batch_holder.lock().unwrap_or_else(|e| e.into_inner());
         guard.as_mut().map(|ctrl| {
@@ -2509,6 +2549,21 @@ fn start_batch_queue(ui: &AppWindow) {
         return;
     };
     apply_batch_snapshot(ui, &snap);
+
+    // 若用户开启了「批量卸载前自动创建系统还原点」，后台异步触发绝不阻塞队列
+    let rp_handle = if create_rp {
+        let handle = create_restore_point_async("Fast Uninstaller 批量卸载前还原点");
+        global_logger().log_best_effort(&LogEntry {
+            app_name: "批量卸载队列",
+            step: LogStep::Preflight,
+            outcome: LogOutcome::Info,
+            tx_id: None,
+            detail: "已按设置异步触发创建 Windows 系统还原点（绝不阻塞队列）",
+        });
+        Some(handle)
+    } else {
+        None
+    };
 
     let weak_ev = ui.as_weak();
     let weak_done = ui.as_weak();
@@ -2530,6 +2585,17 @@ fn start_batch_queue(ui: &AppWindow) {
             });
         },
         move |report| {
+            if let Some(rp) = rp_handle
+                && let Some(rp_outcome) = rp.try_get()
+            {
+                global_logger().log_best_effort(&LogEntry {
+                    app_name: "批量卸载队列",
+                    step: LogStep::Preflight,
+                    outcome: LogOutcome::Info,
+                    tx_id: None,
+                    detail: &rp_outcome.summary(),
+                });
+            }
             for item in &report.items {
                 let outcome = match item.status {
                     BatchItemStatus::Succeeded => LogOutcome::Success,
@@ -2563,8 +2629,13 @@ fn start_batch_queue(ui: &AppWindow) {
 }
 
 fn start_batch_cleanup(ui: &AppWindow) {
-    let (batch_holder, client) =
-        with_state(|st| (st.batch_controller.clone(), st.elevated_client.clone()));
+    let (batch_holder, client, retention_policy) = with_state(|st| {
+        (
+            st.batch_controller.clone(),
+            st.elevated_client.clone(),
+            st.settings.retention_policy(),
+        )
+    });
     let launch = {
         let mut guard = batch_holder.lock().unwrap_or_else(|e| e.into_inner());
         guard.as_mut().and_then(|ctrl| {
@@ -2589,7 +2660,10 @@ fn start_batch_cleanup(ui: &AppWindow) {
     batch_ui::spawn_batch_cleanup_task(
         groups,
         selections,
-        CleanupOptions::default(),
+        CleanupOptions {
+            retention_policy: Some(retention_policy),
+            ..Default::default()
+        },
         Some(client),
         move |outcomes| {
             for out in &outcomes {
@@ -2643,6 +2717,244 @@ fn start_batch_cleanup(ui: &AppWindow) {
     );
 }
 
+struct ComApartmentGuard(bool);
+
+impl ComApartmentGuard {
+    fn init() -> Self {
+        // SAFETY: 在当前工作线程初始化 STA COM 套间，析构时成对调用 `CoUninitialize`。
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self(hr.is_ok())
+    }
+}
+
+impl Drop for ComApartmentGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: 仅当 `CoInitializeEx` 成功返回时才释放该线程的 COM 套间引用。
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+struct CoTaskStrGuard(PWSTR);
+
+impl Drop for CoTaskStrGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` 由 `IShellItem::GetDisplayName` 分配，必须用 `CoTaskMemFree` 释放。
+            unsafe {
+                CoTaskMemFree(Some(self.0.0.cast()));
+            }
+        }
+    }
+}
+
+fn export_format_from_index(idx: i32) -> ExportFormat {
+    match idx {
+        1 => ExportFormat::Json,
+        2 => ExportFormat::Html,
+        _ => ExportFormat::Csv,
+    }
+}
+
+fn pick_save_report_path(format: ExportFormat) -> Result<Option<PathBuf>, String> {
+    let _com = ComApartmentGuard::init();
+
+    // SAFETY: `FileSaveDialog` 为标准 Windows Shell COM 类，当前线程已初始化 COM 套间。
+    let dialog: IFileSaveDialog = unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL) }
+        .map_err(|e| format!("创建系统保存文件对话框失败：{e}"))?;
+
+    let (filter_name, filter_pattern, default_ext, default_file) = match format {
+        ExportFormat::Csv => (
+            "CSV 表格 (*.csv)",
+            "*.csv",
+            "csv",
+            "FastUninstaller_Report.csv",
+        ),
+        ExportFormat::Json => (
+            "JSON 报告 (*.json)",
+            "*.json",
+            "json",
+            "FastUninstaller_Report.json",
+        ),
+        ExportFormat::Html => (
+            "离线 HTML 报告 (*.html)",
+            "*.html",
+            "html",
+            "FastUninstaller_Report.html",
+        ),
+    };
+
+    let name_h = HSTRING::from(filter_name);
+    let spec_h = HSTRING::from(filter_pattern);
+    let ext_h = HSTRING::from(default_ext);
+    let file_h = HSTRING::from(default_file);
+    let title_h = HSTRING::from("导出 Fast Uninstaller 软件清单报告");
+    let filters = [COMDLG_FILTERSPEC {
+        pszName: PCWSTR(name_h.as_ptr()),
+        pszSpec: PCWSTR(spec_h.as_ptr()),
+    }];
+
+    // SAFETY: 所有 `HSTRING` 与 `filters` 数组在本作用域 `Show` 调用期间均保持有效。
+    unsafe {
+        let _ = dialog.SetTitle(&title_h);
+        let _ = dialog.SetFileTypes(&filters);
+        let _ = dialog.SetDefaultExtension(&ext_h);
+        let _ = dialog.SetFileName(&file_h);
+        let _ = dialog.SetOptions(FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST);
+
+        match dialog.Show(None) {
+            Ok(()) => {
+                let item = dialog
+                    .GetResult()
+                    .map_err(|e| format!("读取保存路径失败：{e}"))?;
+                let raw = item
+                    .GetDisplayName(SIGDN_FILESYSPATH)
+                    .map_err(|e| format!("解析保存路径失败：{e}"))?;
+                let guard = CoTaskStrGuard(raw);
+                let text = guard
+                    .0
+                    .to_string()
+                    .map_err(|e| format!("转换路径编码失败：{e}"))?;
+                Ok(Some(PathBuf::from(text)))
+            }
+            Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => Ok(None),
+            Err(err) => Err(format!("打开保存对话框失败：{err}")),
+        }
+    }
+}
+
+fn spawn_export_report(ui: &AppWindow, format_idx: i32, scope_all: bool) {
+    let format = export_format_from_index(format_idx);
+    let (apps, real_sizes, cached_icons, filter_summary) = with_state(|st| {
+        let indices: Vec<usize> = if scope_all {
+            (0..st.apps.len()).collect()
+        } else {
+            st.visible.clone()
+        };
+        let apps: Vec<InstalledApp> = indices.iter().map(|&i| st.apps[i].clone()).collect();
+        let sizes: Vec<Option<u64>> = indices
+            .iter()
+            .map(|&i| st.real_size_bytes.get(i).copied().flatten())
+            .collect();
+        let icons: Vec<Option<IconPixels>> = indices
+            .iter()
+            .map(|&i| st.cached_icon_pixels.get(i).cloned().flatten())
+            .collect();
+        let scope_desc = if scope_all {
+            format!("全部已安装软件（{} 项）", apps.len())
+        } else {
+            format!(
+                "当前视图：{}（{} 项）",
+                category_label(st.active_category),
+                apps.len()
+            )
+        };
+        (apps, sizes, icons, scope_desc)
+    });
+
+    ui.set_export_busy(true);
+    ui.set_status_text(
+        format!(
+            "请选择导出 {} 报告保存路径（{} 项）…",
+            format.as_str().to_uppercase(),
+            apps.len()
+        )
+        .into(),
+    );
+
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let picked = pick_save_report_path(format);
+        let target_path = match picked {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                let _ = weak.upgrade_in_event_loop(|ui| {
+                    ui.set_export_busy(false);
+                    ui.set_status_text("已取消导出报告".into());
+                });
+                return;
+            }
+            Err(err) => {
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_export_busy(false);
+                    ui.set_status_text(err.into());
+                });
+                return;
+            }
+        };
+
+        let weak_prog = weak.clone();
+        let path_display = target_path.display().to_string();
+        let _ = weak_prog.upgrade_in_event_loop(move |ui| {
+            ui.set_status_text(format!("正在生成并写入报告：{path_display}…").into());
+        });
+
+        let final_icons: Option<Vec<Option<IconPixels>>> = if format == ExportFormat::Html {
+            let has_missing = cached_icons.iter().any(Option::is_none);
+            if has_missing {
+                let disk_or_extracted = collect_report_icons(&apps, 32, true);
+                let merged = cached_icons
+                    .into_iter()
+                    .zip(disk_or_extracted)
+                    .map(|(mem, disk)| mem.or(disk))
+                    .collect();
+                Some(merged)
+            } else {
+                Some(cached_icons)
+            }
+        } else {
+            None
+        };
+
+        let kinds = collect_report_installer_kinds(&apps);
+        let entries = build_report_entries_with_kinds(
+            &apps,
+            Some(&real_sizes),
+            final_icons.as_deref(),
+            Some(&kinds),
+        );
+        let meta = ReportMetadata {
+            title: "Fast Uninstaller 软件清单报告".to_owned(),
+            filter_summary: Some(filter_summary),
+            ..Default::default()
+        };
+        let write_res = write_report_to_file(&target_path, format, &entries, &meta);
+        let count = entries.len();
+        let path_for_ui = target_path.display().to_string();
+
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            ui.set_export_busy(false);
+            match write_res {
+                Ok(()) => {
+                    ui.set_status_text(format!("已导出 {count} 条软件记录至 {path_for_ui}").into());
+                }
+                Err(err) => {
+                    ui.set_status_text(format!("导出报告失败：{err}").into());
+                }
+            }
+        });
+    });
+}
+
+fn apply_theme_to_ui(ui: &AppWindow, theme: AppTheme, system_is_dark: bool) {
+    let use_dark = match theme {
+        AppTheme::System => system_is_dark,
+        AppTheme::Light => false,
+        AppTheme::Dark => true,
+    };
+    ui.invoke_apply_dark_scheme(use_dark);
+}
+
+fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
+    ui.set_settings_title_text(i18n::settings_drawer_title(settings.language).into());
+    ui.set_settings_theme_index(settings.theme.to_index());
+    ui.set_settings_language_index(settings.language.to_index());
+    ui.set_settings_retention_days(settings.quarantine_retention_days as i32);
+    ui.set_settings_max_gb(settings.quarantine_max_gb as i32);
+    ui.set_settings_restore_point_before_batch(settings.create_restore_point_before_batch);
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     if let Some(worker_res) = worker::maybe_run_from_args(std::env::args().skip(1)) {
         if let Err(err) = worker_res {
@@ -2652,10 +2964,23 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
 
+    if let Some(cli_exit) = cli::maybe_run_from_args() {
+        std::process::exit(cli_exit);
+    }
+
     let t0 = Instant::now();
     let ui = AppWindow::new()?;
+    let system_is_dark = ui.invoke_is_system_dark();
+
+    ui.set_portable_mode(is_portable_mode());
+    ui.set_settings_data_dir_text(data_dir().display().to_string().into());
+    ui.set_settings_log_dir_text(default_log_dir().display().to_string().into());
 
     with_state(|st| {
+        st.system_is_dark = system_is_dark;
+        let settings_snapshot = st.settings.clone();
+        apply_theme_to_ui(&ui, settings_snapshot.theme, system_is_dark);
+        sync_settings_to_ui(&ui, &settings_snapshot);
         ui.set_rows(st.rows_model_rc());
         refresh_view(&ui, st);
     });
@@ -3531,6 +3856,132 @@ fn main() -> Result<(), slint::PlatformError> {
     let weak = ui.as_weak();
     ui.on_refresh_clicked(move || start_scan(&weak.unwrap()));
 
+    // 导出报告弹窗与执行
+    let weak = ui.as_weak();
+    ui.on_export_open_requested(move || {
+        let ui = weak.unwrap();
+        let (vis_cnt, total_cnt) = with_state(|st| (st.visible.len(), st.apps.len()));
+        ui.set_export_visible_count(vis_cnt as i32);
+        ui.set_export_total_count(total_cnt as i32);
+        ui.set_export_scope_all(false);
+        ui.set_export_dialog_visible(true);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_export_execute_requested(move |format_idx, scope_all| {
+        let ui = weak.unwrap();
+        spawn_export_report(&ui, format_idx, scope_all);
+    });
+
+    // 设置抽屉（外观主题 / 语言框架 / 便携模式 / 隔离区保留策略 / 批量还原点）
+    let weak = ui.as_weak();
+    ui.on_settings_open_requested(move || {
+        let ui = weak.unwrap();
+        let settings = with_state(|st| st.settings.clone());
+        ui.set_portable_mode(is_portable_mode());
+        ui.set_settings_data_dir_text(data_dir().display().to_string().into());
+        ui.set_settings_log_dir_text(default_log_dir().display().to_string().into());
+        sync_settings_to_ui(&ui, &settings);
+        ui.set_settings_status_message("".into());
+        ui.set_settings_drawer_visible(true);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_settings_theme_preview(move |theme_idx| {
+        let ui = weak.unwrap();
+        let sys_dark = with_state(|st| st.system_is_dark);
+        apply_theme_to_ui(&ui, AppTheme::from_index(theme_idx), sys_dark);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_settings_language_preview(move |lang_idx| {
+        let ui = weak.unwrap();
+        let lang = AppLanguage::from_index(lang_idx);
+        ui.set_settings_title_text(i18n::settings_drawer_title(lang).into());
+        ui.set_settings_status_message(i18n::language_switch_notice(lang).into());
+    });
+
+    let weak = ui.as_weak();
+    ui.on_settings_close_requested(move || {
+        let ui = weak.unwrap();
+        let (saved_theme, saved_lang, sys_dark) =
+            with_state(|st| (st.settings.theme, st.settings.language, st.system_is_dark));
+        apply_theme_to_ui(&ui, saved_theme, sys_dark);
+        ui.set_settings_title_text(i18n::settings_drawer_title(saved_lang).into());
+    });
+
+    let weak = ui.as_weak();
+    ui.on_settings_reset_defaults_requested(move || {
+        let ui = weak.unwrap();
+        let defaults = AppSettings::default();
+        let sys_dark = with_state(|st| st.system_is_dark);
+        apply_theme_to_ui(&ui, defaults.theme, sys_dark);
+        sync_settings_to_ui(&ui, &defaults);
+        ui.set_settings_status_message("已恢复默认参数（点击「保存并应用」写入配置）".into());
+    });
+
+    let weak = ui.as_weak();
+    ui.on_settings_save_requested(move |theme_idx, lang_idx, days, gb, rp| {
+        let ui = weak.unwrap();
+        let next_settings = AppSettings {
+            theme: AppTheme::from_index(theme_idx),
+            language: AppLanguage::from_index(lang_idx),
+            quarantine_retention_days: u64::try_from(days.max(1)).unwrap_or(14),
+            quarantine_max_gb: u64::try_from(gb.max(1)).unwrap_or(5),
+            create_restore_point_before_batch: rp,
+        }
+        .normalized();
+
+        match next_settings.save_default() {
+            Ok(()) => {
+                let (sys_dark, controller) = with_state(|st| {
+                    st.settings = next_settings.clone();
+                    (st.system_is_dark, st.undo_controller.clone())
+                });
+                apply_theme_to_ui(&ui, next_settings.theme, sys_dark);
+                sync_settings_to_ui(&ui, &next_settings);
+
+                // 联动更新撤销中心保留策略并同步摘要显示
+                let undo_snap = {
+                    let mut guard = controller.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.set_retention_policy(next_settings.retention_policy())
+                };
+                apply_undo_snapshot(&ui, &undo_snap);
+
+                let lang_note = i18n::language_switch_notice(next_settings.language);
+                ui.set_settings_drawer_visible(false);
+                ui.set_status_text(
+                    format!(
+                        "设置已保存（主题：{} · {lang_note} · 隔离区 {} 天 / {} GB）",
+                        next_settings.theme.label(),
+                        next_settings.quarantine_retention_days,
+                        next_settings.quarantine_max_gb
+                    )
+                    .into(),
+                );
+            }
+            Err(err) => {
+                ui.set_settings_status_message(format!("保存配置失败：{err}").into());
+            }
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_settings_open_data_dir_requested(move || {
+        let ui = weak.unwrap();
+        let dir = data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        open_dir_in_explorer(&ui, dir);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_settings_open_log_dir_requested(move || {
+        let ui = weak.unwrap();
+        let dir = default_log_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        open_dir_in_explorer(&ui, dir);
+    });
+
     start_scan(&ui);
     spawn_undo_refresh(&ui, true);
 
@@ -4274,5 +4725,24 @@ mod tests {
             ..Default::default()
         };
         assert!(!can_uninstall_app(&sys_uwp));
+    }
+
+    #[test]
+    fn settings_drawer_slint_compiles_cleanly() {
+        slint::slint! {
+            #[edition = "1.19"]
+            import { SettingsDrawer } from "ui/settings_drawer.slint";
+            export component SettingsDrawerHarness inherits Window {
+                width: 800px;
+                height: 680px;
+                SettingsDrawer {
+                    visible-drawer: true;
+                    portable-mode: true;
+                    data-dir-text: "E:\\Portable\\FastUninstaller\\data";
+                    log-dir-text: "E:\\Portable\\FastUninstaller\\data\\logs";
+                }
+            }
+        }
+        let _ = std::any::type_name::<SettingsDrawerHarness>();
     }
 }
