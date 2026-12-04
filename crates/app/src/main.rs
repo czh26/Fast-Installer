@@ -24,12 +24,16 @@ use uninstaller_core::model::format_size_kb;
 use uninstaller_core::safety::{EvaluatedItem, SafetyContext, evaluate_leftovers};
 use uninstaller_core::uninstall::expand_env;
 use uninstaller_core::{
-    AppCategory, AppFlags, BrokenEntryError, CommandSpec, HALF_YEAR_UNUSED_DAYS, InstalledApp,
-    LeftoverKind, LeftoverLocation, Locker, LockerAppType, RunOptions, RunOutcome, ScanContext,
-    Scope, SearchIndex, SignatureStatus, SourceKind, UninstallCompletionStatus, UninstallError,
-    check_broken_entry_eligible, find_lockers, is_unused_over_days, open_in_regedit,
-    remove_broken_entry, run_and_wait_tree, scan_leftovers, scan_primary_sources, shutdown_lockers,
-    uninstall_uwp_package_with_progress,
+    AppCategory, AppFlags, BrokenEntryError, CleanupExecutionResult, CleanupOptions, CommandSpec,
+    DeleteMode, FailedCleanupItem, HALF_YEAR_UNUSED_DAYS, InstalledApp, LeftoverKind,
+    LeftoverLocation, LeftoverSession, Locker, LockerAppType, LogEntry, LogOutcome, LogStep,
+    QuarantineError, RunOptions, SafetyGroup, ScanContext, Scope, SearchIndex, SignatureStatus,
+    SourceKind, UninstallError, UninstallPreflight, UninstallerStepDisposition, WorkflowError,
+    check_broken_entry_eligible, current_operation_log_path, default_log_dir,
+    execute_checked_cleanup, find_lockers, format_bytes_human, global_logger, is_unused_over_days,
+    open_in_regedit, prepare_uninstall, remove_broken_entry, run_uninstaller_and_assess,
+    scan_and_evaluate_current, scan_leftovers, scan_primary_sources,
+    schedule_reboot_deletes_for_tx, shutdown_lockers, uninstall_uwp_package_with_progress,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -156,6 +160,16 @@ struct State {
     pending_uninstall: Option<PendingUninstall>,
     /// 等待确认删除的失效条目。
     pending_broken_removal: Option<InstalledApp>,
+    /// 缺失卸载器（`BROKEN_UNINSTALLER`）引导弹窗中的目标软件。
+    pending_broken_uninstaller: Option<InstalledApp>,
+    /// 等待用户决定「卸载似乎未完成，是否仍要扫描残留？」的目标软件。
+    pending_incomplete_app: Option<InstalledApp>,
+    /// 当前正在交互勾选确认清理的残留会话。
+    active_leftover_session: Option<LeftoverSession>,
+    /// 当前选择的残留清理方式（默认自管事务隔离区）。
+    active_delete_mode: DeleteMode,
+    /// 最近一次清理事务的执行结果（用于结果弹窗展示、安排重启后删除与打开撤销中心）。
+    active_cleanup_result: Option<CleanupExecutionResult>,
     /// 当前正在等待的卸载器取消令牌。
     uninstall_cancel: Option<Arc<AtomicBool>>,
     /// 撤销中心状态控制器。
@@ -187,6 +201,11 @@ impl Default for State {
             elevated_client: Arc::new(ElevatedClient::new()),
             pending_uninstall: None,
             pending_broken_removal: None,
+            pending_broken_uninstaller: None,
+            pending_incomplete_app: None,
+            active_leftover_session: None,
+            active_delete_mode: DeleteMode::Quarantine,
+            active_cleanup_result: None,
             uninstall_cancel: None,
             undo_controller: Arc::new(Mutex::new(undo_ui::UndoCenterController::new())),
         }
@@ -1098,49 +1117,6 @@ fn build_locker_rows(lockers: &[(Locker, bool)]) -> ModelRc<LockerRowUi> {
     ModelRc::new(VecModel::from(rows))
 }
 
-fn collect_precheck_paths(app: &InstalledApp, spec: &CommandSpec) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    let loc = app.install_location.trim();
-    if !loc.is_empty() {
-        let p = PathBuf::from(loc);
-        if p.exists() {
-            paths.push(p);
-        }
-    }
-    let exe = Path::new(spec.file.trim());
-    if exe.is_absolute() && exe.exists() {
-        let exe_lc = exe.to_string_lossy().to_ascii_lowercase();
-        let in_windows = std::env::var_os("SystemRoot")
-            .map(|r| exe_lc.starts_with(&format!("{}\\", r.to_string_lossy().to_ascii_lowercase())))
-            .unwrap_or(false);
-        if !in_windows && !paths.iter().any(|p| p == exe) {
-            paths.push(exe.to_path_buf());
-        }
-    }
-    paths
-}
-
-fn format_uninstall_outcome(app_name: &str, outcome: &RunOutcome) -> String {
-    let secs = outcome.elapsed.as_secs_f64();
-    match outcome.completion_status {
-        UninstallCompletionStatus::Completed => format!(
-            "「{app_name}」卸载完成（进程数 {}，用时 {secs:.1}s）",
-            outcome.total_processes_spawned
-        ),
-        UninstallCompletionStatus::CancelledOrStillPresent if outcome.cancelled => {
-            format!("已停止等待「{app_name}」的卸载程序（进程树仍在后台运行）")
-        }
-        UninstallCompletionStatus::CancelledOrStillPresent => format!(
-            "「{app_name}」卸载似乎未完成或已在向导中取消（退出码 {}）",
-            outcome.root_exit_code
-        ),
-        UninstallCompletionStatus::Unknown => format!(
-            "「{app_name}」卸载状态未知（退出码 {}，用时 {secs:.1}s）",
-            outcome.root_exit_code
-        ),
-    }
-}
-
 fn format_uninstall_error(app_name: &str, err: &UninstallError) -> String {
     match err {
         UninstallError::Ipc(IpcError::ElevationCancelled) => {
@@ -1151,9 +1127,8 @@ fn format_uninstall_error(app_name: &str, err: &UninstallError) -> String {
     }
 }
 
-fn spawn_uwp_uninstall_runner(ui: &AppWindow, app: InstalledApp) {
+fn spawn_uwp_uninstall_runner(ui: &AppWindow, app: InstalledApp, package_id: String) {
     let app_name = app.display_name().to_owned();
-    let package_id = app.package_id.trim().to_owned();
     if package_id.is_empty() {
         ui.set_status_text(format!("无法卸载 UWP 应用「{app_name}」：缺少 PackageFullName").into());
         return;
@@ -1164,6 +1139,7 @@ fn spawn_uwp_uninstall_runner(ui: &AppWindow, app: InstalledApp) {
     ui.set_waiting_uninstall_text(format!("正在卸载 UWP 应用「{app_name}」…").into());
     ui.set_status_text(format!("正在通过 Windows PackageManager 卸载「{app_name}」…").into());
 
+    let all_apps = with_state(|st| st.apps.clone());
     let weak = ui.as_weak();
     let weak_prog = weak.clone();
     let app_name_prog = app_name.clone();
@@ -1186,11 +1162,26 @@ fn spawn_uwp_uninstall_runner(ui: &AppWindow, app: InstalledApp) {
             ui.set_waiting_uninstall_text("".into());
             match res {
                 Ok(report) => {
-                    start_scan_with_notice(&ui, Some(report.message));
+                    global_logger().log_best_effort(&LogEntry {
+                        app_name: &app_name,
+                        step: LogStep::Uninstaller,
+                        outcome: LogOutcome::Success,
+                        tx_id: None,
+                        detail: &report.message,
+                    });
+                    spawn_interactive_leftovers(&ui, app, all_apps, Some(report.message));
                 }
                 Err(err) => {
+                    let msg = format!("卸载 UWP 应用「{app_name}」失败：{err}");
+                    global_logger().log_best_effort(&LogEntry {
+                        app_name: &app_name,
+                        step: LogStep::Uninstaller,
+                        outcome: LogOutcome::Failed,
+                        tx_id: None,
+                        detail: &msg,
+                    });
                     ui.set_busy(false);
-                    ui.set_status_text(format!("卸载 UWP 应用「{app_name}」失败：{err}").into());
+                    ui.set_status_text(msg.into());
                 }
             }
         });
@@ -1198,64 +1189,69 @@ fn spawn_uwp_uninstall_runner(ui: &AppWindow, app: InstalledApp) {
 }
 
 fn spawn_uninstall_precheck(ui: &AppWindow, app: InstalledApp) {
-    if app.source_kind == SourceKind::Uwp {
-        if app.flags.contains(AppFlags::SYSTEM_COMPONENT) {
-            ui.set_status_text("系统签名的受保护 UWP 组件暂不支持直接卸载".into());
-            return;
+    match prepare_uninstall(&app, None) {
+        UninstallPreflight::Blocked { reason } => {
+            ui.set_status_text(reason.into());
         }
-        spawn_uwp_uninstall_runner(ui, app);
-        return;
-    }
-
-    let spec = match CommandSpec::from_installed_app(&app) {
-        Ok(s) => s,
-        Err(e) => {
-            ui.set_status_text(format!("无法启动卸载：{e}").into());
-            return;
+        UninstallPreflight::BrokenUninstaller { prompt } => {
+            with_state(|st| {
+                st.pending_broken_uninstaller = Some(app);
+            });
+            ui.set_broken_uninstaller_app_name(prompt.app_name.into());
+            ui.set_broken_uninstaller_command(prompt.uninstall_command.into());
+            ui.set_broken_uninstaller_reason(prompt.reason.into());
+            ui.set_broken_uninstaller_warning(prompt.risk_warning.into());
+            ui.set_broken_uninstaller_visible(true);
         }
-    };
-
-    let check_paths = collect_precheck_paths(&app, &spec);
-    if check_paths.is_empty() {
-        spawn_uninstall_runner(ui, app, spec, None);
-        return;
-    }
-
-    ui.set_busy(true);
-    ui.set_status_text(format!("正在检查「{}」的进程占用…", app.display_name()).into());
-
-    let weak = ui.as_weak();
-    let check_paths_bg = check_paths.clone();
-    std::thread::spawn(move || {
-        let lockers = find_lockers(&check_paths_bg).unwrap_or_default();
-        let _ = weak.upgrade_in_event_loop(move |ui| {
-            if lockers.is_empty() {
-                ui.set_busy(false);
-                spawn_uninstall_runner(&ui, app, spec, None);
+        UninstallPreflight::Uwp { package_full_name } => {
+            spawn_uwp_uninstall_runner(ui, app, package_full_name);
+        }
+        UninstallPreflight::Standard {
+            spec,
+            precheck_paths,
+        } => {
+            if precheck_paths.is_empty() {
+                spawn_uninstall_runner(ui, app, spec, None);
                 return;
             }
-            let items: Vec<(Locker, bool)> = lockers
-                .into_iter()
-                .map(|l| {
-                    let default_checked = !l.is_critical_system;
-                    (l, default_checked)
-                })
-                .collect();
-            let ui_rows = build_locker_rows(&items);
-            let app_name = app.display_name().to_owned();
-            with_state(|st| {
-                st.pending_uninstall = Some(PendingUninstall {
-                    app,
-                    spec,
-                    check_paths,
-                    lockers: items,
+
+            ui.set_busy(true);
+            ui.set_status_text(format!("正在检查「{}」的进程占用…", app.display_name()).into());
+
+            let weak = ui.as_weak();
+            let check_paths_bg = precheck_paths.clone();
+            std::thread::spawn(move || {
+                let lockers = find_lockers(&check_paths_bg).unwrap_or_default();
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    if lockers.is_empty() {
+                        ui.set_busy(false);
+                        spawn_uninstall_runner(&ui, app, spec, None);
+                        return;
+                    }
+                    let items: Vec<(Locker, bool)> = lockers
+                        .into_iter()
+                        .map(|l| {
+                            let default_checked = !l.is_critical_system;
+                            (l, default_checked)
+                        })
+                        .collect();
+                    let ui_rows = build_locker_rows(&items);
+                    let app_name = app.display_name().to_owned();
+                    with_state(|st| {
+                        st.pending_uninstall = Some(PendingUninstall {
+                            app,
+                            spec,
+                            check_paths: precheck_paths,
+                            lockers: items,
+                        });
+                    });
+                    ui.set_locker_app_name(app_name.into());
+                    ui.set_locker_rows(ui_rows);
+                    ui.set_locker_dialog_visible(true);
                 });
             });
-            ui.set_locker_app_name(app_name.into());
-            ui.set_locker_rows(ui_rows);
-            ui.set_locker_dialog_visible(true);
-        });
-    });
+        }
+    }
 }
 
 fn spawn_uninstall_runner(
@@ -1265,9 +1261,9 @@ fn spawn_uninstall_runner(
     shutdown_targets: Option<(Vec<PathBuf>, Vec<Locker>)>,
 ) {
     let cancel = Arc::new(AtomicBool::new(false));
-    let client = with_state(|st| {
+    let (client, all_apps) = with_state(|st| {
         st.uninstall_cancel = Some(cancel.clone());
-        st.elevated_client.clone()
+        (st.elevated_client.clone(), st.apps.clone())
     });
 
     let app_name = app.display_name().to_owned();
@@ -1283,16 +1279,36 @@ fn spawn_uninstall_runner(
         let mut shutdown_warn: Option<String> = None;
         if let Some((paths, lockers)) = shutdown_targets
             && !lockers.is_empty()
-            && let Err(e) = shutdown_lockers(&paths, &lockers, false)
         {
-            shutdown_warn = Some(format!("部分占用进程未能自动关闭（{e}），"));
+            match shutdown_lockers(&paths, &lockers, false) {
+                Ok(_) => {
+                    global_logger().log_best_effort(&LogEntry {
+                        app_name: &app_name,
+                        step: LogStep::LockerShutdown,
+                        outcome: LogOutcome::Success,
+                        tx_id: None,
+                        detail: &format!("已安全关闭 {} 个占用进程", lockers.len()),
+                    });
+                }
+                Err(e) => {
+                    let msg = format!("部分占用进程未能自动关闭（{e}），");
+                    global_logger().log_best_effort(&LogEntry {
+                        app_name: &app_name,
+                        step: LogStep::LockerShutdown,
+                        outcome: LogOutcome::Warning,
+                        tx_id: None,
+                        detail: &msg,
+                    });
+                    shutdown_warn = Some(msg);
+                }
+            }
         }
 
         let opts = RunOptions {
             cancel: Some(cancel),
             ..Default::default()
         };
-        let res = run_and_wait_tree(&spec, &opts, Some(client.as_ref()));
+        let res = run_uninstaller_and_assess(&app, &spec, &opts, Some(client.as_ref()), None);
 
         let _ = weak.upgrade_in_event_loop(move |ui| {
             with_state(|st| {
@@ -1303,12 +1319,32 @@ fn spawn_uninstall_runner(
 
             let prefix = shutdown_warn.unwrap_or_default();
             match res {
-                Ok(outcome) => {
-                    let msg = format!("{prefix}{}", format_uninstall_outcome(&app_name, &outcome));
-                    start_scan_with_notice(&ui, Some(msg));
+                Ok((_outcome, assessment)) => {
+                    if assessment.disposition
+                        == UninstallerStepDisposition::NeedsIncompleteConfirmation
+                    {
+                        with_state(|st| {
+                            st.pending_incomplete_app = Some(app);
+                        });
+                        ui.set_busy(false);
+                        ui.set_incomplete_dialog_title(assessment.prompt_title.into());
+                        ui.set_incomplete_dialog_message(
+                            format!("{prefix}{}", assessment.prompt_message).into(),
+                        );
+                        ui.set_incomplete_dialog_visible(true);
+                        ui.set_status_text(format!("{prefix}{}", assessment.summary_text).into());
+                    } else {
+                        let notice = format!("{prefix}{}", assessment.summary_text);
+                        spawn_interactive_leftovers(&ui, app, all_apps, Some(notice));
+                    }
+                }
+                Err(WorkflowError::Uninstall(err)) => {
+                    let msg = format!("{prefix}{}", format_uninstall_error(&app_name, &err));
+                    ui.set_status_text(msg.into());
+                    ui.set_busy(false);
                 }
                 Err(err) => {
-                    let msg = format!("{prefix}{}", format_uninstall_error(&app_name, &err));
+                    let msg = format!("{prefix}卸载「{app_name}」异常：{err}");
                     ui.set_status_text(msg.into());
                     ui.set_busy(false);
                 }
@@ -1475,7 +1511,38 @@ fn leftover_size_text(size_bytes: u64, kind: LeftoverKind) -> String {
     format_size_kb(size_bytes.div_ceil(1024).max(1))
 }
 
-fn to_leftover_row_ui(entry: &EvaluatedItem, group_idx: i32) -> LeftoverRowUi {
+fn delete_mode_from_index(idx: i32) -> DeleteMode {
+    match idx {
+        1 => DeleteMode::RecycleBin,
+        2 => DeleteMode::PermanentDelete,
+        _ => DeleteMode::Quarantine,
+    }
+}
+
+fn delete_mode_to_index(mode: DeleteMode) -> i32 {
+    match mode {
+        DeleteMode::Quarantine => 0,
+        DeleteMode::RecycleBin => 1,
+        DeleteMode::PermanentDelete | DeleteMode::Shred => 2,
+    }
+}
+
+fn safety_group_from_index(idx: i32) -> Option<SafetyGroup> {
+    match idx {
+        0 => Some(SafetyGroup::HighProgramResidue),
+        1 => Some(SafetyGroup::PersonalData),
+        2 => Some(SafetyGroup::MediumSuspected),
+        3 => Some(SafetyGroup::LowConfidence),
+        4 => Some(SafetyGroup::Blocked),
+        _ => None,
+    }
+}
+
+fn to_leftover_row_ui_checked(
+    entry: &EvaluatedItem,
+    group_idx: i32,
+    checked: bool,
+) -> LeftoverRowUi {
     let evidence_list: Vec<String> = entry
         .item
         .evidence
@@ -1506,10 +1573,14 @@ fn to_leftover_row_ui(entry: &EvaluatedItem, group_idx: i32) -> LeftoverRowUi {
         evidence_summary: SharedString::from(evidence_summary),
         evidence_full: SharedString::from(evidence_full),
         group: group_idx,
-        checked: entry.verdict.default_checked,
+        checked: entry.verdict.allowed && checked,
         blocked,
         reason: SharedString::from(reason),
     }
+}
+
+fn to_leftover_row_ui(entry: &EvaluatedItem, group_idx: i32) -> LeftoverRowUi {
+    to_leftover_row_ui_checked(entry, group_idx, entry.verdict.default_checked)
 }
 
 fn build_leftover_group_model(items: &[EvaluatedItem], group_idx: i32) -> ModelRc<LeftoverRowUi> {
@@ -1518,6 +1589,344 @@ fn build_leftover_group_model(items: &[EvaluatedItem], group_idx: i32) -> ModelR
         .map(|e| to_leftover_row_ui(e, group_idx))
         .collect();
     ModelRc::new(VecModel::from(rows))
+}
+
+fn build_session_group_model(
+    items: &[EvaluatedItem],
+    group_idx: i32,
+    session: &LeftoverSession,
+) -> ModelRc<LeftoverRowUi> {
+    let rows: Vec<LeftoverRowUi> = items
+        .iter()
+        .map(|e| to_leftover_row_ui_checked(e, group_idx, session.is_checked(&e.item.id)))
+        .collect();
+    ModelRc::new(VecModel::from(rows))
+}
+
+fn build_failed_cleanup_rows(items: &[FailedCleanupItem]) -> ModelRc<CleanupFailedRowUi> {
+    let rows: Vec<CleanupFailedRowUi> = items
+        .iter()
+        .map(|item| CleanupFailedRowUi {
+            id: SharedString::from(item.item_id.as_str()),
+            kind_label: SharedString::from(leftover_kind_label(item.kind)),
+            location: SharedString::from(item.location_display.as_str()),
+            error_message: SharedString::from(item.error_message.as_str()),
+            can_schedule_reboot: item.can_schedule_reboot_delete,
+            scheduled_reboot: item.scheduled_reboot,
+        })
+        .collect();
+    ModelRc::new(VecModel::from(rows))
+}
+
+fn sync_leftover_session_to_ui(
+    ui: &AppWindow,
+    session: &LeftoverSession,
+    delete_mode: DeleteMode,
+    prefix_notice: Option<&str>,
+    reset_collapse: bool,
+) {
+    let eval = &session.evaluated;
+    let ms = session.scan_elapsed.as_secs_f64() * 1000.0;
+    let counts_summary = format!(
+        "共扫出 {} 项候选（用时 {ms:.1} ms）：🟢 程序残留 {} · 🛡️ 个人数据 {} · 🟡 疑似 {} · 🔴 低置信 {} · ⛔ 已阻止 {}",
+        eval.items.len(),
+        eval.high_program_residue.len(),
+        eval.personal_data.len(),
+        eval.medium_suspected.len(),
+        eval.low_confidence.len(),
+        eval.blocked.len(),
+    );
+    let summary = match prefix_notice {
+        Some(p) if !p.trim().is_empty() => format!("{} ｜ {counts_summary}", p.trim()),
+        _ => counts_summary,
+    };
+    let stats = session.selection_stats();
+
+    ui.set_leftover_preview_mode(false);
+    ui.set_leftover_result_mode(false);
+    ui.set_leftover_cleanup_busy(false);
+    ui.set_leftover_app_name(session.app.display_name().into());
+    ui.set_leftover_summary_text(summary.into());
+    ui.set_leftover_footer_note(stats.format_footer_text(delete_mode).into());
+    ui.set_leftover_selected_count(stats.selected_count as i32);
+    ui.set_leftover_delete_mode_index(delete_mode_to_index(delete_mode));
+    if reset_collapse {
+        ui.set_leftover_show_low(false);
+    }
+    ui.set_leftover_high_rows(build_session_group_model(
+        &eval.high_program_residue,
+        0,
+        session,
+    ));
+    ui.set_leftover_personal_rows(build_session_group_model(&eval.personal_data, 1, session));
+    ui.set_leftover_medium_rows(build_session_group_model(
+        &eval.medium_suspected,
+        2,
+        session,
+    ));
+    ui.set_leftover_low_rows(build_session_group_model(&eval.low_confidence, 3, session));
+    ui.set_leftover_blocked_rows(build_session_group_model(&eval.blocked, 4, session));
+}
+
+fn apply_cleanup_result_to_ui(
+    ui: &AppWindow,
+    result: &CleanupExecutionResult,
+    delete_mode: DeleteMode,
+    status_banner: &str,
+) {
+    let tx_id = result.report.manifest.tx_id.clone();
+    let log_path_text = result
+        .log_file
+        .clone()
+        .unwrap_or_else(|| current_operation_log_path(None))
+        .display()
+        .to_string();
+
+    ui.set_leftover_preview_mode(false);
+    ui.set_leftover_cleanup_busy(false);
+    ui.set_leftover_result_mode(true);
+    ui.set_leftover_app_name(result.report.manifest.app.display_name().into());
+    ui.set_leftover_result_succeeded_count(result.report.succeeded_count as i32);
+    ui.set_leftover_result_failed_count(result.report.failed_count as i32);
+    ui.set_leftover_result_freed_text(
+        format_bytes_human(result.report.manifest.total_bytes_freed).into(),
+    );
+    ui.set_leftover_result_tx_id(tx_id.clone().into());
+    ui.set_leftover_result_log_path(log_path_text.into());
+    ui.set_leftover_result_headline(status_banner.into());
+    ui.set_leftover_result_failed_rows(build_failed_cleanup_rows(&result.failed_items));
+    ui.set_leftover_result_can_schedule_reboot(result.has_reboot_candidates());
+    ui.set_leftover_result_reboot_busy(false);
+    ui.set_leftover_result_reboot_status("".into());
+    ui.set_leftover_result_can_open_undo(!tx_id.is_empty() && delete_mode != DeleteMode::Shred);
+}
+
+fn spawn_interactive_leftovers(
+    ui: &AppWindow,
+    app: InstalledApp,
+    all_apps: Vec<InstalledApp>,
+    prefix_notice: Option<String>,
+) {
+    let app_name = app.display_name().to_owned();
+    ui.set_busy(true);
+    ui.set_status_text(format!("正在深度扫描「{app_name}」的潜在残留与安全评估…").into());
+
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let res = scan_and_evaluate_current(&app, all_apps, None);
+        let _ = weak.upgrade_in_event_loop(move |ui| match res {
+            Ok(session) => {
+                let delete_mode = DeleteMode::Quarantine;
+                sync_leftover_session_to_ui(
+                    &ui,
+                    &session,
+                    delete_mode,
+                    prefix_notice.as_deref(),
+                    true,
+                );
+                let found_count = session.evaluated.items.len();
+                with_state(|st| {
+                    st.active_delete_mode = delete_mode;
+                    st.active_cleanup_result = None;
+                    st.active_leftover_session = Some(session);
+                });
+                ui.set_busy(false);
+                ui.set_leftover_dialog_visible(true);
+                ui.set_status_text(
+                    format!("「{app_name}」残留扫描完成：发现 {found_count} 项候选，请确认后清理")
+                        .into(),
+                );
+            }
+            Err(err) => {
+                start_scan_with_notice(
+                    &ui,
+                    Some(format!(
+                        "「{app_name}」卸载后扫描残留失败：{err}；已刷新软件列表"
+                    )),
+                );
+            }
+        });
+    });
+}
+
+fn spawn_execute_leftover_cleanup(ui: &AppWindow) {
+    let payload = with_state(|st| {
+        let session = st.active_leftover_session.as_ref()?;
+        let selected_ids = session.selected_ids();
+        if selected_ids.is_empty() {
+            return None;
+        }
+        Some((
+            session.app.clone(),
+            session.evaluated.clone(),
+            selected_ids,
+            st.active_delete_mode,
+            st.elevated_client.clone(),
+        ))
+    });
+
+    let Some((app, evaluated, selected_ids, delete_mode, client)) = payload else {
+        ui.set_status_text("请先勾选至少一条需要清理的残留项目".into());
+        return;
+    };
+
+    let app_name = app.display_name().to_owned();
+    ui.set_leftover_cleanup_busy(true);
+    ui.set_status_text(
+        format!(
+            "正在清理「{app_name}」选中的 {} 项残留（模式：{}）…",
+            selected_ids.len(),
+            delete_mode.label()
+        )
+        .into(),
+    );
+
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let opts = CleanupOptions {
+            delete_mode,
+            ..Default::default()
+        };
+        let res = execute_checked_cleanup(
+            &app,
+            &evaluated,
+            &selected_ids,
+            &opts,
+            Some(client.as_ref()),
+            None,
+        );
+
+        let _ = weak.upgrade_in_event_loop(move |ui| match res {
+            Ok(exec_result) => {
+                let banner = if exec_result.report.failed_count == 0 {
+                    format!(
+                        "已完成清理：成功 {} 项（释放 {}），已写入事务清单与操作日志。",
+                        exec_result.report.succeeded_count,
+                        format_bytes_human(exec_result.report.manifest.total_bytes_freed)
+                    )
+                } else {
+                    format!(
+                        "清理结束：成功 {} 项，失败 {} 项；若因文件被占用失败，可点击下方「安排重启后删除」。",
+                        exec_result.report.succeeded_count, exec_result.report.failed_count
+                    )
+                };
+                apply_cleanup_result_to_ui(&ui, &exec_result, delete_mode, &banner);
+                with_state(|st| {
+                    st.active_leftover_session = None;
+                    st.active_cleanup_result = Some(exec_result);
+                });
+                spawn_undo_refresh(&ui, false);
+                start_scan_with_notice(&ui, Some(format!("「{app_name}」{banner}")));
+            }
+            Err(WorkflowError::Quarantine(QuarantineError::ElevationCancelled)) => {
+                ui.set_leftover_cleanup_busy(false);
+                ui.set_status_text("已取消管理员提权授权，未执行残留清理".into());
+            }
+            Err(err) => {
+                ui.set_leftover_cleanup_busy(false);
+                ui.set_status_text(format!("执行残留清理失败：{err}").into());
+            }
+        });
+    });
+}
+
+fn spawn_schedule_reboot_deletes(ui: &AppWindow) {
+    let payload = with_state(|st| {
+        let res = st.active_cleanup_result.as_ref()?;
+        let paths = res.reboot_candidate_paths();
+        if paths.is_empty() {
+            return None;
+        }
+        Some((
+            res.report.manifest.app.display_name().to_owned(),
+            res.report.manifest.tx_id.clone(),
+            paths,
+            st.elevated_client.clone(),
+        ))
+    });
+
+    let Some((app_name, tx_id, paths, client)) = payload else {
+        ui.set_leftover_result_reboot_status("当前没有需要安排重启后删除的文件项".into());
+        return;
+    };
+
+    ui.set_leftover_result_reboot_busy(true);
+    ui.set_leftover_result_reboot_status(
+        "正在向系统登记重启后删除（必要时将请求管理员提权）…".into(),
+    );
+
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let res = schedule_reboot_deletes_for_tx(
+            &app_name,
+            None,
+            &tx_id,
+            &paths,
+            false,
+            Some(client.as_ref()),
+            None,
+        );
+
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            ui.set_leftover_result_reboot_busy(false);
+            match res {
+                Ok(summary) => {
+                    let updated = with_state(|st| {
+                        let res_mut = st.active_cleanup_result.as_mut()?;
+                        for item in &mut res_mut.failed_items {
+                            if let Some(p) = &item.path
+                                && summary
+                                    .scheduled_paths
+                                    .iter()
+                                    .any(|sp| sp.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy()))
+                            {
+                                item.scheduled_reboot = true;
+                            }
+                        }
+                        Some((
+                            build_failed_cleanup_rows(&res_mut.failed_items),
+                            res_mut.has_reboot_candidates(),
+                        ))
+                    });
+                    if let Some((rows, still_has_candidates)) = updated {
+                        ui.set_leftover_result_failed_rows(rows);
+                        ui.set_leftover_result_can_schedule_reboot(still_has_candidates);
+                    }
+
+                    let msg = if summary.failed.is_empty() {
+                        format!(
+                            "已为 {} 个被占用/受限项目登记「重启后删除」，将在下次系统重启时自动清理。",
+                            summary.scheduled_paths.len()
+                        )
+                    } else {
+                        let first_err = summary
+                            .failed
+                            .first()
+                            .map(|(_, e)| e.as_str())
+                            .unwrap_or("未知错误");
+                        format!(
+                            "已登记 {} 项，另有 {} 项失败（{first_err}）",
+                            summary.scheduled_paths.len(),
+                            summary.failed.len()
+                        )
+                    };
+                    ui.set_leftover_result_reboot_status(msg.clone().into());
+                    ui.set_status_text(msg.into());
+                    spawn_undo_refresh(&ui, false);
+                }
+                Err(WorkflowError::Quarantine(QuarantineError::ElevationCancelled)) => {
+                    ui.set_leftover_result_reboot_status(
+                        "用户取消了管理员提权，未能登记重启后删除".into(),
+                    );
+                }
+                Err(err) => {
+                    ui.set_leftover_result_reboot_status(
+                        format!("安排重启后删除失败：{err}").into(),
+                    );
+                }
+            }
+        });
+    });
 }
 
 fn spawn_preview_leftovers(ui: &AppWindow, app: InstalledApp, all_apps: Vec<InstalledApp>) {
@@ -1539,6 +1948,10 @@ fn spawn_preview_leftovers(ui: &AppWindow, app: InstalledApp, all_apps: Vec<Inst
             ui.set_busy(false);
             match result {
                 Ok((elapsed, skipped_reasons, evaluated)) => {
+                    with_state(|st| {
+                        st.active_leftover_session = None;
+                        st.active_cleanup_result = None;
+                    });
                     let ms = elapsed.as_secs_f64() * 1000.0;
                     let total_default_bytes: u64 = evaluated
                         .high_program_residue
@@ -1570,6 +1983,10 @@ fn spawn_preview_leftovers(ui: &AppWindow, app: InstalledApp, all_apps: Vec<Inst
                     };
 
                     ui.set_leftover_preview_mode(true);
+                    ui.set_leftover_result_mode(false);
+                    ui.set_leftover_cleanup_busy(false);
+                    ui.set_leftover_selected_count(0);
+                    ui.set_leftover_delete_mode_index(0);
                     ui.set_leftover_app_name(app_name.clone().into());
                     ui.set_leftover_summary_text(summary.clone().into());
                     ui.set_leftover_footer_note(footer.into());
@@ -1707,6 +2124,14 @@ where
 }
 
 fn spawn_undo_refresh(ui: &AppWindow, startup_check: bool) {
+    spawn_undo_refresh_with_select(ui, startup_check, None);
+}
+
+fn spawn_undo_refresh_with_select(
+    ui: &AppWindow,
+    startup_check: bool,
+    select_tx_id: Option<String>,
+) {
     let controller = with_state(|st| st.undo_controller.clone());
     if !startup_check {
         ui.set_undo_busy(true);
@@ -1716,7 +2141,13 @@ fn spawn_undo_refresh(ui: &AppWindow, startup_check: bool) {
         None,
         move |_| {
             let mut guard = controller.lock().unwrap_or_else(|e| e.into_inner());
-            guard.refresh()
+            let snap = guard.refresh()?;
+            if let Some(ref tx_id) = select_tx_id
+                && !tx_id.trim().is_empty()
+            {
+                return Ok(guard.select_transaction(tx_id));
+            }
+            Ok(snap)
         },
         move |res| {
             let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -2051,7 +2482,226 @@ fn main() -> Result<(), slint::PlatformError> {
         open_leftover_location(&ui, loc.as_str());
     });
 
-    ui.on_leftover_close_requested(move || {});
+    let weak = ui.as_weak();
+    ui.on_leftover_close_requested(move || {
+        let ui = weak.unwrap();
+        let was_interactive = !ui.get_leftover_preview_mode() && !ui.get_leftover_result_mode();
+        let skipped_app = with_state(|st| {
+            st.active_cleanup_result = None;
+            st.active_leftover_session
+                .take()
+                .map(|s| s.app.display_name().to_owned())
+        });
+        ui.set_leftover_result_mode(false);
+        ui.set_leftover_cleanup_busy(false);
+        if was_interactive {
+            if let Some(app_name) = skipped_app {
+                global_logger().log_best_effort(&LogEntry {
+                    app_name: &app_name,
+                    step: LogStep::LeftoverConfirm,
+                    outcome: LogOutcome::Skipped,
+                    tx_id: None,
+                    detail: "用户跳过残留清理阶段",
+                });
+            }
+            start_scan_with_notice(&ui, Some("已跳过残留清理；正在刷新软件列表…".to_owned()));
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_leftover_toggle_item(move |item_id, checked| {
+        let ui = weak.unwrap();
+        let snapshot = with_state(|st| {
+            let mode = st.active_delete_mode;
+            let session = st.active_leftover_session.as_mut()?;
+            session.set_checked(item_id.as_str(), checked);
+            let eval = &session.evaluated;
+            Some((
+                build_session_group_model(&eval.high_program_residue, 0, session),
+                build_session_group_model(&eval.personal_data, 1, session),
+                build_session_group_model(&eval.medium_suspected, 2, session),
+                build_session_group_model(&eval.low_confidence, 3, session),
+                session.selection_stats(),
+                mode,
+            ))
+        });
+        if let Some((h, p, m, l, stats, mode)) = snapshot {
+            ui.set_leftover_high_rows(h);
+            ui.set_leftover_personal_rows(p);
+            ui.set_leftover_medium_rows(m);
+            ui.set_leftover_low_rows(l);
+            ui.set_leftover_selected_count(stats.selected_count as i32);
+            ui.set_leftover_footer_note(stats.format_footer_text(mode).into());
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_leftover_toggle_group(move |group_idx, checked| {
+        let ui = weak.unwrap();
+        let Some(group) = safety_group_from_index(group_idx) else {
+            return;
+        };
+        let snapshot = with_state(|st| {
+            let mode = st.active_delete_mode;
+            let session = st.active_leftover_session.as_mut()?;
+            session.set_group_checked(group, checked);
+            let eval = &session.evaluated;
+            Some((
+                build_session_group_model(&eval.high_program_residue, 0, session),
+                build_session_group_model(&eval.personal_data, 1, session),
+                build_session_group_model(&eval.medium_suspected, 2, session),
+                build_session_group_model(&eval.low_confidence, 3, session),
+                session.selection_stats(),
+                mode,
+            ))
+        });
+        if let Some((h, p, m, l, stats, mode)) = snapshot {
+            ui.set_leftover_high_rows(h);
+            ui.set_leftover_personal_rows(p);
+            ui.set_leftover_medium_rows(m);
+            ui.set_leftover_low_rows(l);
+            ui.set_leftover_selected_count(stats.selected_count as i32);
+            ui.set_leftover_footer_note(stats.format_footer_text(mode).into());
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_leftover_delete_mode_changed(move |mode_idx| {
+        let ui = weak.unwrap();
+        let mode = delete_mode_from_index(mode_idx);
+        let footer = with_state(|st| {
+            st.active_delete_mode = mode;
+            st.active_leftover_session
+                .as_ref()
+                .map(|s| s.selection_stats().format_footer_text(mode))
+        });
+        if let Some(note) = footer {
+            ui.set_leftover_footer_note(note.into());
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_leftover_confirm_cleanup(move || {
+        let ui = weak.unwrap();
+        spawn_execute_leftover_cleanup(&ui);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_leftover_schedule_reboot(move || {
+        let ui = weak.unwrap();
+        spawn_schedule_reboot_deletes(&ui);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_leftover_open_undo_center(move || {
+        let ui = weak.unwrap();
+        let tx_id = ui.get_leftover_result_tx_id().to_string();
+        ui.set_leftover_dialog_visible(false);
+        ui.set_leftover_result_mode(false);
+        with_state(|st| {
+            st.active_leftover_session = None;
+            st.active_cleanup_result = None;
+        });
+        ui.set_undo_drawer_visible(true);
+        spawn_undo_refresh_with_select(&ui, false, (!tx_id.is_empty()).then_some(tx_id));
+    });
+
+    let weak = ui.as_weak();
+    ui.on_leftover_open_log_location(move || {
+        let ui = weak.unwrap();
+        let log_dir = default_log_dir();
+        let _ = std::fs::create_dir_all(&log_dir);
+        open_dir_in_explorer(&ui, log_dir);
+    });
+
+    // 缺失卸载器引导弹窗回调
+    let weak = ui.as_weak();
+    ui.on_broken_uninstaller_cancel(move || {
+        let ui = weak.unwrap();
+        ui.set_broken_uninstaller_visible(false);
+        if let Some(app) = with_state(|st| st.pending_broken_uninstaller.take()) {
+            global_logger().log_best_effort(&LogEntry {
+                app_name: app.display_name(),
+                step: LogStep::BrokenGuide,
+                outcome: LogOutcome::Cancelled,
+                tx_id: None,
+                detail: "用户取消缺失卸载器的残留扫描",
+            });
+        }
+        ui.set_status_text("已取消缺失卸载器的强制扫描".into());
+    });
+
+    let weak = ui.as_weak();
+    ui.on_broken_uninstaller_force_scan(move || {
+        let ui = weak.unwrap();
+        ui.set_broken_uninstaller_visible(false);
+        let payload = with_state(|st| {
+            st.pending_broken_uninstaller
+                .take()
+                .map(|app| (app, st.apps.clone()))
+        });
+        if let Some((app, all_apps)) = payload {
+            global_logger().log_best_effort(&LogEntry {
+                app_name: app.display_name(),
+                step: LogStep::BrokenGuide,
+                outcome: LogOutcome::Warning,
+                tx_id: None,
+                detail: "跳过失效卸载器，用户确认「强制扫描残留」",
+            });
+            spawn_interactive_leftovers(
+                &ui,
+                app,
+                all_apps,
+                Some("已跳过缺失卸载器，正在执行强制残留扫描…".to_owned()),
+            );
+        }
+    });
+
+    // 卸载似乎未完成确认弹窗回调（默认暂不扫描）
+    let weak = ui.as_weak();
+    ui.on_incomplete_uninstall_skip_scan(move || {
+        let ui = weak.unwrap();
+        ui.set_incomplete_dialog_visible(false);
+        if let Some(app) = with_state(|st| st.pending_incomplete_app.take()) {
+            global_logger().log_best_effort(&LogEntry {
+                app_name: app.display_name(),
+                step: LogStep::CompletionCheck,
+                outcome: LogOutcome::Skipped,
+                tx_id: None,
+                detail: "用户选择「暂不扫描（默认）」，中止后续残留清理",
+            });
+        }
+        start_scan_with_notice(
+            &ui,
+            Some("已按安全默认停止继续扫描；正在刷新列表…".to_owned()),
+        );
+    });
+
+    let weak = ui.as_weak();
+    ui.on_incomplete_uninstall_continue_scan(move || {
+        let ui = weak.unwrap();
+        ui.set_incomplete_dialog_visible(false);
+        let payload = with_state(|st| {
+            st.pending_incomplete_app
+                .take()
+                .map(|app| (app, st.apps.clone()))
+        });
+        if let Some((app, all_apps)) = payload {
+            global_logger().log_best_effort(&LogEntry {
+                app_name: app.display_name(),
+                step: LogStep::CompletionCheck,
+                outcome: LogOutcome::Warning,
+                tx_id: None,
+                detail: "卸载似乎未完成，但用户手动选择「仍要扫描残留」",
+            });
+            spawn_interactive_leftovers(
+                &ui,
+                app,
+                all_apps,
+                Some("卸载似乎未完成（用户确认继续）：正在扫描残留…".to_owned()),
+            );
+        }
+    });
 
     // 失效条目删除确认弹窗触发 / 确认 / 取消
     let weak = ui.as_weak();
@@ -2218,7 +2868,22 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui = weak.unwrap();
         let tx_id = tx_id.to_string();
         spawn_undo_action(&ui, true, true, move |ctrl, cli| {
-            ctrl.restore_all_tx(&tx_id, overwrite, cli)
+            let res = ctrl.restore_all_tx(&tx_id, overwrite, cli);
+            if let Ok(ref out) = res {
+                let app_title = out.snapshot.selected_tx_title.clone();
+                global_logger().log_best_effort(&LogEntry {
+                    app_name: &app_title,
+                    step: LogStep::UndoRestore,
+                    outcome: if out.needs_conflict_confirmation {
+                        LogOutcome::Warning
+                    } else {
+                        LogOutcome::Success
+                    },
+                    tx_id: Some(&tx_id),
+                    detail: &out.message,
+                });
+            }
+            res
         });
     });
 
@@ -2227,7 +2892,22 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui = weak.unwrap();
         let tx_id = tx_id.to_string();
         spawn_undo_action(&ui, true, true, move |ctrl, cli| {
-            ctrl.restore_selected_items(&tx_id, overwrite, cli)
+            let res = ctrl.restore_selected_items(&tx_id, overwrite, cli);
+            if let Ok(ref out) = res {
+                let app_title = out.snapshot.selected_tx_title.clone();
+                global_logger().log_best_effort(&LogEntry {
+                    app_name: &app_title,
+                    step: LogStep::UndoRestore,
+                    outcome: if out.needs_conflict_confirmation {
+                        LogOutcome::Warning
+                    } else {
+                        LogOutcome::Success
+                    },
+                    tx_id: Some(&tx_id),
+                    detail: &out.message,
+                });
+            }
+            res
         });
     });
 
