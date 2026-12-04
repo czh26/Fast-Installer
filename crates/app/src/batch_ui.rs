@@ -8,6 +8,31 @@
 //! - 队列与分软件残留合并确认控制器：[`BatchQueueController`]；
 //! - 后台线程调度辅助：[`spawn_batch_queue_task`]、[`spawn_batch_cleanup_task`]（完成后通过
 //!   `slint::Weak::upgrade_in_event_loop` 回填 [`BatchQueueDialogSnapshot`] 到 `BatchQueueDialog`）。
+//!
+//! # 主窗口（`app.slint` / `main.rs`）挂接回调接口对照
+//!
+//! 1. **主工具栏 & 详情抽屉**
+//!    - 工具栏「批量卸载」按钮文本绑定 [`batch_button_label`]，可用性绑定 [`batch_button_enabled`]；
+//!      点击后收集已勾选软件调用 [`BatchQueueController::from_apps`] 初始化队列并展示弹窗。
+//!    - 选中行打开 `DetailsDrawer` 时调用 [`detect_app_installer_info`] 展示安装器类型、静默支持与命令行预览。
+//!
+//! 2. **`BatchQueueDialog` 回调 → [`BatchQueueController`] / 后台任务**
+//!    - `start-queue-requested()`：调用 [`BatchQueueController::mark_queue_started`] 刷新 UI，
+//!      随后调用 [`spawn_batch_queue_task`] 在后台执行串行队列，事件与完成回调通过
+//!      `upgrade_in_event_loop` 喂入 [`BatchQueueController::apply_queue_event`] 并同步 [`BatchQueueDialogSnapshot`]。
+//!    - `set-item-mode(item_id, silent)`：调用 [`BatchQueueController::set_item_silent_mode`]
+//!      （`Unknown` 或运行中条目将返回 `Err` 并保持交互锁定）。
+//!    - `skip-current-requested()`：调用 [`BatchQueueController::skip_current`]（仅停止等待当前项，不强杀子进程）。
+//!    - `cancel-remaining-requested()`：调用 [`BatchQueueController::cancel_remaining`]（跳过后续等待项）。
+//!    - `select-leftover-group(item_id)`：调用 [`BatchQueueController::select_leftover_group`]。
+//!    - `toggle-leftover-item(group_id, leftover_id, checked)`：调用 [`BatchQueueController::toggle_leftover_item`]。
+//!    - `toggle-leftover-group(group_id, safety_group_idx, checked)`：调用 [`BatchQueueController::toggle_leftover_group`]。
+//!    - `open-location(path)`：复用主窗口现有的资源管理器 / `regedit` 定位辅助函数。
+//!    - `confirm-batch-cleanup-requested()`：调用 [`BatchQueueController::build_cleanup_selections`] 与
+//!      [`BatchQueueController::mark_cleanup_started`]，然后调用 [`spawn_batch_cleanup_task`]
+//!      为每款软件独立创建隔离区事务，完成后调用 [`BatchQueueController::apply_cleanup_outcomes`]。
+//!    - `open-undo-center-requested()`：关闭批量弹窗并打开主窗口 `UndoDrawer`（刷新事务列表）。
+//!    - `close-requested()`：隐藏 `BatchQueueDialog`，若已有成功卸载软件则触发主窗口刷新已安装列表。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
