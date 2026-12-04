@@ -1,5 +1,7 @@
 //! uninstaller-core：与 UI 无关的核心逻辑。
 //!
+//! - [`cache`]：便携模式数据目录解析、图标像素与目录真实体积磁盘缓存
+//! - [`enrich`]：后台图标提取（RGBA）与低优先级目录真实体积计算
 //! - [`registry`]：从注册表并行枚举已安装程序
 //! - [`uninstall`]：解析、启动并基于 Job Object 等待卸载进程树
 //! - [`unlock`]：基于 Restart Manager 探测与安全解除文件占用
@@ -7,6 +9,8 @@
 //! - [`search`]：多音字拼音与 `nucleo` 模糊打分搜索引擎
 //! - [`ipc`]：普通权限主进程与提权 Worker 之间的安全命名管道 IPC
 
+pub mod cache;
+pub mod enrich;
 pub mod ipc;
 pub mod leftovers;
 pub mod model;
@@ -14,6 +18,17 @@ pub mod registry;
 pub mod search;
 pub mod uninstall;
 pub mod unlock;
+
+pub use cache::{
+    CacheError, DIR_SIZE_CACHE_HEADER, DirSizeCache, ICON_CACHE_HEADER, IconCache, IconPixels,
+    PORTABLE_FLAG_FILE, cache_dir, compute_dir_size_cache_key, compute_icon_cache_key, data_dir,
+    data_dir_with, data_dir_with_exe, dir_last_write_time, dir_size_cache_key_for_path,
+    icon_cache_key_for_file, is_portable_mode, is_portable_mode_for_exe,
+};
+pub use enrich::{
+    EnrichError, IconSource, compute_dir_size_bytes, extract_icon_rgba, is_protected_dir_for_size,
+    parse_display_icon, resolve_app_icon_source, resolve_icon_file_path,
+};
 
 pub use leftovers::{
     LeftoverError, MatchTerms, RegistryRootOverride, ScanContext, ScanReport, ShortcutSearchDir,
