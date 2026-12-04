@@ -242,6 +242,8 @@ export component AppWindow inherits Window {
     in-out property <bool> settings-restore-point-before-batch: false;
     in-out property <bool> settings-unlock-menu-enabled: false;
     in-out property <bool> settings-tray-monitor-enabled: false;
+    in-out property <bool> settings-mft-deep-scan-enabled: false;
+    in-out property <string> settings-portable-scan-dirs-text: "";
     in property <string> settings-status-message: "";
 
     // ---- 顶层导航与 P3-3 启动项 / 右键菜单 ----
@@ -612,6 +614,8 @@ export component AppWindow inherits Window {
     callback settings-open-log-dir-requested();
     callback settings-toggle-unlock-menu(bool);
     callback settings-toggle-tray-monitor(bool);
+    callback settings-toggle-mft-deep-scan(bool);
+    callback settings-scan-portable-with-mft-requested(string);
     callback main-nav-tab-changed(int);
     callback startup-refresh-requested();
     callback startup-filter-changed(int);
@@ -2057,6 +2061,8 @@ export component AppWindow inherits Window {
         restore-point-before-batch <=> root.settings-restore-point-before-batch;
         explorer-unlock-menu-enabled <=> root.settings-unlock-menu-enabled;
         startup-tray-monitor-enabled <=> root.settings-tray-monitor-enabled;
+        mft-deep-scan-enabled <=> root.settings-mft-deep-scan-enabled;
+        portable-scan-dirs-text <=> root.settings-portable-scan-dirs-text;
         status-message: root.settings-status-message;
 
         close-requested => {
@@ -2089,6 +2095,12 @@ export component AppWindow inherits Window {
         }
         toggle-startup-tray-monitor(enabled) => {
             root.settings-toggle-tray-monitor(enabled);
+        }
+        toggle-mft-deep-scan(enabled) => {
+            root.settings-toggle-mft-deep-scan(enabled);
+        }
+        scan-portable-with-mft-requested(dirs) => {
+            root.settings-scan-portable-with-mft-requested(dirs);
         }
     }
 

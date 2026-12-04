@@ -1,4 +1,4 @@
-import { Button, CheckBox, HorizontalBox, Palette, ScrollView, VerticalBox } from "std-widgets.slint";
+import { Button, CheckBox, HorizontalBox, LineEdit, Palette, ScrollView, VerticalBox } from "std-widgets.slint";
 
 component SegmentedOption inherits Rectangle {
     in property <string> label;
@@ -106,6 +106,8 @@ export component SettingsDrawer inherits Rectangle {
     in-out property <bool> restore-point-before-batch: false;
     in-out property <bool> explorer-unlock-menu-enabled: false;
     in-out property <bool> startup-tray-monitor-enabled: false;
+    in-out property <bool> mft-deep-scan-enabled: false;
+    in-out property <string> portable-scan-dirs-text: "";
     in property <string> status-message: "";
 
     callback close-requested();
@@ -118,6 +120,8 @@ export component SettingsDrawer inherits Rectangle {
     callback copy-data-dir-requested(string);
     callback toggle-explorer-unlock-menu(bool);
     callback toggle-startup-tray-monitor(bool);
+    callback toggle-mft-deep-scan(bool);
+    callback scan-portable-with-mft-requested(string);
 
     private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
 
@@ -646,6 +650,65 @@ export component SettingsDrawer inherits Rectangle {
 
                                 Text {
                                     text: @tr("说明：开启后写入 HKCU\\...\\Run（FastUninstallerTrayMonitor），兼容 Windows StartupApproved 禁用且可从「启动项」页面关闭。托盘模式不加载主界面与软件列表，发现新增开机启动项时弹出气泡并提供「保留 / 立即禁用」。");
+                                    font-size: 11px;
+                                    color: root.dark ? #9CA3AF : #6B7280;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // P3-4A 全盘 MFT 深度扫描与便携软件目录
+                        Rectangle {
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Palette.border;
+                            background: root.dark ? #FFFFFF06 : #F8FAFC;
+
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 8px;
+
+                                Text {
+                                    text: @tr("全盘 MFT 深度扫描与便携软件（Tier 2）");
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                    color: Palette.foreground;
+                                }
+
+                                CheckBox {
+                                    text: @tr("启用 NTFS MFT 全盘深度残留扫描（按需提权）");
+                                    checked <=> root.mft-deep-scan-enabled;
+                                    toggled => {
+                                        root.toggle-mft-deep-scan(self.checked);
+                                    }
+                                }
+
+                                Text {
+                                    text: @tr("便携软件自定义扫描根目录（多个路径可用分号 ; 分隔，自动归类到「便携」页签）：");
+                                    font-size: 11px;
+                                    color: root.dark ? #9CA3AF : #6B7280;
+                                    wrap: word-wrap;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        text <=> root.portable-scan-dirs-text;
+                                        placeholder-text: @tr("例如：D:\\Tools;E:\\Portable");
+                                    }
+
+                                    Button {
+                                        text: @tr("MFT 探索并重扫");
+                                        clicked => {
+                                            root.scan-portable-with-mft-requested(root.portable-scan-dirs-text);
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    text: @tr("说明：Tier 2 全盘 MFT 索引仅在扫描/探索期间于提权 Worker 内存按需驻留并在关闭时释放；命中残留一律交由安全引擎裁决，非 NTFS 卷或未提权时自动跳过。");
                                     font-size: 11px;
                                     color: root.dark ? #9CA3AF : #6B7280;
                                     wrap: word-wrap;

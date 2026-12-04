@@ -18,6 +18,9 @@ use crate::quarantine::undo::{DEFAULT_RETENTION_DAYS, DEFAULT_RETENTION_MAX_BYTE
 /// 配置文件默认文件名。
 pub const SETTINGS_FILE_NAME: &str = "settings.json";
 
+/// Tier 2 NTFS MFT 与便携扫描扩展配置默认文件名。
+pub const MFT_PORTABLE_SETTINGS_FILE_NAME: &str = "mft_portable_settings.json";
+
 /// 默认隔离区容量上限（GB）。
 pub const DEFAULT_QUARANTINE_MAX_GB: u64 = DEFAULT_RETENTION_MAX_BYTES / (1024 * 1024 * 1024);
 
@@ -213,42 +216,9 @@ impl AppSettings {
 
     /// 将设置原子写入指定路径（先写临时文件再替换，避免写半截损坏配置）。
     pub fn save_to(&self, path: &Path) -> Result<(), SettingsError> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-
         let normalized = self.clone().normalized();
         let json = serde_json::to_string_pretty(&normalized)?;
-
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|n| !n.is_empty())
-            .unwrap_or(SETTINGS_FILE_NAME);
-        let seq = SETTINGS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
-
-        let write_res = (|| -> Result<(), std::io::Error> {
-            let mut f = File::create(&tmp_path)?;
-            f.write_all(json.as_bytes())?;
-            f.write_all(b"\n")?;
-            f.flush()?;
-            Ok(())
-        })();
-
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(SettingsError::Io(err));
-        }
-
-        if let Err(err) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(SettingsError::Io(err));
-        }
-
-        Ok(())
+        atomic_write_json_file(path, SETTINGS_FILE_NAME, &json)
     }
 
     /// 将当前设置原子保存到默认路径（`<data_dir>\settings.json`）。
@@ -257,9 +227,151 @@ impl AppSettings {
     }
 }
 
+/// Tier 2 NTFS MFT 全盘深度扫描与绿色便携软件扫描配置。
+///
+/// 独立持久化至 `<data_dir>\mft_portable_settings.json`，并在缺失时兼容尝试读取
+/// `settings.json` 中同名可选字段（便于未来与全局设置统一集成）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MftPortableSettings {
+    /// 是否启用 Tier 2 NTFS MFT 全盘深度扫描（按需由提权 Worker 执行，默认关闭）。
+    pub enable_mft_deep_scan: bool,
+    /// 用户配置的绿色便携软件扫描根目录列表（例如 `D:\Tools`）。
+    pub portable_scan_dirs: Vec<String>,
+}
+
+impl MftPortableSettings {
+    /// 规范化目录列表：去除首尾空白/引号、折叠分隔符并按大小写不敏感去重（保持首次出现顺序）。
+    pub fn normalized(mut self) -> Self {
+        let mut seen = std::collections::HashSet::new();
+        let mut deduped = Vec::with_capacity(self.portable_scan_dirs.len());
+        for raw in self.portable_scan_dirs {
+            let trimmed = raw
+                .trim()
+                .trim_matches('"')
+                .trim()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_owned();
+            // 保留如 "C:" 的盘符形式补全，但正常路径如 "D:\Tools" 保持去除末尾反斜杠
+            let clean = if trimmed.len() == 2 && trimmed.as_bytes().get(1) == Some(&b':') {
+                format!("{trimmed}\\")
+            } else {
+                trimmed
+            };
+            if clean.is_empty() {
+                continue;
+            }
+            let key = clean.to_ascii_lowercase();
+            if seen.insert(key) {
+                deduped.push(clean);
+            }
+        }
+        self.portable_scan_dirs = deduped;
+        self
+    }
+
+    /// 转换为供 [`crate::sources::scan_portable_directories`] 使用的 `Vec<PathBuf>`（自动展开环境变量）。
+    pub fn portable_dir_paths(&self) -> Vec<PathBuf> {
+        self.clone()
+            .normalized()
+            .portable_scan_dirs
+            .into_iter()
+            .filter_map(|raw| {
+                let expanded = crate::uninstall::expand_env(&raw);
+                let clean = expanded.trim().trim_matches('"').trim();
+                if clean.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(clean))
+                }
+            })
+            .collect()
+    }
+
+    /// 从指定路径严格读取并反序列化 MFT 与便携扫描配置。
+    pub fn load_from(path: &Path) -> Result<Self, SettingsError> {
+        let content = fs::read_to_string(path)?;
+        let parsed: Self = serde_json::from_str(&content)?;
+        Ok(parsed.normalized())
+    }
+
+    /// 从指定路径读取配置；若文件不存在或损坏则回退默认配置（`enable_mft_deep_scan = false`）。
+    pub fn load_or_default_from(path: &Path) -> Self {
+        Self::load_from(path).unwrap_or_default()
+    }
+
+    /// 优先从独立配置文件加载，缺失时兼容回退读取 `settings.json` 中的扩展字段。
+    pub fn load_default() -> Self {
+        let dedicated = default_mft_portable_settings_path();
+        if let Ok(cfg) = Self::load_from(&dedicated) {
+            return cfg;
+        }
+        let legacy = default_settings_path();
+        Self::load_or_default_from(&legacy)
+    }
+
+    /// 将当前 MFT 与便携扫描配置原子写入指定路径。
+    pub fn save_to(&self, path: &Path) -> Result<(), SettingsError> {
+        let normalized = self.clone().normalized();
+        let json = serde_json::to_string_pretty(&normalized)?;
+        atomic_write_json_file(path, MFT_PORTABLE_SETTINGS_FILE_NAME, &json)
+    }
+
+    /// 将当前配置原子保存到默认路径（`<data_dir>\mft_portable_settings.json`）。
+    pub fn save_default(&self) -> Result<(), SettingsError> {
+        self.save_to(&default_mft_portable_settings_path())
+    }
+}
+
+fn atomic_write_json_file(
+    path: &Path,
+    fallback_name: &str,
+    json: &str,
+) -> Result<(), SettingsError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or(fallback_name);
+    let seq = SETTINGS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(json.as_bytes())?;
+        f.write_all(b"\n")?;
+        f.flush()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SettingsError::Io(err));
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SettingsError::Io(err));
+    }
+
+    Ok(())
+}
+
 /// 返回默认设置文件路径（`<data_dir>\settings.json`）。
 pub fn default_settings_path() -> PathBuf {
     data_dir().join(SETTINGS_FILE_NAME)
+}
+
+/// 返回默认 MFT 与便携扫描设置文件路径（`<data_dir>\mft_portable_settings.json`）。
+pub fn default_mft_portable_settings_path() -> PathBuf {
+    data_dir().join(MFT_PORTABLE_SETTINGS_FILE_NAME)
 }
 
 /// 基于注入的可执行文件路径与可选 `LocalAppData` 路径解析配置文件路径（单元测试隔离用）。
@@ -268,6 +380,14 @@ pub fn settings_path_with(
     local_app_data_override: Option<&Path>,
 ) -> PathBuf {
     data_dir_with(exe_path, local_app_data_override).join(SETTINGS_FILE_NAME)
+}
+
+/// 基于注入路径解析 MFT 与便携扫描配置文件路径（单元测试隔离用）。
+pub fn mft_portable_settings_path_with(
+    exe_path: Option<&Path>,
+    local_app_data_override: Option<&Path>,
+) -> PathBuf {
+    data_dir_with(exe_path, local_app_data_override).join(MFT_PORTABLE_SETTINGS_FILE_NAME)
 }
 
 #[cfg(test)]
@@ -385,5 +505,50 @@ mod tests {
             settings_path_with(Some(&exe), Some(&local_app)),
             exe_dir.join("data").join("settings.json")
         );
+        assert_eq!(
+            mft_portable_settings_path_with(Some(&exe), Some(&local_app)),
+            exe_dir.join("data").join("mft_portable_settings.json")
+        );
+    }
+
+    #[test]
+    fn mft_portable_settings_roundtrip_and_normalization() {
+        let temp = TempDirGuard::new("mft_portable");
+        let file = temp.path.join("mft_portable_settings.json");
+
+        let defaults = MftPortableSettings::load_or_default_from(&file);
+        assert!(!defaults.enable_mft_deep_scan);
+        assert!(defaults.portable_scan_dirs.is_empty());
+
+        let custom = MftPortableSettings {
+            enable_mft_deep_scan: true,
+            portable_scan_dirs: vec![
+                r#" "D:/Tools/" "#.to_owned(),
+                r"d:\tools".to_owned(),
+                r"E:\PortableApps\".to_owned(),
+                "   ".to_owned(),
+            ],
+        };
+        custom.save_to(&file).unwrap();
+
+        let loaded = MftPortableSettings::load_from(&file).unwrap();
+        assert!(loaded.enable_mft_deep_scan);
+        assert_eq!(
+            loaded.portable_scan_dirs,
+            vec![r"D:\Tools".to_owned(), r"E:\PortableApps".to_owned()]
+        );
+        assert_eq!(
+            loaded.portable_dir_paths(),
+            vec![
+                PathBuf::from(r"D:\Tools"),
+                PathBuf::from(r"E:\PortableApps")
+            ]
+        );
+
+        // 仅部分字段兼容读取（确保默认 enable_mft_deep_scan = false）
+        fs::write(&file, r#"{"portable_scan_dirs":["C:\\Apps"]}"#).unwrap();
+        let partial = MftPortableSettings::load_from(&file).unwrap();
+        assert!(!partial.enable_mft_deep_scan);
+        assert_eq!(partial.portable_scan_dirs, vec![r"C:\Apps".to_owned()]);
     }
 }

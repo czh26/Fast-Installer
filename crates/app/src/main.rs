@@ -38,17 +38,18 @@ use uninstaller_core::uninstall::{
 use uninstaller_core::{
     AppCategory, AppFlags, AppLanguage, AppSettings, AppTheme, BrokenEntryError,
     CleanupExecutionResult, CleanupOptions, CommandSpec, DeleteMode, ExportFormat,
-    FailedCleanupItem, HALF_YEAR_UNUSED_DAYS, InstalledApp, LeftoverKind, LeftoverLocation,
-    LeftoverSession, Locker, LockerAppType, LogEntry, LogOutcome, LogStep, QuarantineError,
-    ReportMetadata, RunOptions, SafetyGroup, ScanContext, Scope, SearchIndex, SignatureStatus,
-    SourceKind, UninstallError, UninstallPreflight, UninstallerStepDisposition, WorkflowError,
-    build_report_entries_with_kinds, check_broken_entry_eligible, collect_report_icons,
-    collect_report_installer_kinds, create_restore_point_async, current_operation_log_path,
-    data_dir, default_log_dir, execute_checked_cleanup, find_lockers, format_bytes_human,
-    global_logger, is_portable_mode, is_unused_over_days, open_in_regedit, prepare_uninstall,
-    remove_broken_entry, run_uninstaller_and_assess, scan_and_evaluate_current, scan_leftovers,
-    scan_primary_sources, schedule_reboot_deletes_for_tx, shutdown_lockers,
-    uninstall_uwp_package_with_progress, write_report_to_file,
+    FailedCleanupItem, HALF_YEAR_UNUSED_DAYS, InstalledApp, LeftoverItem, LeftoverKind,
+    LeftoverLocation, LeftoverSession, Locker, LockerAppType, LogEntry, LogOutcome, LogStep,
+    MftPortableSettings, QuarantineError, ReportMetadata, RunOptions, SafetyGroup, ScanContext,
+    Scope, SearchIndex, SignatureStatus, SourceKind, UninstallError, UninstallPreflight,
+    UninstallerStepDisposition, WorkflowError, build_report_entries_with_kinds,
+    check_broken_entry_eligible, collect_report_icons, collect_report_installer_kinds,
+    create_restore_point_async, current_operation_log_path, data_dir, default_log_dir,
+    execute_checked_cleanup, find_lockers, format_bytes_human, global_logger, is_portable_mode,
+    is_unused_over_days, normalize_for_compare, open_in_regedit, prepare_uninstall,
+    remove_broken_entry, run_uninstaller_and_assess, scan_leftovers, scan_portable_apps,
+    scan_primary_sources, schedule_reboot_deletes_for_tx, search_mft_leftovers_via_worker_or_local,
+    shutdown_lockers, uninstall_uwp_package_with_progress, write_report_to_file,
 };
 use windows::Win32::Foundation::ERROR_CANCELLED;
 use windows::Win32::System::Com::{
@@ -217,6 +218,8 @@ struct State {
     active_unlock_window: Option<unlock_ui::slint_ui::UnlockWindow>,
     /// 持久化应用设置（主题、语言框架、隔离区保留策略、批量还原点）。
     settings: AppSettings,
+    /// P3-4A 全盘 MFT 深度扫描与便携扫描扩展设置。
+    mft_settings: MftPortableSettings,
     /// 窗口初始创建时从操作系统检测到的默认深浅色状态（用于切换「跟随系统」）。
     system_is_dark: bool,
     /// P3-3 启动项枚举缓存及当前筛选视图。
@@ -236,6 +239,7 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         let settings = AppSettings::load_default();
+        let mft_settings = MftPortableSettings::load_default();
         let retention = settings.retention_policy();
         Self {
             apps: Vec::new(),
@@ -279,6 +283,7 @@ impl Default for State {
             drop_target_reg: None,
             active_unlock_window: None,
             settings,
+            mft_settings,
             system_is_dark: false,
             startup_items: Vec::new(),
             startup_visible: Vec::new(),
@@ -1117,28 +1122,78 @@ fn refresh_view(ui: &AppWindow, state: &State) {
     ui.set_status_text(state.status().into());
 }
 
-/// 在后台线程多源扫描已安装程序（注册表 + UWP + Scoop + Choco + Winget 缓存），完成后回到 UI 线程更新。
+/// 在后台线程多源扫描已安装程序（注册表 + UWP + Scoop + Choco + Winget 缓存 + 便携目录/MFT），完成后回到 UI 线程更新。
 fn start_scan(ui: &AppWindow) {
-    start_scan_with_notice(ui, None);
+    start_scan_with_portable_options(ui, None, false);
 }
 
 fn start_scan_with_notice(ui: &AppWindow, notice: Option<String>) {
+    start_scan_with_portable_options(ui, notice, false);
+}
+
+fn start_scan_with_portable_options(
+    ui: &AppWindow,
+    notice: Option<String>,
+    allow_mft_elevation: bool,
+) {
     ui.set_busy(true);
     if notice.is_none() {
         ui.set_status_text("正在读取已安装程序（注册表 / 商店 / 便携包）…".into());
     }
-    with_state(|st| {
+    let (portable_dirs, use_mft, client) = with_state(|st| {
         st.enrich_scheduler.cancel();
         st.enrich_size_status = None;
+        (
+            st.mft_settings.portable_dir_paths(),
+            st.mft_settings.enable_mft_deep_scan,
+            st.elevated_client.clone(),
+        )
     });
 
     let weak = ui.as_weak();
     std::thread::spawn(move || {
         let result = scan_primary_sources();
-        let scan_ms = result.elapsed.as_secs_f64() * 1000.0;
+        let mut scan_ms = result.elapsed.as_secs_f64() * 1000.0;
         let mut apps = result.apps;
+        let mut portable_summary: Option<String> = None;
+
+        if !portable_dirs.is_empty() || use_mft || allow_mft_elevation {
+            let mft_active = use_mft || allow_mft_elevation;
+            let portable_res = scan_portable_apps(
+                &portable_dirs,
+                &apps,
+                Some(&client),
+                mft_active,
+                allow_mft_elevation,
+            );
+            scan_ms += portable_res.elapsed.as_secs_f64() * 1000.0;
+            let added = portable_res.apps.len();
+            if added > 0 {
+                apps.extend(portable_res.apps);
+            }
+            if allow_mft_elevation {
+                let mut detail = format!(
+                    "便携目录 {} 个 · MFT 候选 {} 个 · 新增便携软件 {} 项",
+                    portable_res.scanned_configured_roots,
+                    portable_res.mft_candidate_dir_count,
+                    added
+                );
+                if let Some(first_note) = portable_res.notes.first() {
+                    detail.push_str(&format!("（{first_note}）"));
+                }
+                portable_summary = Some(detail);
+            }
+        }
+
         let traced_logs = trace_ui::load_traced_app_logs_for_list();
         let _ = trace_ui::annotate_apps_with_traces(&traced_logs, &mut apps);
+
+        let merged_notice = match (notice, portable_summary) {
+            (Some(base), Some(summary)) => Some(format!("{base}（{summary}）")),
+            (Some(base), None) => Some(base),
+            (None, Some(summary)) => Some(summary),
+            (None, None) => None,
+        };
 
         let _ = weak.upgrade_in_event_loop(move |ui| {
             let (apps_for_enrich, visible_for_enrich, pending_locate) = with_state(|st| {
@@ -1146,7 +1201,7 @@ fn start_scan_with_notice(ui: &AppWindow, notice: Option<String>) {
                 st.now_unix_secs = current_unix_secs();
                 st.set_apps(apps, scan_ms);
                 refresh_view(&ui, st);
-                if let Some(msg) = notice {
+                if let Some(msg) = merged_notice {
                     ui.set_status_text(format!("{msg} · {}", st.status()).into());
                 }
                 (
@@ -1856,6 +1911,81 @@ fn apply_cleanup_result_to_ui(
     ui.set_leftover_result_can_open_undo(!tx_id.is_empty() && delete_mode != DeleteMode::Shred);
 }
 
+fn normalize_leftover_path_key(p: &Path) -> String {
+    normalize_for_compare(p).unwrap_or_else(|_| p.to_string_lossy().to_ascii_lowercase())
+}
+
+fn merge_mft_items_dedup(
+    items: &mut Vec<LeftoverItem>,
+    skipped_reasons: &mut Vec<String>,
+    mft_items: Vec<LeftoverItem>,
+    fallback_note: Option<String>,
+    mft_skipped_reasons: Vec<String>,
+) -> usize {
+    let mut seen_paths: HashSet<String> = items
+        .iter()
+        .filter_map(|item| match &item.location {
+            LeftoverLocation::Path(p) => Some(normalize_leftover_path_key(p)),
+            _ => None,
+        })
+        .collect();
+    let mut added = 0usize;
+    for item in mft_items {
+        if let LeftoverLocation::Path(ref p) = item.location {
+            let key = normalize_leftover_path_key(p);
+            if key.is_empty() || !seen_paths.insert(key) {
+                continue;
+            }
+        }
+        items.push(item);
+        added += 1;
+    }
+    if let Some(note) = fallback_note {
+        let trimmed = note.trim();
+        if !trimmed.is_empty() && !skipped_reasons.iter().any(|s| s == trimmed) {
+            skipped_reasons.push(note);
+        }
+    }
+    for reason in mft_skipped_reasons {
+        let trimmed = reason.trim();
+        if !trimmed.is_empty() && !skipped_reasons.iter().any(|s| s == trimmed) {
+            skipped_reasons.push(reason);
+        }
+    }
+    added
+}
+
+fn scan_and_evaluate_with_optional_mft(
+    app: &InstalledApp,
+    all_apps: Vec<InstalledApp>,
+    include_mft: bool,
+    client: &ElevatedClient,
+    allow_elevation: bool,
+) -> Result<LeftoverSession, WorkflowError> {
+    let total_started = Instant::now();
+    let scan_ctx = ScanContext::capture_current(all_apps)?;
+    let safety_ctx = SafetyContext::from_scan_context(app, &scan_ctx);
+    let mut report = scan_leftovers(app, &scan_ctx);
+    if include_mft {
+        let mft_out =
+            search_mft_leftovers_via_worker_or_local(app, &scan_ctx, Some(client), allow_elevation);
+        let _ = merge_mft_items_dedup(
+            &mut report.items,
+            &mut report.skipped_reasons,
+            mft_out.items,
+            mft_out.fallback_note,
+            mft_out.skipped_reasons,
+        );
+    }
+    let evaluated = evaluate_leftovers(report.items, &safety_ctx);
+    Ok(LeftoverSession::new(
+        app.clone(),
+        evaluated,
+        total_started.elapsed(),
+        report.skipped_reasons,
+    ))
+}
+
 fn spawn_interactive_leftovers(
     ui: &AppWindow,
     app: InstalledApp,
@@ -1863,12 +1993,26 @@ fn spawn_interactive_leftovers(
     prefix_notice: Option<String>,
 ) {
     let app_name = app.display_name().to_owned();
+    let (include_mft, client) = with_state(|st| {
+        (
+            st.mft_settings.enable_mft_deep_scan,
+            st.elevated_client.clone(),
+        )
+    });
     ui.set_busy(true);
-    ui.set_status_text(format!("正在深度扫描「{app_name}」的潜在残留与安全评估…").into());
+    ui.set_status_text(
+        if include_mft {
+            format!("正在深度扫描「{app_name}」的潜在残留（含 NTFS MFT 全盘索引）…")
+        } else {
+            format!("正在深度扫描「{app_name}」的潜在残留与安全评估…")
+        }
+        .into(),
+    );
 
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let res = scan_and_evaluate_current(&app, all_apps, None);
+        let res =
+            scan_and_evaluate_with_optional_mft(&app, all_apps, include_mft, &client, include_mft);
         let _ = weak.upgrade_in_event_loop(move |ui| match res {
             Ok(session) => {
                 let delete_mode = DeleteMode::Quarantine;
@@ -2089,18 +2233,33 @@ fn spawn_schedule_reboot_deletes(ui: &AppWindow) {
 
 fn spawn_preview_leftovers(ui: &AppWindow, app: InstalledApp, all_apps: Vec<InstalledApp>) {
     let app_name = app.display_name().to_owned();
+    let (include_mft, client) = with_state(|st| {
+        (
+            st.mft_settings.enable_mft_deep_scan,
+            st.elevated_client.clone(),
+        )
+    });
     ui.set_busy(true);
-    ui.set_status_text(format!("正在扫描「{app_name}」的潜在残留（只读预览）…").into());
+    ui.set_status_text(
+        if include_mft {
+            format!("正在扫描「{app_name}」的潜在残留（只读预览 + NTFS MFT）…")
+        } else {
+            format!("正在扫描「{app_name}」的潜在残留（只读预览）…")
+        }
+        .into(),
+    );
 
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let ctx_res = ScanContext::capture_current(all_apps);
-        let result = ctx_res.map(|scan_ctx| {
-            let report = scan_leftovers(&app, &scan_ctx);
-            let safety_ctx = SafetyContext::from_scan_context(&app, &scan_ctx);
-            let evaluated = evaluate_leftovers(report.items, &safety_ctx);
-            (report.elapsed, report.skipped_reasons, evaluated)
-        });
+        let result =
+            scan_and_evaluate_with_optional_mft(&app, all_apps, include_mft, &client, include_mft)
+                .map(|session| {
+                    (
+                        session.scan_elapsed,
+                        session.skipped_reasons,
+                        session.evaluated,
+                    )
+                });
 
         let _ = weak.upgrade_in_event_loop(move |ui| {
             ui.set_busy(false);
@@ -3369,6 +3528,25 @@ fn apply_theme_to_ui(ui: &AppWindow, theme: AppTheme, system_is_dark: bool) {
     ui.invoke_apply_dark_scheme(use_dark);
 }
 
+fn parse_portable_dirs_input(raw: &str) -> Vec<String> {
+    raw.split([';', '|', '\r', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn format_portable_dirs_input(dirs: &[String]) -> String {
+    dirs.join("; ")
+}
+
+fn sync_mft_settings_to_ui(ui: &AppWindow, mft: &MftPortableSettings) {
+    ui.set_settings_mft_deep_scan_enabled(mft.enable_mft_deep_scan);
+    ui.set_settings_portable_scan_dirs_text(
+        format_portable_dirs_input(&mft.portable_scan_dirs).into(),
+    );
+}
+
 fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
     ui.set_settings_title_text(i18n::settings_drawer_title(settings.language).into());
     ui.set_settings_theme_index(settings.theme.to_index());
@@ -3804,8 +3982,10 @@ fn main() -> Result<(), slint::PlatformError> {
         st.system_is_dark = system_is_dark;
         st.pending_locate_path = locate_arg;
         let settings_snapshot = st.settings.clone();
+        let mft_snapshot = st.mft_settings.clone();
         apply_theme_to_ui(&ui, settings_snapshot.theme, system_is_dark);
         sync_settings_to_ui(&ui, &settings_snapshot);
+        sync_mft_settings_to_ui(&ui, &mft_snapshot);
         ui.set_rows(st.rows_model_rc());
         refresh_view(&ui, st);
     });
@@ -4757,11 +4937,13 @@ fn main() -> Result<(), slint::PlatformError> {
     let weak = ui.as_weak();
     ui.on_settings_open_requested(move || {
         let ui = weak.unwrap();
-        let settings = with_state(|st| st.settings.clone());
+        let (settings, mft_settings) =
+            with_state(|st| (st.settings.clone(), st.mft_settings.clone()));
         ui.set_portable_mode(is_portable_mode());
         ui.set_settings_data_dir_text(data_dir().display().to_string().into());
         ui.set_settings_log_dir_text(default_log_dir().display().to_string().into());
         sync_settings_to_ui(&ui, &settings);
+        sync_mft_settings_to_ui(&ui, &mft_settings);
         ui.set_settings_unlock_menu_enabled(unlock_ui::is_explorer_context_menu_enabled());
         ui.set_settings_tray_monitor_enabled(
             settings.startup_tray_monitor && uninstaller_core::is_tray_monitor_autostart_enabled(),
@@ -4788,26 +4970,40 @@ fn main() -> Result<(), slint::PlatformError> {
     let weak = ui.as_weak();
     ui.on_settings_close_requested(move || {
         let ui = weak.unwrap();
-        let (saved_theme, saved_lang, sys_dark) =
-            with_state(|st| (st.settings.theme, st.settings.language, st.system_is_dark));
+        let (saved_theme, saved_lang, sys_dark, saved_mft) = with_state(|st| {
+            (
+                st.settings.theme,
+                st.settings.language,
+                st.system_is_dark,
+                st.mft_settings.clone(),
+            )
+        });
         apply_theme_to_ui(&ui, saved_theme, sys_dark);
         ui.set_settings_title_text(i18n::settings_drawer_title(saved_lang).into());
+        sync_mft_settings_to_ui(&ui, &saved_mft);
     });
 
     let weak = ui.as_weak();
     ui.on_settings_reset_defaults_requested(move || {
         let ui = weak.unwrap();
         let defaults = AppSettings::default();
+        let mft_defaults = MftPortableSettings::default();
         let sys_dark = with_state(|st| st.system_is_dark);
         apply_theme_to_ui(&ui, defaults.theme, sys_dark);
         sync_settings_to_ui(&ui, &defaults);
+        sync_mft_settings_to_ui(&ui, &mft_defaults);
         ui.set_settings_status_message("已恢复默认参数（点击「保存并应用」写入配置）".into());
     });
 
     let weak = ui.as_weak();
     ui.on_settings_save_requested(move |theme_idx, lang_idx, days, gb, rp| {
         let ui = weak.unwrap();
-        let tray_monitor_flag = with_state(|st| st.settings.startup_tray_monitor);
+        let (tray_monitor_flag, prev_portable_dirs) = with_state(|st| {
+            (
+                st.settings.startup_tray_monitor,
+                st.mft_settings.portable_scan_dirs.clone(),
+            )
+        });
         let next_settings = AppSettings {
             theme: AppTheme::from_index(theme_idx),
             language: AppLanguage::from_index(lang_idx),
@@ -4817,15 +5013,25 @@ fn main() -> Result<(), slint::PlatformError> {
             startup_tray_monitor: tray_monitor_flag,
         }
         .normalized();
+        let next_mft = MftPortableSettings {
+            enable_mft_deep_scan: ui.get_settings_mft_deep_scan_enabled(),
+            portable_scan_dirs: parse_portable_dirs_input(
+                ui.get_settings_portable_scan_dirs_text().as_str(),
+            ),
+        }
+        .normalized();
+        let portable_dirs_changed = prev_portable_dirs != next_mft.portable_scan_dirs;
 
-        match next_settings.save_default() {
-            Ok(()) => {
+        match (next_settings.save_default(), next_mft.save_default()) {
+            (Ok(()), Ok(())) => {
                 let (sys_dark, controller) = with_state(|st| {
                     st.settings = next_settings.clone();
+                    st.mft_settings = next_mft.clone();
                     (st.system_is_dark, st.undo_controller.clone())
                 });
                 apply_theme_to_ui(&ui, next_settings.theme, sys_dark);
                 sync_settings_to_ui(&ui, &next_settings);
+                sync_mft_settings_to_ui(&ui, &next_mft);
 
                 // 联动更新撤销中心保留策略并同步摘要显示
                 let undo_snap = {
@@ -4835,18 +5041,25 @@ fn main() -> Result<(), slint::PlatformError> {
                 apply_undo_snapshot(&ui, &undo_snap);
 
                 let lang_note = i18n::language_switch_notice(next_settings.language);
-                ui.set_settings_drawer_visible(false);
-                ui.set_status_text(
-                    format!(
-                        "设置已保存（主题：{} · {lang_note} · 隔离区 {} 天 / {} GB）",
-                        next_settings.theme.label(),
-                        next_settings.quarantine_retention_days,
-                        next_settings.quarantine_max_gb
-                    )
-                    .into(),
+                let saved_msg = format!(
+                    "设置已保存（主题：{} · {lang_note} · 隔离区 {} 天 / {} GB · MFT {}）",
+                    next_settings.theme.label(),
+                    next_settings.quarantine_retention_days,
+                    next_settings.quarantine_max_gb,
+                    if next_mft.enable_mft_deep_scan {
+                        "开启"
+                    } else {
+                        "关闭"
+                    }
                 );
+                ui.set_settings_drawer_visible(false);
+                if portable_dirs_changed {
+                    start_scan_with_notice(&ui, Some(saved_msg));
+                } else {
+                    ui.set_status_text(saved_msg.into());
+                }
             }
-            Err(err) => {
+            (Err(err), _) | (_, Err(err)) => {
                 ui.set_settings_status_message(format!("保存配置失败：{err}").into());
             }
         }
@@ -4923,6 +5136,68 @@ fn main() -> Result<(), slint::PlatformError> {
                 let actual = uninstaller_core::is_tray_monitor_autostart_enabled();
                 ui.set_settings_tray_monitor_enabled(actual);
                 let msg = format!("切换自启动监控失败：{err}");
+                ui.set_settings_status_message(msg.clone().into());
+                ui.set_status_text(msg.into());
+            }
+        }
+    });
+
+    // Tier 2 NTFS MFT 深度扫描开关与全盘便携软件探索重扫
+    let weak = ui.as_weak();
+    ui.on_settings_toggle_mft_deep_scan(move |enabled| {
+        let ui = weak.unwrap();
+        let next_mft = with_state(|st| {
+            let mut next = st.mft_settings.clone();
+            next.enable_mft_deep_scan = enabled;
+            next.normalized()
+        });
+        match next_mft.save_default() {
+            Ok(()) => {
+                with_state(|st| {
+                    st.mft_settings = next_mft.clone();
+                });
+                let msg = if enabled {
+                    "已开启 NTFS MFT 全盘深度残留扫描（后续扫描残留时将按需请求提权索引，结果均经安全引擎复核）"
+                } else {
+                    "已关闭 NTFS MFT 全盘深度残留扫描（仅保留 Tier 1 热点残留扫描）"
+                };
+                ui.set_settings_mft_deep_scan_enabled(enabled);
+                ui.set_settings_status_message(msg.into());
+                ui.set_status_text(msg.into());
+            }
+            Err(err) => {
+                let prev = with_state(|st| st.mft_settings.enable_mft_deep_scan);
+                ui.set_settings_mft_deep_scan_enabled(prev);
+                let msg = format!("保存 MFT 深度扫描设置失败：{err}");
+                ui.set_settings_status_message(msg.clone().into());
+                ui.set_status_text(msg.into());
+            }
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_settings_scan_portable_with_mft_requested(move |raw_dirs: SharedString| {
+        let ui = weak.unwrap();
+        let next_mft = with_state(|st| {
+            let mut next = st.mft_settings.clone();
+            next.portable_scan_dirs = parse_portable_dirs_input(raw_dirs.as_str());
+            next.normalized()
+        });
+        match next_mft.save_default() {
+            Ok(()) => {
+                with_state(|st| {
+                    st.mft_settings = next_mft.clone();
+                });
+                sync_mft_settings_to_ui(&ui, &next_mft);
+                ui.set_settings_drawer_visible(false);
+                start_scan_with_portable_options(
+                    &ui,
+                    Some("已完成便携目录与 MFT 全盘探索".to_owned()),
+                    true,
+                );
+            }
+            Err(err) => {
+                let msg = format!("保存便携扫描目录失败：{err}");
                 ui.set_settings_status_message(msg.clone().into());
                 ui.set_status_text(msg.into());
             }
@@ -6085,10 +6360,73 @@ mod tests {
                     portable-mode: true;
                     data-dir-text: "E:\\Portable\\FastUninstaller\\data";
                     log-dir-text: "E:\\Portable\\FastUninstaller\\data\\logs";
+                    mft-deep-scan-enabled: true;
+                    portable-scan-dirs-text: "D:\\Tools; E:\\Portable";
                 }
             }
         }
         let _ = std::any::type_name::<SettingsDrawerHarness>();
+    }
+
+    #[test]
+    fn portable_dirs_input_roundtrip_parses_and_formats_cleanly() {
+        let parsed = parse_portable_dirs_input(" D:\\Tools ; \"E:\\Portable\" | D:/Tools \n ; ");
+        assert_eq!(parsed, vec!["D:\\Tools", "\"E:\\Portable\"", "D:/Tools"]);
+        let mft = MftPortableSettings {
+            enable_mft_deep_scan: true,
+            portable_scan_dirs: parsed,
+        }
+        .normalized();
+        assert_eq!(mft.portable_scan_dirs, vec![r"D:\Tools", r"E:\Portable"]);
+        assert_eq!(
+            format_portable_dirs_input(&mft.portable_scan_dirs),
+            r"D:\Tools; E:\Portable"
+        );
+    }
+
+    #[test]
+    fn merge_mft_items_dedup_prevents_duplicates_and_collects_notes() {
+        let mut items = vec![LeftoverItem {
+            id: "tier1:demo".to_owned(),
+            kind: LeftoverKind::Dir,
+            location: LeftoverLocation::Path(PathBuf::from(r"C:\ProgramData\DemoApp")),
+            size_bytes: 128,
+            evidence: vec![],
+            confidence: uninstaller_core::Confidence::Unknown,
+            data_nature: uninstaller_core::DataNature::Unknown,
+        }];
+        let mut skipped = vec!["已有提示".to_owned()];
+
+        let dup = LeftoverItem {
+            id: "mft:dup".to_owned(),
+            kind: LeftoverKind::Dir,
+            location: LeftoverLocation::Path(PathBuf::from(r"c:\programdata\demoapp\")),
+            size_bytes: 0,
+            evidence: vec![],
+            confidence: uninstaller_core::Confidence::Unknown,
+            data_nature: uninstaller_core::DataNature::Unknown,
+        };
+        let fresh = LeftoverItem {
+            id: "mft:fresh".to_owned(),
+            kind: LeftoverKind::Dir,
+            location: LeftoverLocation::Path(PathBuf::from(r"D:\Cache\DemoApp")),
+            size_bytes: 0,
+            evidence: vec![],
+            confidence: uninstaller_core::Confidence::Unknown,
+            data_nature: uninstaller_core::DataNature::Unknown,
+        };
+
+        let added = merge_mft_items_dedup(
+            &mut items,
+            &mut skipped,
+            vec![dup, fresh],
+            Some("未提权已跳过 MFT".to_owned()),
+            vec!["已有提示".to_owned(), "跳过 D: 非 NTFS".to_owned()],
+        );
+        assert_eq!(added, 1);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].id, "mft:fresh");
+        assert_eq!(skipped.len(), 3);
     }
 
     #[test]
