@@ -135,11 +135,14 @@ impl IconPixels {
     }
 }
 
+/// 检测指定可执行文件所在目录（`exe_dir`）中是否存在 `portable.flag`。
+pub fn is_portable_mode_in_dir(exe_dir: &Path) -> bool {
+    exe_dir.join(PORTABLE_FLAG_FILE).exists()
+}
+
 /// 检测指定可执行文件路径同目录下是否存在 `portable.flag`。
 pub fn is_portable_mode_for_exe(exe_path: &Path) -> bool {
-    exe_path
-        .parent()
-        .is_some_and(|dir| dir.join(PORTABLE_FLAG_FILE).exists())
+    exe_path.parent().is_some_and(is_portable_mode_in_dir)
 }
 
 /// 检测当前运行中的可执行文件同目录下是否存在 `portable.flag`。
@@ -147,6 +150,31 @@ pub fn is_portable_mode() -> bool {
     std::env::current_exe()
         .ok()
         .is_some_and(|exe| is_portable_mode_for_exe(&exe))
+}
+
+/// 纯函数：基于可执行文件所在目录（`exe_dir`）与可选 `LocalAppData` 根路径解析数据目录，
+/// 返回 `(data_dir, is_portable)`（便于单元测试彻底隔离宿主机环境变量）。
+pub fn resolve_data_dir_with_exe_and_local(
+    exe_dir: &Path,
+    local_app_data_override: Option<&Path>,
+) -> (PathBuf, bool) {
+    if is_portable_mode_in_dir(exe_dir) {
+        return (exe_dir.join("data"), true);
+    }
+
+    let base = local_app_data_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(resolve_local_app_data_dir);
+    (base.join(APP_DATA_DIR_NAME), false)
+}
+
+/// 纯函数：基于可执行文件所在目录（`exe_dir`）解析数据目录与是否处于便携模式，
+/// 返回 `(data_dir, is_portable)`。
+///
+/// 当 `exe_dir.join("portable.flag")` 存在时返回 `(exe_dir.join("data"), true)`；
+/// 否则返回 `(%LocalAppData%\FastUninstaller, false)`。
+pub fn resolve_data_dir_with_exe(exe_dir: &Path) -> (PathBuf, bool) {
+    resolve_data_dir_with_exe_and_local(exe_dir, None)
 }
 
 /// 解析应用持久化数据根目录（优先便携模式，否则返回 `%LocalAppData%\FastUninstaller`）。
@@ -163,10 +191,9 @@ pub fn data_dir_with_exe(exe_path: Option<&Path>) -> PathBuf {
 /// 基于注入的可执行文件路径与可选 `LocalAppData` 根路径解析数据目录（单元测试隔离用）。
 pub fn data_dir_with(exe_path: Option<&Path>, local_app_data_override: Option<&Path>) -> PathBuf {
     if let Some(exe) = exe_path
-        && is_portable_mode_for_exe(exe)
         && let Some(parent) = exe.parent()
     {
-        return parent.join("data");
+        return resolve_data_dir_with_exe_and_local(parent, local_app_data_override).0;
     }
 
     let base = local_app_data_override
@@ -175,9 +202,61 @@ pub fn data_dir_with(exe_path: Option<&Path>, local_app_data_override: Option<&P
     base.join(APP_DATA_DIR_NAME)
 }
 
+/// 应用全部持久化子目录与关键配置文件的统一路径布局（全部派生自 [`data_dir`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppDataLayout {
+    /// 是否处于便携模式（检测到同目录 `portable.flag`）。
+    pub is_portable: bool,
+    /// 数据根目录（便携模式 `<exe_dir>\data`，标准模式 `%LocalAppData%\FastUninstaller`）。
+    pub root: PathBuf,
+    /// 慢数据磁盘缓存目录（`<root>\cache`）。
+    pub cache: PathBuf,
+    /// 按日滚动操作日志目录（`<root>\logs`）。
+    pub logs: PathBuf,
+    /// 自管事务隔离区目录（`<root>\Quarantine`）。
+    pub quarantine: PathBuf,
+    /// 安装追踪目录（`<root>\traces`）。
+    pub traces: PathBuf,
+    /// 全局配置文件路径（`<root>\settings.json`）。
+    pub settings_file: PathBuf,
+    /// 失效注册表条目 `.reg` 备份目录（`<root>\backup\entries`）。
+    pub backup_entries: PathBuf,
+}
+
+/// 基于注入的可执行文件路径与可选 `LocalAppData` 路径解析全部应用存储布局（用于便携模式审计与测试）。
+pub fn resolve_app_data_layout_with(
+    exe_path: Option<&Path>,
+    local_app_data_override: Option<&Path>,
+) -> AppDataLayout {
+    let (root, is_portable) = match exe_path.and_then(Path::parent) {
+        Some(parent) => resolve_data_dir_with_exe_and_local(parent, local_app_data_override),
+        None => {
+            let base = local_app_data_override
+                .map(Path::to_path_buf)
+                .unwrap_or_else(resolve_local_app_data_dir);
+            (base.join(APP_DATA_DIR_NAME), false)
+        }
+    };
+    AppDataLayout {
+        is_portable,
+        cache: root.join("cache"),
+        logs: root.join("logs"),
+        quarantine: root.join("Quarantine"),
+        traces: root.join("traces"),
+        settings_file: root.join("settings.json"),
+        backup_entries: root.join("backup").join("entries"),
+        root,
+    }
+}
+
 /// 返回磁盘缓存目录（`data_dir().join("cache")`）。
 pub fn cache_dir() -> PathBuf {
     data_dir().join("cache")
+}
+
+/// 返回安装追踪记录预设目录（`data_dir().join("traces")`）。
+pub fn traces_dir() -> PathBuf {
+    data_dir().join("traces")
 }
 
 /// 基于指定可执行文件路径返回磁盘缓存目录。
@@ -890,14 +969,35 @@ mod tests {
 
         let exe = app_dir.join("uninstaller.exe");
         assert!(!is_portable_mode_for_exe(&exe));
+        assert!(!is_portable_mode_in_dir(&app_dir));
+        assert_eq!(
+            resolve_data_dir_with_exe_and_local(&app_dir, Some(&fake_local)),
+            (fake_local.join("FastUninstaller"), false)
+        );
         assert_eq!(
             data_dir_with(Some(&exe), Some(&fake_local)),
             fake_local.join("FastUninstaller")
+        );
+        // 未放置 portable.flag 时，纯函数 resolve_data_dir_with_exe 返回非便携路径
+        let (non_portable_dir, is_port_before) = resolve_data_dir_with_exe(&app_dir);
+        assert!(!is_port_before);
+        assert_eq!(
+            non_portable_dir.file_name().and_then(|n| n.to_str()),
+            Some("FastUninstaller")
         );
 
         // 放置 portable.flag 后自动切换到 <exe_dir>\data
         fs::write(app_dir.join(PORTABLE_FLAG_FILE), b"").unwrap();
         assert!(is_portable_mode_for_exe(&exe));
+        assert!(is_portable_mode_in_dir(&app_dir));
+        assert_eq!(
+            resolve_data_dir_with_exe(&app_dir),
+            (app_dir.join("data"), true)
+        );
+        assert_eq!(
+            resolve_data_dir_with_exe_and_local(&app_dir, Some(&fake_local)),
+            (app_dir.join("data"), true)
+        );
         assert_eq!(
             data_dir_with(Some(&exe), Some(&fake_local)),
             app_dir.join("data")
@@ -906,6 +1006,63 @@ mod tests {
             cache_dir_with_exe(Some(&exe)),
             app_dir.join("data").join("cache")
         );
+    }
+
+    #[test]
+    fn simulated_exe_dir_portable_layout_covers_all_writable_subdirs() {
+        let root = TempDirGuard::new("portable_layout");
+        let sim_exe_dir = root.path.join("PortableUsb");
+        let sim_local = root.path.join("HostLocalAppData");
+        fs::create_dir_all(&sim_exe_dir).unwrap();
+        fs::create_dir_all(&sim_local).unwrap();
+        let sim_exe = sim_exe_dir.join("uninstaller.exe");
+
+        // 1) 无 portable.flag：全部路径收敛到 <LocalAppData>\FastUninstaller\*
+        let std_layout = resolve_app_data_layout_with(Some(&sim_exe), Some(&sim_local));
+        let expected_std_root = sim_local.join(APP_DATA_DIR_NAME);
+        assert!(!std_layout.is_portable);
+        assert_eq!(std_layout.root, expected_std_root);
+        assert_eq!(std_layout.cache, expected_std_root.join("cache"));
+        assert_eq!(std_layout.logs, expected_std_root.join("logs"));
+        assert_eq!(std_layout.quarantine, expected_std_root.join("Quarantine"));
+        assert_eq!(std_layout.traces, expected_std_root.join("traces"));
+        assert_eq!(
+            std_layout.settings_file,
+            expected_std_root.join("settings.json")
+        );
+        assert_eq!(
+            std_layout.backup_entries,
+            expected_std_root.join("backup").join("entries")
+        );
+
+        // 2) 在模拟 exe 同目录放置 portable.flag：全部路径自动切换至 <exe_dir>\data\*
+        fs::write(sim_exe_dir.join(PORTABLE_FLAG_FILE), b"").unwrap();
+        let port_layout = resolve_app_data_layout_with(Some(&sim_exe), Some(&sim_local));
+        let expected_port_root = sim_exe_dir.join("data");
+        assert!(port_layout.is_portable);
+        assert_eq!(port_layout.root, expected_port_root);
+        assert_eq!(port_layout.cache, expected_port_root.join("cache"));
+        assert_eq!(port_layout.logs, expected_port_root.join("logs"));
+        assert_eq!(
+            port_layout.quarantine,
+            expected_port_root.join("Quarantine")
+        );
+        assert_eq!(port_layout.traces, expected_port_root.join("traces"));
+        assert_eq!(
+            port_layout.settings_file,
+            expected_port_root.join("settings.json")
+        );
+        assert_eq!(
+            port_layout.backup_entries,
+            expected_port_root.join("backup").join("entries")
+        );
+        // 且所有写入路径均严格位于 <exe_dir>\data 内部，不触碰宿主 LocalAppData
+        assert!(port_layout.cache.starts_with(&expected_port_root));
+        assert!(port_layout.logs.starts_with(&expected_port_root));
+        assert!(port_layout.quarantine.starts_with(&expected_port_root));
+        assert!(port_layout.traces.starts_with(&expected_port_root));
+        assert!(port_layout.settings_file.starts_with(&expected_port_root));
+        assert!(port_layout.backup_entries.starts_with(&expected_port_root));
     }
 
     #[test]

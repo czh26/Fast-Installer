@@ -3,6 +3,7 @@ import { AppRowUi, AppTable } from "./custom_table.slint";
 import { AppDetailUi, DetailsDrawer } from "./details_drawer.slint";
 import { CleanupFailedRowUi, LeftoverDialog, LeftoverRowUi } from "./leftover_dialog.slint";
 import { BatchLeftoverGroupUi, BatchQueueDialog, BatchQueueItemUi } from "./batch_queue_dialog.slint";
+import { SettingsDrawer } from "./settings_drawer.slint";
 import { UndoDrawer, UndoItemRowUi, UndoTxRowUi } from "./undo_drawer.slint";
 
 export {
@@ -214,13 +215,41 @@ component ContextMenuItem inherits Rectangle {
 }
 
 export component AppWindow inherits Window {
-    title: "Fast Uninstaller";
+    title: root.portable-mode ? "Fast Uninstaller [便携模式]" : "Fast Uninstaller";
     preferred-width: 1280px;
     preferred-height: 740px;
     min-width: 760px;
     min-height: 440px;
 
     private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    // ---- 便携模式与全局设置 ----
+    in property <bool> portable-mode: false;
+    in-out property <bool> settings-drawer-visible: false;
+    in property <string> settings-title-text: "应用设置";
+    in property <string> settings-data-dir-text: "";
+    in property <string> settings-log-dir-text: "";
+    in-out property <int> settings-theme-index: 0;
+    in-out property <int> settings-language-index: 0;
+    in-out property <int> settings-retention-days: 14;
+    in-out property <int> settings-max-gb: 5;
+    in-out property <bool> settings-restore-point-before-batch: false;
+    in property <string> settings-status-message: "";
+
+    // ---- 导出报告弹窗 ----
+    in-out property <bool> export-dialog-visible: false;
+    in-out property <bool> export-scope-all: false;
+    in property <int> export-visible-count: 0;
+    in property <int> export-total-count: 0;
+    in property <bool> export-busy: false;
+
+    public pure function is-system-dark() -> bool {
+        return Palette.color-scheme == ColorScheme.dark;
+    }
+
+    public function apply-dark-scheme(use-dark: bool) {
+        Palette.color-scheme = use-dark ? ColorScheme.dark : ColorScheme.light;
+    }
 
     // ---- Rust -> UI ----
     in property <[AppRowUi]> rows;
@@ -435,6 +464,16 @@ export component AppWindow inherits Window {
     callback batch-open-undo-center-requested();
     callback batch-close-requested();
     callback batch-phase-changed(int);
+    callback export-open-requested();
+    callback export-execute-requested(int, bool);
+    callback settings-open-requested();
+    callback settings-theme-preview(int);
+    callback settings-language-preview(int);
+    callback settings-save-requested(int, int, int, int, bool);
+    callback settings-reset-defaults-requested();
+    callback settings-close-requested();
+    callback settings-open-data-dir-requested();
+    callback settings-open-log-dir-requested();
 
     VerticalBox {
         spacing: 8px;
@@ -495,6 +534,23 @@ export component AppWindow inherits Window {
                 clicked => {
                     root.ctx-menu-visible = false;
                     root.undo-open-requested();
+                }
+            }
+
+            Button {
+                text: root.export-busy ? "正在导出…" : "导出报告";
+                enabled: !root.busy && !root.export-busy;
+                clicked => {
+                    root.ctx-menu-visible = false;
+                    root.export-open-requested();
+                }
+            }
+
+            Button {
+                text: "设置";
+                clicked => {
+                    root.ctx-menu-visible = false;
+                    root.settings-open-requested();
                 }
             }
 
@@ -834,10 +890,35 @@ export component AppWindow inherits Window {
             }
         }
 
-        Text {
-            text: root.status-text;
-            color: #888;
-            overflow: elide;
+        HorizontalLayout {
+            spacing: 8px;
+
+            Text {
+                horizontal-stretch: 1;
+                text: root.status-text;
+                color: #888;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+
+            if root.portable-mode : Rectangle {
+                height: 20px;
+                border-radius: 10px;
+                background: root.dark ? #14532D : #DCFCE7;
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+
+                    Text {
+                        text: "便携模式";
+                        font-size: 11px;
+                        font-weight: 700;
+                        color: root.dark ? #86EFAC : #15803D;
+                        vertical-alignment: center;
+                    }
+                }
+            }
         }
     }
 
@@ -1543,6 +1624,152 @@ export component AppWindow inherits Window {
         }
         phase-changed(phase) => {
             root.batch-phase-changed(phase);
+        }
+    }
+
+    // 导出软件清单报告弹窗
+    if root.export-dialog-visible : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #00000070;
+
+        TouchArea { }
+
+        Rectangle {
+            width: min(500px, root.width - 40px);
+            height: export-box.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Palette.border;
+            background: Palette.background;
+            drop-shadow-blur: 18px;
+            drop-shadow-color: #00000044;
+
+            export-box := VerticalBox {
+                padding: 18px;
+                spacing: 12px;
+
+                Text {
+                    text: "导出软件清单报告";
+                    font-size: 15.5px;
+                    font-weight: 700;
+                    color: Palette.foreground;
+                }
+
+                Text {
+                    text: "选择导出范围与格式（CSV / JSON / 单文件离线 HTML 含图标且适配打印）：";
+                    font-size: 12px;
+                    color: root.dark ? #9CA3AF : #6B7280;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    Button {
+                        text: "当前可见列表 (" + root.export-visible-count + " 项)";
+                        primary: !root.export-scope-all;
+                        clicked => {
+                            root.export-scope-all = false;
+                        }
+                    }
+
+                    Button {
+                        text: "全部已安装软件 (" + root.export-total-count + " 项)";
+                        primary: root.export-scope-all;
+                        clicked => {
+                            root.export-scope-all = true;
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 8px;
+
+                    Button {
+                        text: "导出 CSV 表格 (.csv · UTF-8 BOM 防乱码)";
+                        enabled: !root.export-busy;
+                        clicked => {
+                            root.export-dialog-visible = false;
+                            root.export-execute-requested(0, root.export-scope-all);
+                        }
+                    }
+
+                    Button {
+                        text: "导出 JSON 数据 (.json · 固定字段结构)";
+                        enabled: !root.export-busy;
+                        clicked => {
+                            root.export-dialog-visible = false;
+                            root.export-execute-requested(1, root.export-scope-all);
+                        }
+                    }
+
+                    Button {
+                        text: "导出离线 HTML 报告 (.html · 内嵌图标 / 筛选排序 / 可打印)";
+                        primary: true;
+                        enabled: !root.export-busy;
+                        clicked => {
+                            root.export-dialog-visible = false;
+                            root.export-execute-requested(2, root.export-scope-all);
+                        }
+                    }
+                }
+
+                HorizontalBox {
+                    padding: 0;
+                    alignment: end;
+
+                    Button {
+                        text: "取消";
+                        clicked => {
+                            root.export-dialog-visible = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 全局应用设置抽屉
+    SettingsDrawer {
+        visible-drawer: root.settings-drawer-visible;
+        title-text: root.settings-title-text;
+        portable-mode: root.portable-mode;
+        data-dir-text: root.settings-data-dir-text;
+        log-dir-text: root.settings-log-dir-text;
+        theme-index <=> root.settings-theme-index;
+        language-index <=> root.settings-language-index;
+        retention-days <=> root.settings-retention-days;
+        max-gb <=> root.settings-max-gb;
+        restore-point-before-batch <=> root.settings-restore-point-before-batch;
+        status-message: root.settings-status-message;
+
+        close-requested => {
+            root.settings-drawer-visible = false;
+            root.settings-close-requested();
+        }
+        theme-preview(idx) => {
+            root.settings-theme-preview(idx);
+        }
+        language-preview(idx) => {
+            root.settings-language-preview(idx);
+        }
+        save-requested(theme-idx, lang-idx, days, gb, rp) => {
+            root.settings-save-requested(theme-idx, lang-idx, days, gb, rp);
+        }
+        reset-defaults-requested => {
+            root.settings-reset-defaults-requested();
+        }
+        open-data-dir-requested => {
+            root.settings-open-data-dir-requested();
+        }
+        open-log-dir-requested => {
+            root.settings-open-log-dir-requested();
+        }
+        copy-data-dir-requested(txt) => {
+            root.copy-text(txt);
         }
     }
 }

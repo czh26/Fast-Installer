@@ -34,6 +34,10 @@ crates/
 - [x] 后台线程扫描，窗口先显示、数据随后填充
 - [x] 即时搜索（名称 / 发布者）、点表头排序
 - [x] 启动卸载程序（MSI 自动改用 `msiexec /x {GUID}`，ShellExecute 自动请求提权）
+- [x] 命令行模式（`list`、`search`、`info`/`inspect`、`leftovers`、`remove`/`uninstall`、`undo`/`quarantine`、`export` 子命令，支持 `--dry-run`、`--yes` 非交互安全防护与严格退出码 `0..=5`）
+- [x] 报告导出引擎（含估计/实测大小与安装器类型的 UTF-8 BOM CSV、结构化 JSON、内嵌 Base64 PNG 图标与 `@media print` 的单文件离线 HTML）
+- [x] 全局便携模式（支持 `portable.flag` 将配置、缓存、日志、追踪与隔离区全部收敛至 `exe_dir/data`）
+- [x] 设置抽屉（跟随系统/浅色/深色主题切换、数据与日志目录查看、多语言框架、隔离区保留天数/容量配置与批量卸载前创建系统还原点开关）
 
 ## 路线图（建议顺序）
 

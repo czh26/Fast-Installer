@@ -1,6 +1,8 @@
 //! uninstaller-core：与 UI 无关的核心逻辑。
 //!
 //! - [`cache`]：便携模式数据目录解析、图标像素、目录体积与数字签名磁盘缓存
+//! - [`settings`]：应用全局设置（主题/语言/隔离区保留策略/批量还原点）持久化
+//! - [`report`]：CSV / JSON / 单文件离线 HTML 报告导出引擎
 //! - [`enrich`]：后台图标提取（RGBA）、目录真实体积、WinTrust 数字签名与最近使用时间
 //! - [`registry`]：从注册表并行枚举已安装程序
 //! - [`sources`]：多来源枚举与归并（注册表 + UWP/MSIX + Scoop + Winget + Chocolatey）
@@ -24,8 +26,10 @@ pub mod logger;
 pub mod model;
 pub mod quarantine;
 pub mod registry;
+pub mod report;
 pub mod safety;
 pub mod search;
+pub mod settings;
 pub mod sources;
 pub mod uninstall;
 pub mod unlock;
@@ -37,12 +41,14 @@ pub use broken_entry::{
     remove_broken_entry,
 };
 pub use cache::{
-    CacheError, CachedSignature, DIR_SIZE_CACHE_HEADER, DirSizeCache, ICON_CACHE_HEADER, IconCache,
-    IconPixels, PORTABLE_FLAG_FILE, SIGNATURE_CACHE_HEADER, SignatureCache, cache_dir,
-    compute_dir_size_cache_key, compute_icon_cache_key, compute_signature_cache_key, data_dir,
-    data_dir_with, data_dir_with_exe, default_signature_cache_path, dir_last_write_time,
-    dir_size_cache_key_for_path, icon_cache_key_for_file, is_portable_mode,
-    is_portable_mode_for_exe, signature_cache_key_for_file,
+    AppDataLayout, CacheError, CachedSignature, DIR_SIZE_CACHE_HEADER, DirSizeCache,
+    ICON_CACHE_HEADER, IconCache, IconPixels, PORTABLE_FLAG_FILE, SIGNATURE_CACHE_HEADER,
+    SignatureCache, cache_dir, compute_dir_size_cache_key, compute_icon_cache_key,
+    compute_signature_cache_key, data_dir, data_dir_with, data_dir_with_exe,
+    default_signature_cache_path, dir_last_write_time, dir_size_cache_key_for_path,
+    icon_cache_key_for_file, is_portable_mode, is_portable_mode_for_exe, is_portable_mode_in_dir,
+    resolve_app_data_layout_with, resolve_data_dir_with_exe, resolve_data_dir_with_exe_and_local,
+    signature_cache_key_for_file, traces_dir,
 };
 pub use enrich::{
     EnrichError, HALF_YEAR_UNUSED_DAYS, IconSource, LastUsedIndex, SignatureCheckResult,
@@ -84,6 +90,14 @@ pub use quarantine::{
     schedule_delete_on_reboot, total_quarantine_size,
 };
 pub use registry::{RegistryError, ScanResult};
+pub use report::{
+    ExportFormat, JsonAppItem, JsonReport, REPORT_SCHEMA_VERSION, ReportEntry, ReportError,
+    ReportMetadata, build_json_report, build_report_entries, build_report_entries_with_kinds,
+    capture_local_datetime_string, category_zh_label, collect_report_icons,
+    collect_report_installer_kinds, encode_base64, encode_icon_pixels_to_png_base64,
+    escape_csv_field, escape_html, export_csv, export_html, export_json, icon_pixels_to_data_uri,
+    write_report_to_file,
+};
 pub use safety::{
     BlacklistHit, ConflictInfo, CoreWhitelist, EvaluatedItem, EvaluatedLeftovers,
     KnownFoldersBlacklist, MIXED_UNRELATED_EXES_THRESHOLD, MIXED_UNRELATED_SUBDIRS_THRESHOLD,
@@ -95,6 +109,11 @@ pub use safety::{
 pub use search::{
     SCORE_EXACT_PREFIX, SCORE_EXE_OR_KEY_MATCH, SCORE_NAME_FUZZY, SCORE_PINYIN_FULL,
     SCORE_PINYIN_INITIALS_FULL, SCORE_PUBLISHER_MATCH, SearchHit, SearchIndex,
+};
+pub use settings::{
+    AppLanguage, AppSettings, AppTheme, DEFAULT_QUARANTINE_MAX_GB, MAX_QUARANTINE_MAX_GB,
+    MAX_RETENTION_DAYS, MIN_QUARANTINE_MAX_GB, MIN_RETENTION_DAYS, SETTINGS_FILE_NAME,
+    SettingsError, default_settings_path, settings_path_with,
 };
 pub use sources::{
     AllSourcesScanResult, MergeExample, MergeOutput, MergeReason, SourceError, SourceStats,

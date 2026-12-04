@@ -267,6 +267,12 @@ fn undo_center_controller_full_lifecycle_and_crash_banner() {
     assert_eq!(fs::read(&f1).unwrap(), b"file-one-contents");
 
     // 策略清理（不删除当前未过期记录）与后台任务 helper
+    let snap_policy = controller.set_retention_policy(RetentionPolicy {
+        max_age_days: 30,
+        max_total_bytes: 10 * 1024 * 1024 * 1024,
+    });
+    assert!(snap_policy.policy_summary_text.contains("30 天"));
+    let _ = controller.set_retention_policy(RetentionPolicy::default());
     let purge_out = controller.purge_expired().unwrap();
     assert!(purge_out.message.contains("隔离区"));
 
