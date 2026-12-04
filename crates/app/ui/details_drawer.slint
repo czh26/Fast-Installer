@@ -1,0 +1,563 @@
+import { Button, Palette, ScrollView } from "std-widgets.slint";
+
+export struct AppDetailUi {
+    app-id: int,
+    has-selection: bool,
+    icon: image,
+    has-icon: bool,
+    name: string,
+    key-name: string,
+    publisher: string,
+    version: string,
+    size-text: string,
+    install-date: string,
+    date-inferred: bool,
+    scope-text: string,
+    category-text: string,
+    registry-path: string,
+    install-location: string,
+    install-location-exists: bool,
+    uninstall-string: string,
+    quiet-uninstall-string: string,
+    modify-path: string,
+    install-source: string,
+    url-info-about: string,
+    help-link: string,
+    comments: string,
+    can-open-homepage: bool,
+    can-uninstall: bool,
+    is-broken: bool,
+    broken-eligible: bool,
+    broken-ineligible-reason: string,
+}
+
+component MiniCopyButton inherits Rectangle {
+    in property <bool> enabled-copy: true;
+    callback clicked();
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    width: 40px;
+    height: 22px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: root.enabled-copy
+        ? (touch.has-hover ? Palette.accent-background : (root.dark ? #FFFFFF22 : #0000001C))
+        : (root.dark ? #FFFFFF0E : #0000000D);
+    background: root.enabled-copy
+        ? (touch.pressed
+            ? (root.dark ? #FFFFFF1F : #00000018)
+            : (touch.has-hover
+                ? (root.dark ? #FFFFFF12 : #0000000B)
+                : (root.dark ? #FFFFFF08 : #00000005)))
+        : transparent;
+
+    touch := TouchArea {
+        enabled: root.enabled-copy;
+        mouse-cursor: root.enabled-copy ? pointer : default;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    Text {
+        text: "复制";
+        font-size: 11px;
+        color: root.enabled-copy
+            ? (touch.has-hover ? Palette.accent-background : (root.dark ? #D4D4D8 : #374151))
+            : (root.dark ? #52525B : #9CA3AF);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component DetailFieldRow inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <string> note: "";
+    in property <bool> monospace: false;
+    callback copy-clicked(string);
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    private property <bool> has-value: root.value != "";
+
+    border-radius: 5px;
+    background: root.dark ? #FFFFFF06 : #00000004;
+    border-width: 1px;
+    border-color: root.dark ? #FFFFFF0D : #0000000B;
+
+    VerticalLayout {
+        padding: 8px;
+        spacing: 4px;
+
+        HorizontalLayout {
+            spacing: 6px;
+
+            Text {
+                horizontal-stretch: 1;
+                text: root.label;
+                font-size: 11px;
+                font-weight: 600;
+                color: root.dark ? #9CA3AF : #6B7280;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            if root.has-value : MiniCopyButton {
+                clicked => {
+                    root.copy-clicked(root.value);
+                }
+            }
+        }
+
+        Text {
+            text: root.has-value ? root.value : "—";
+            font-size: root.monospace ? 11.5px : 12px;
+            color: root.has-value
+                ? Palette.foreground
+                : (root.dark ? #6B7280 : #9CA3AF);
+            wrap: word-wrap;
+        }
+
+        if root.note != "" : Text {
+            text: root.note;
+            font-size: 10.5px;
+            font-italic: true;
+            color: root.dark ? #9CA3AF : #6B7280;
+            wrap: word-wrap;
+        }
+    }
+}
+
+export component DetailsDrawer inherits Rectangle {
+    in property <AppDetailUi> detail;
+    in property <bool> busy: false;
+
+    callback close-requested();
+    callback copy-text(string);
+    callback open-install-dir(int);
+    callback open-regedit(int);
+    callback open-homepage(int);
+    callback search-online(int);
+    callback uninstall-requested(int);
+    callback preview-leftovers-requested(int);
+    callback remove-broken-requested(int);
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: root.dark ? #FFFFFF18 : #00000018;
+    background: root.dark ? #1E1F24 : #FAFAFC;
+    clip: true;
+
+    VerticalLayout {
+        padding: 0px;
+        spacing: 0px;
+
+        // 抽屉标题栏
+        Rectangle {
+            height: 36px;
+            background: root.dark ? #24252B : #F4F5F7;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 8px;
+                spacing: 8px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: "软件详情";
+                    font-size: 12.5px;
+                    font-weight: 700;
+                    color: Palette.foreground;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    width: 24px;
+                    height: 24px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 4px;
+                    background: close-touch.has-hover
+                        ? (root.dark ? #FFFFFF18 : #00000010)
+                        : transparent;
+
+                    close-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.close-requested();
+                        }
+                    }
+
+                    Tooltip {
+                        text: @markdown("收起详情面板");
+                    }
+
+                    Text {
+                        text: "✕";
+                        font-size: 12px;
+                        color: root.dark ? #B8B8C2 : #555760;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: root.dark ? #FFFFFF1A : #0000001A;
+            }
+        }
+
+        if !root.detail.has-selection : Rectangle {
+            vertical-stretch: 1;
+
+            VerticalLayout {
+                alignment: center;
+                padding: 20px;
+                spacing: 6px;
+
+                Text {
+                    text: "未选择软件";
+                    font-size: 13.5px;
+                    font-weight: 600;
+                    color: root.dark ? #A1A1AA : #52525B;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: "单击或双击左侧列表中的任意条目，即可查看完整注册表元数据、复制字段并一键定位目录或注册表。";
+                    font-size: 12px;
+                    color: root.dark ? #71717A : #6B7280;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+
+        if root.detail.has-selection : ScrollView {
+            vertical-stretch: 1;
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 10px;
+                alignment: start;
+
+                // 头部摘要卡片（图标 + 名称 + 分类/失效标记）
+                Rectangle {
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: root.detail.is-broken
+                        ? #EF444466
+                        : (root.dark ? #FFFFFF16 : #00000012);
+                    background: root.detail.is-broken
+                        ? (root.dark ? #EF444416 : #FEF2F2)
+                        : (root.dark ? #26272E : #FFFFFF);
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 8px;
+
+                        HorizontalLayout {
+                            spacing: 10px;
+
+                            Rectangle {
+                                width: 32px;
+                                height: 32px;
+                                border-radius: 6px;
+                                background: root.detail.has-icon
+                                    ? transparent
+                                    : (root.dark ? #32343D : #E8EAF0);
+                                border-width: root.detail.has-icon ? 0px : 1px;
+                                border-color: root.dark ? #FFFFFF1A : #00000014;
+
+                                if root.detail.has-icon : Image {
+                                    width: 32px;
+                                    height: 32px;
+                                    source: root.detail.icon;
+                                    image-fit: contain;
+                                }
+
+                                if !root.detail.has-icon : Rectangle {
+                                    x: 8px;
+                                    y: 8px;
+                                    width: 16px;
+                                    height: 16px;
+                                    border-radius: 3px;
+                                    border-width: 1.5px;
+                                    border-color: root.dark ? #9CA3AF : #6B7280;
+                                }
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: root.detail.name;
+                                        font-size: 13.5px;
+                                        font-weight: 700;
+                                        color: Palette.foreground;
+                                        wrap: word-wrap;
+                                    }
+
+                                    MiniCopyButton {
+                                        enabled-copy: root.detail.name != "";
+                                        clicked => {
+                                            root.copy-text(root.detail.name);
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    text: root.detail.category-text + (root.detail.scope-text != "" ? (" · " + root.detail.scope-text) : "");
+                                    font-size: 11px;
+                                    color: root.detail.is-broken
+                                        ? (root.dark ? #FCA5A5 : #B91C1C)
+                                        : (root.dark ? #9CA3AF : #6B7280);
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        if root.detail.is-broken : Text {
+                            text: "⚠ 检测到主卸载程序已失效（BROKEN_UNINSTALLER）";
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: root.dark ? #FCA5A5 : #B91C1C;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // 快捷动作按钮组
+                VerticalLayout {
+                    spacing: 6px;
+
+                    Text {
+                        text: "快捷操作";
+                        font-size: 11.5px;
+                        font-weight: 700;
+                        color: root.dark ? #D4D4D8 : #374151;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+
+                        Button {
+                            horizontal-stretch: 1;
+                            text: "打开安装目录";
+                            enabled: !root.busy && root.detail.install-location-exists;
+                            clicked => {
+                                root.open-install-dir(root.detail.app-id);
+                            }
+                        }
+
+                        Button {
+                            horizontal-stretch: 1;
+                            text: "在注册表中定位";
+                            enabled: !root.busy && root.detail.registry-path != "";
+                            clicked => {
+                                root.open-regedit(root.detail.app-id);
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+
+                        Button {
+                            horizontal-stretch: 1;
+                            text: "打开官网";
+                            enabled: root.detail.can-open-homepage;
+                            clicked => {
+                                root.open-homepage(root.detail.app-id);
+                            }
+                        }
+
+                        Button {
+                            horizontal-stretch: 1;
+                            text: "在线搜索";
+                            enabled: root.detail.name != "";
+                            clicked => {
+                                root.search-online(root.detail.app-id);
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+
+                        Button {
+                            horizontal-stretch: 1;
+                            text: "卸载";
+                            primary: true;
+                            enabled: !root.busy && root.detail.can-uninstall;
+                            clicked => {
+                                root.uninstall-requested(root.detail.app-id);
+                            }
+                        }
+
+                        Button {
+                            horizontal-stretch: 1;
+                            text: "扫描残留（预览）";
+                            enabled: !root.busy && root.detail.has-selection;
+                            clicked => {
+                                root.preview-leftovers-requested(root.detail.app-id);
+                            }
+                        }
+                    }
+
+                    // 失效条目清理按钮：仅符合安全条件时可点击；否则禁用并展示 Tooltip 原因
+                    Rectangle {
+                        height: 32px;
+
+                        Button {
+                            width: 100%;
+                            height: 100%;
+                            text: "删除此失效条目";
+                            enabled: !root.busy && root.detail.broken-eligible;
+                            clicked => {
+                                root.remove-broken-requested(root.detail.app-id);
+                            }
+                        }
+
+                        if !root.detail.broken-eligible && root.detail.broken-ineligible-reason != "" : Tooltip {
+                            text: @markdown("\{root.detail.broken-ineligible-reason}");
+                        }
+                    }
+
+                    if !root.detail.broken-eligible && root.detail.broken-ineligible-reason != "" : Text {
+                        text: "不可直接删键：" + root.detail.broken-ineligible-reason;
+                        font-size: 10.5px;
+                        color: root.dark ? #9CA3AF : #6B7280;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // 元数据字段明细
+                VerticalLayout {
+                    spacing: 6px;
+
+                    Text {
+                        text: "完整字段信息";
+                        font-size: 11.5px;
+                        font-weight: 700;
+                        color: root.dark ? #D4D4D8 : #374151;
+                    }
+
+                    DetailFieldRow {
+                        label: "发布者 (Publisher)";
+                        value: root.detail.publisher;
+                        copy-clicked(t) => { root.copy-text(t); }
+                    }
+
+                    DetailFieldRow {
+                        label: "版本 (DisplayVersion)";
+                        value: root.detail.version;
+                        copy-clicked(t) => { root.copy-text(t); }
+                    }
+
+                    DetailFieldRow {
+                        label: "估算体积 (EstimatedSize)";
+                        value: root.detail.size-text;
+                        copy-clicked(t) => { root.copy-text(t); }
+                    }
+
+                    DetailFieldRow {
+                        label: "安装日期 (InstallDate)";
+                        value: root.detail.install-date;
+                        note: root.detail.install-date != ""
+                            ? (root.detail.date-inferred ? "日期来源：由注册表键最后写入时间推断" : "日期来源：注册表 InstallDate 精确记录")
+                            : "";
+                        copy-clicked(t) => { root.copy-text(t); }
+                    }
+
+                    DetailFieldRow {
+                        label: "作用域与架构 (Scope)";
+                        value: root.detail.scope-text;
+                        copy-clicked(t) => { root.copy-text(t); }
+                    }
+
+                    DetailFieldRow {
+                        label: "注册表键名 (KeyName)";
+                        value: root.detail.key-name;
+                        monospace: true;
+                        copy-clicked(t) => { root.copy-text(t); }
+                    }
+
+                    DetailFieldRow {
+                        label: "完整注册表路径 (RegistryPath)";
+                        value: root.detail.registry-path;
+                        monospace: true;
+                        copy-clicked(t) => { root.copy-text(t); }
+                    }
+
+                    DetailFieldRow {
+                        label: "安装目录 (InstallLocation)";
+                        value: root.detail.install-location;
+                        note: root.detail.install-location != "" && !root.detail.install-location-exists
+                            ? "磁盘上未检测到该目录"
+                            : "";
+                        monospace: true;
+                        copy-clicked(t) => { root.copy-text(t); }
+                    }
+
+                    DetailFieldRow {
+                        label: "卸载命令 (UninstallString)";
+                        value: root.detail.uninstall-string;
+                        monospace: true;
+                        copy-clicked(t) => { root.copy-text(t); }
+                    }
+
+                    DetailFieldRow {
+                        label: "静默卸载命令 (QuietUninstallString)";
+                        value: root.detail.quiet-uninstall-string;
+                        monospace: true;
+                        copy-clicked(t) => { root.copy-text(t); }
+                    }
+
+                    DetailFieldRow {
+                        label: "修改/修复命令 (ModifyPath)";
+                        value: root.detail.modify-path;
+                        monospace: true;
+                        copy-clicked(t) => { root.copy-text(t); }
+                    }
+
+                    DetailFieldRow {
+                        label: "安装源 (InstallSource)";
+                        value: root.detail.install-source;
+                        monospace: true;
+                        copy-clicked(t) => { root.copy-text(t); }
+                    }
+
+                    DetailFieldRow {
+                        label: "关于链接 (URLInfoAbout)";
+                        value: root.detail.url-info-about;
+                        monospace: true;
+                        copy-clicked(t) => { root.copy-text(t); }
+                    }
+
+                    DetailFieldRow {
+                        label: "帮助链接 (HelpLink)";
+                        value: root.detail.help-link;
+                        monospace: true;
+                        copy-clicked(t) => { root.copy-text(t); }
+                    }
+
+                    DetailFieldRow {
+                        label: "备注 (Comments)";
+                        value: root.detail.comments;
+                        copy-clicked(t) => { root.copy-text(t); }
+                    }
+                }
+            }
+        }
+    }
+}
