@@ -1,10 +1,10 @@
 import { LineEdit, Button, CheckBox, ListView, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
 import { AppRowUi, AppTable } from "./custom_table.slint";
 import { AppDetailUi, DetailsDrawer } from "./details_drawer.slint";
-import { LeftoverDialog, LeftoverRowUi } from "./leftover_dialog.slint";
+import { CleanupFailedRowUi, LeftoverDialog, LeftoverRowUi } from "./leftover_dialog.slint";
 import { UndoDrawer, UndoItemRowUi, UndoTxRowUi } from "./undo_drawer.slint";
 
-export { AppRowUi, AppDetailUi, LeftoverRowUi, UndoItemRowUi, UndoTxRowUi }
+export { AppRowUi, AppDetailUi, CleanupFailedRowUi, LeftoverRowUi, UndoItemRowUi, UndoTxRowUi }
 
 export struct LockerRowUi {
     pid: int,
@@ -267,18 +267,47 @@ export component AppWindow inherits Window {
     in property <bool> waiting-uninstall: false;
     in property <string> waiting-uninstall-text: "";
 
-    // ---- 残留预览 / 清理确认弹窗 ----
+    // ---- 缺失卸载器引导弹窗（BROKEN_UNINSTALLER） ----
+    in property <bool> broken-uninstaller-visible: false;
+    in property <string> broken-uninstaller-app-name: "";
+    in property <string> broken-uninstaller-command: "";
+    in property <string> broken-uninstaller-install-location: "";
+    in property <string> broken-uninstaller-registry-path: "";
+    in property <string> broken-uninstaller-reason: "";
+    in property <string> broken-uninstaller-warning: "";
+
+    // ---- 卸载似乎未完成确认弹窗 ----
+    in property <bool> incomplete-dialog-visible: false;
+    in property <string> incomplete-dialog-title: "";
+    in property <string> incomplete-dialog-message: "";
+
+    // ---- 残留预览 / 清理确认与结果弹窗 ----
     in-out property <bool> leftover-dialog-visible: false;
     in property <bool> leftover-preview-mode: true;
+    in property <bool> leftover-result-mode: false;
     in property <string> leftover-app-name: "";
     in property <string> leftover-summary-text: "";
     in property <string> leftover-footer-note: "";
+    in property <int> leftover-selected-count: 0;
+    in property <bool> leftover-cleanup-busy: false;
     in-out property <bool> leftover-show-low: false;
+    in-out property <int> leftover-delete-mode-index: 0;
     in property <[LeftoverRowUi]> leftover-high-rows;
     in property <[LeftoverRowUi]> leftover-personal-rows;
     in property <[LeftoverRowUi]> leftover-medium-rows;
     in property <[LeftoverRowUi]> leftover-low-rows;
     in property <[LeftoverRowUi]> leftover-blocked-rows;
+    in property <int> leftover-result-succeeded-count: 0;
+    in property <int> leftover-result-failed-count: 0;
+    in property <string> leftover-result-freed-text: "0 B";
+    in property <string> leftover-result-tx-id: "";
+    in property <string> leftover-result-log-path: "";
+    in property <string> leftover-result-headline: "";
+    in property <[CleanupFailedRowUi]> leftover-result-failed-rows;
+    in property <bool> leftover-result-can-schedule-reboot: false;
+    in property <bool> leftover-result-reboot-busy: false;
+    in property <string> leftover-result-reboot-status: "";
+    in property <bool> leftover-result-can-open-undo: true;
 
     // ---- 撤销中心 / 事务隔离区 ----
     in-out property <bool> undo-drawer-visible: false;
@@ -318,6 +347,17 @@ export component AppWindow inherits Window {
     callback preview-leftovers-requested(int);
     callback leftover-open-location(string);
     callback leftover-close-requested();
+    callback leftover-toggle-item(string, bool);
+    callback leftover-toggle-group(int, bool);
+    callback leftover-delete-mode-changed(int);
+    callback leftover-confirm-cleanup();
+    callback leftover-schedule-reboot();
+    callback leftover-open-undo-center();
+    callback leftover-open-log-location();
+    callback broken-uninstaller-force-scan();
+    callback broken-uninstaller-cancel();
+    callback incomplete-uninstall-continue-scan();
+    callback incomplete-uninstall-skip-scan();
     callback request-remove-broken(int);
     callback confirm-remove-broken();
     callback cancel-remove-broken();
@@ -1079,19 +1119,211 @@ export component AppWindow inherits Window {
         }
     }
 
-    // 残留扫描分组预览 / 确认弹窗
+    // 缺失卸载器（BROKEN_UNINSTALLER）风险引导弹窗
+    if root.broken-uninstaller-visible : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #00000074;
+
+        TouchArea { }
+
+        Rectangle {
+            width: min(620px, root.width - 48px);
+            height: 410px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Palette.border;
+            background: Palette.background;
+            drop-shadow-blur: 18px;
+            drop-shadow-color: #00000044;
+
+            VerticalBox {
+                padding: 18px;
+                spacing: 10px;
+
+                Text {
+                    text: "卸载程序已缺失或无效 — " + root.broken-uninstaller-app-name;
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: Palette.color-scheme == ColorScheme.dark ? #FCA5A5 : #B91C1C;
+                    overflow: elide;
+                }
+
+                Rectangle {
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Palette.border;
+                    background: Palette.color-scheme == ColorScheme.dark ? #FFFFFF08 : #F9FAFB;
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 4px;
+                        Text {
+                            text: "检测结论：" + root.broken-uninstaller-reason;
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: Palette.color-scheme == ColorScheme.dark ? #FCA5A5 : #B91C1C;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: "原卸载命令：" + root.broken-uninstaller-command;
+                            font-size: 11px;
+                            color: Palette.color-scheme == ColorScheme.dark ? #9CA3AF : #6B7280;
+                            wrap: word-wrap;
+                        }
+                        if root.broken-uninstaller-install-location != "" : Text {
+                            text: "安装目录：" + root.broken-uninstaller-install-location;
+                            font-size: 11px;
+                            color: Palette.color-scheme == ColorScheme.dark ? #9CA3AF : #6B7280;
+                            overflow: elide;
+                        }
+                        if root.broken-uninstaller-registry-path != "" : Text {
+                            text: "注册表键：" + root.broken-uninstaller-registry-path;
+                            font-size: 11px;
+                            color: Palette.color-scheme == ColorScheme.dark ? #9CA3AF : #6B7280;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: #F59E0B;
+                    background: Palette.color-scheme == ColorScheme.dark ? #78350F38 : #FFFBEB;
+
+                    HorizontalLayout {
+                        padding: 12px;
+                        Text {
+                            text: root.broken-uninstaller-warning;
+                            font-size: 12px;
+                            color: Palette.color-scheme == ColorScheme.dark ? #FDE68A : #92400E;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                HorizontalBox {
+                    padding: 0;
+                    spacing: 8px;
+                    alignment: end;
+
+                    Button {
+                        text: "强制扫描残留";
+                        clicked => {
+                            root.broken-uninstaller-force-scan();
+                        }
+                    }
+
+                    Button {
+                        text: "取消";
+                        primary: true;
+                        clicked => {
+                            root.broken-uninstaller-cancel();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 卸载似乎未完成确认弹窗（默认不继续扫描）
+    if root.incomplete-dialog-visible : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #00000074;
+
+        TouchArea { }
+
+        Rectangle {
+            width: min(560px, root.width - 48px);
+            height: 250px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Palette.border;
+            background: Palette.background;
+            drop-shadow-blur: 18px;
+            drop-shadow-color: #00000044;
+
+            VerticalBox {
+                padding: 18px;
+                spacing: 12px;
+
+                Text {
+                    text: root.incomplete-dialog-title;
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: Palette.color-scheme == ColorScheme.dark ? #FCD34D : #B45309;
+                    overflow: elide;
+                }
+
+                Text {
+                    vertical-stretch: 1;
+                    text: root.incomplete-dialog-message;
+                    font-size: 12.5px;
+                    color: Palette.foreground;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                }
+
+                HorizontalBox {
+                    padding: 0;
+                    spacing: 8px;
+                    alignment: end;
+
+                    Button {
+                        text: "仍要扫描残留";
+                        clicked => {
+                            root.incomplete-uninstall-continue-scan();
+                        }
+                    }
+
+                    Button {
+                        text: "暂不扫描（默认）";
+                        primary: true;
+                        clicked => {
+                            root.incomplete-uninstall-skip-scan();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 残留扫描分组预览 / 交互确认与清理结果弹窗
     LeftoverDialog {
         visible-modal: root.leftover-dialog-visible;
         preview-mode: root.leftover-preview-mode;
+        result-mode: root.leftover-result-mode;
+        cleanup-busy: root.leftover-cleanup-busy;
         app-name: root.leftover-app-name;
         summary-text: root.leftover-summary-text;
         footer-note: root.leftover-footer-note;
+        selected-count: root.leftover-selected-count;
+        delete-mode-index <=> root.leftover-delete-mode-index;
         show-low-confidence <=> root.leftover-show-low;
         high-rows: root.leftover-high-rows;
         personal-rows: root.leftover-personal-rows;
         medium-rows: root.leftover-medium-rows;
         low-rows: root.leftover-low-rows;
         blocked-rows: root.leftover-blocked-rows;
+        result-succeeded-count: root.leftover-result-succeeded-count;
+        result-failed-count: root.leftover-result-failed-count;
+        result-freed-text: root.leftover-result-freed-text;
+        result-tx-id: root.leftover-result-tx-id;
+        result-log-path: root.leftover-result-log-path;
+        result-headline: root.leftover-result-headline;
+        result-can-schedule-reboot: root.leftover-result-can-schedule-reboot;
+        result-reboot-busy: root.leftover-result-reboot-busy;
+        result-reboot-status: root.leftover-result-reboot-status;
+        result-can-open-undo: root.leftover-result-can-open-undo;
+        result-failed-rows: root.leftover-result-failed-rows;
 
         close-requested => {
             root.leftover-dialog-visible = false;
@@ -1099,6 +1331,27 @@ export component AppWindow inherits Window {
         }
         open-location(loc) => {
             root.leftover-open-location(loc);
+        }
+        toggle-item(id, checked) => {
+            root.leftover-toggle-item(id, checked);
+        }
+        toggle-group(group, checked) => {
+            root.leftover-toggle-group(group, checked);
+        }
+        change-delete-mode(idx) => {
+            root.leftover-delete-mode-changed(idx);
+        }
+        confirm-cleanup => {
+            root.leftover-confirm-cleanup();
+        }
+        schedule-reboot-requested => {
+            root.leftover-schedule-reboot();
+        }
+        open-undo-center-requested => {
+            root.leftover-open-undo-center();
+        }
+        open-log-location-requested => {
+            root.leftover-open-log-location();
         }
     }
 

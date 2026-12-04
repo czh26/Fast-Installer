@@ -10,6 +10,8 @@
 //! - [`leftovers`]：只读残留扫描引擎（文件、快捷方式与注册表）
 //! - [`safety`]：零误删安全引擎（路径规范化、硬黑名单、跨软件前缀树、白名单与双维度分类）
 //! - [`quarantine`]：自管事务隔离区、注册表二进制/文本双备份、异步还原点与撤销中心
+//! - [`logger`]：按日滚动操作日志与 10MB×5 自动轮转
+//! - [`workflow`]：卸载主流程状态机与前后端/CLI 共用编排器
 //! - [`search`]：多音字拼音与 `nucleo` 模糊打分搜索引擎
 //! - [`ipc`]：普通权限主进程与提权 Worker 之间的安全命名管道 IPC
 
@@ -18,6 +20,7 @@ pub mod cache;
 pub mod enrich;
 pub mod ipc;
 pub mod leftovers;
+pub mod logger;
 pub mod model;
 pub mod quarantine;
 pub mod registry;
@@ -26,6 +29,7 @@ pub mod search;
 pub mod sources;
 pub mod uninstall;
 pub mod unlock;
+pub mod workflow;
 
 pub use broken_entry::{
     BrokenEntryError, BrokenEntryRemovalReport, check_broken_entry_eligible, default_backup_dir,
@@ -52,6 +56,11 @@ pub use enrich::{
 pub use leftovers::{
     LeftoverError, MatchTerms, RegistryRootOverride, ScanContext, ScanReport, ShortcutSearchDir,
     match_terms, scan_leftovers,
+};
+pub use logger::{
+    DEFAULT_MAX_LOG_BACKUPS, DEFAULT_MAX_LOG_FILE_BYTES, LOGS_DIR_NAME, LogEntry, LogOutcome,
+    LogStep, LoggerError, OperationLogger, current_log_file_path, current_log_file_path_in,
+    default_log_dir, global_logger, log_operation, log_operation_best_effort,
 };
 pub use model::{
     AppCategory, AppFlags, Confidence, DataNature, Evidence, InstalledApp, LeftoverItem,
@@ -94,4 +103,12 @@ pub use uninstall::{
 pub use unlock::{
     Locker, LockerAppType, ShutdownFailure, ShutdownReport, UnlockError, find_lockers,
     is_critical_system_process, shutdown_lockers,
+};
+pub use workflow::{
+    BrokenUninstallerPrompt, CleanupExecutionResult, FailedCleanupItem, LeftoverSession,
+    RebootScheduleSummary, SelectionStats, UninstallPreflight, UninstallerAssessment,
+    UninstallerStepDisposition, WorkflowError, assess_uninstaller_completion,
+    collect_precheck_paths, current_operation_log_path, execute_checked_cleanup,
+    is_lock_or_access_failure, prepare_uninstall, run_uninstaller_and_assess, scan_and_evaluate,
+    scan_and_evaluate_current, schedule_reboot_deletes_for_tx,
 };
