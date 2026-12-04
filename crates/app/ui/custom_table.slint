@@ -1,0 +1,616 @@
+import { ListView, Palette } from "std-widgets.slint";
+
+// row-status 状态常量约定：
+// 0: 普通条目
+// 1: 最近 7 天新安装
+// 2: 失效条目
+// 3: 无签名
+// 4: 已追踪
+export struct AppRowUi {
+    app-id: int,
+    checked: bool,
+    icon: image,
+    has-icon: bool,
+    name: string,
+    publisher: string,
+    version: string,
+    size-text: string,
+    install-date: string,
+    date-inferred: bool,
+    source-badge: string,
+    row-status: int,
+}
+
+component TableHeaderCell inherits Rectangle {
+    in property <string> title;
+    in property <int> col-index;
+    in property <int> active-sort-column: -1;
+    in property <bool> sort-ascending: true;
+    in property <TextHorizontalAlignment> alignment: TextHorizontalAlignment.left;
+    in property <bool> show-divider: true;
+    callback clicked();
+
+    height: 34px;
+    background: touch.pressed
+        ? (Palette.color-scheme == ColorScheme.dark ? #FFFFFF1A : #00000014)
+        : touch.has-hover
+            ? (Palette.color-scheme == ColorScheme.dark ? #FFFFFF10 : #0000000A)
+            : transparent;
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 4px;
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.title;
+            font-size: 12px;
+            font-weight: 600;
+            color: root.active-sort-column == root.col-index
+                ? Palette.foreground
+                : (Palette.color-scheme == ColorScheme.dark ? #B8B8C2 : #555760);
+            vertical-alignment: center;
+            horizontal-alignment: root.alignment;
+            overflow: elide;
+        }
+
+        if root.active-sort-column == root.col-index : Text {
+            text: root.sort-ascending ? "▲" : "▼";
+            font-size: 10px;
+            color: Palette.accent-background;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.show-divider : Rectangle {
+        x: parent.width - 1px;
+        y: 8px;
+        width: 1px;
+        height: parent.height - 16px;
+        background: Palette.color-scheme == ColorScheme.dark ? #FFFFFF14 : #00000012;
+    }
+}
+
+component AppTableRow inherits Rectangle {
+    in property <AppRowUi> item;
+    in property <bool> selected: false;
+    in property <bool> even: true;
+
+    callback row-clicked();
+    callback row-double-clicked();
+    callback row-right-clicked(length, length);
+    callback checked-toggled(bool);
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    pure function status-bar-color(status: int) -> brush {
+        if (status == 1) { return #10B981; }
+        if (status == 2) { return #EF4444; }
+        if (status == 3) { return #F59E0B; }
+        if (status == 4) { return #3B82F6; }
+        return transparent;
+    }
+
+    pure function status-tint-color(status: int) -> brush {
+        if (status == 1) { return #10B98114; }
+        if (status == 2) { return #EF444416; }
+        if (status == 3) { return #F59E0B14; }
+        if (status == 4) { return #3B82F614; }
+        return transparent;
+    }
+
+    height: 36px;
+    background: root.selected
+        ? (row-touch.has-hover
+            ? (root.dark ? #2563EB48 : #0078D42C)
+            : (root.dark ? #2563EB36 : #0078D420))
+        : row-touch.pressed
+            ? (root.dark ? #FFFFFF18 : #00000014)
+            : row-touch.has-hover
+                ? (root.dark ? #FFFFFF0F : #0000000A)
+                : root.item.row-status != 0
+                    ? root.status-tint-color(root.item.row-status)
+                    : (root.even
+                        ? transparent
+                        : (root.dark ? #FFFFFF05 : #00000004));
+
+    // 左侧状态色条（0 透明、1 新装、2 失效、3 无签名、4 已追踪）
+    Rectangle {
+        x: 2px;
+        y: 5px;
+        width: 3px;
+        height: parent.height - 10px;
+        border-radius: 1.5px;
+        background: root.status-bar-color(root.item.row-status);
+    }
+
+    // 选中行边框高亮
+    if root.selected : Rectangle {
+        border-width: 1px;
+        border-color: root.dark ? #60A5FA88 : #0078D455;
+    }
+
+    // 行底部分割细线
+    Rectangle {
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: root.dark ? #FFFFFF08 : #00000008;
+    }
+
+    row-touch := TouchArea {
+        clicked => {
+            root.row-clicked();
+        }
+        double-clicked => {
+            root.row-double-clicked();
+        }
+        pointer-event(pe) => {
+            if (pe.kind == PointerEventKind.down && pe.button == PointerEventButton.right) {
+                root.row-right-clicked(
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y
+                );
+            }
+        }
+
+        HorizontalLayout {
+            padding-left: 6px;
+            padding-right: 12px;
+            spacing: 0px;
+
+            // 1. 复选框列（独立 TouchArea 防止点击/双击冒泡到行）
+            Rectangle {
+                width: 30px;
+                height: parent.height;
+
+                cb-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.checked-toggled(!root.item.checked);
+                    }
+                }
+
+                Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 16px;
+                    height: 16px;
+                    border-radius: 3px;
+                    border-width: root.item.checked ? 0px : 1.5px;
+                    border-color: cb-touch.has-hover
+                        ? Palette.accent-background
+                        : (root.dark ? #8E8E98 : #8A8A94);
+                    background: root.item.checked
+                        ? Palette.accent-background
+                        : (cb-touch.has-hover
+                            ? (root.dark ? #FFFFFF14 : #0000000A)
+                            : transparent);
+
+                    if root.item.checked : Path {
+                        x: 3px;
+                        y: 3px;
+                        width: 10px;
+                        height: 10px;
+                        viewbox-width: 12;
+                        viewbox-height: 12;
+                        commands: "M 2 6 L 5 9 L 10 3";
+                        stroke: Palette.accent-foreground;
+                        stroke-width: 2px;
+                        stroke-line-cap: round;
+                        stroke-line-join: round;
+                        fill: transparent;
+                    }
+                }
+            }
+
+            // 2. 名称列（col 0）：20px 图标槽 + 名称文本
+            Rectangle {
+                horizontal-stretch: 2;
+                min-width: 125px;
+                clip: true;
+
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 8px;
+                    spacing: 8px;
+
+                    // 20px 图标槽
+                    Rectangle {
+                        width: 20px;
+                        height: 20px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 4px;
+                        background: root.item.has-icon
+                            ? transparent
+                            : (root.dark ? #32343D : #E8EAF0);
+                        border-width: root.item.has-icon ? 0px : 1px;
+                        border-color: root.dark ? #FFFFFF1A : #00000014;
+
+                        if root.item.has-icon : Image {
+                            width: 20px;
+                            height: 20px;
+                            source: root.item.icon;
+                            image-fit: contain;
+                        }
+
+                        // 统一简洁占位徽标
+                        if !root.item.has-icon : Rectangle {
+                            x: 5px;
+                            y: 5px;
+                            width: 10px;
+                            height: 10px;
+                            border-radius: 2px;
+                            border-width: 1.5px;
+                            border-color: root.dark ? #9CA3AF : #6B7280;
+                            background: transparent;
+                        }
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.item.name;
+                        font-size: 13px;
+                        font-weight: root.item.row-status == 1 ? 600 : 400;
+                        color: root.item.row-status == 2
+                            ? (root.dark ? #FCA5A5 : #B91C1C)
+                            : Palette.foreground;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            // 3. 发布者列（col 1）
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 80px;
+                clip: true;
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.item.publisher;
+                        font-size: 12.5px;
+                        color: root.dark ? #C4C4CC : #4B5563;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            // 4. 版本列（col 2）
+            Rectangle {
+                horizontal-stretch: 0.5;
+                min-width: 80px;
+                clip: true;
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.item.version;
+                        font-size: 12px;
+                        color: root.dark ? #A1A1AA : #6B7280;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            // 5. 大小列（col 3）
+            Rectangle {
+                width: 82px;
+                clip: true;
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.item.size-text;
+                        font-size: 12px;
+                        color: root.dark ? #D4D4D8 : #374151;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            // 6. 安装日期列（col 4）：推断日期呈灰色斜体，悬停弹出 Tooltip
+            Rectangle {
+                width: 96px;
+                clip: true;
+
+                if root.item.date-inferred && root.item.install-date != "" : Tooltip {
+                    text: @markdown("由注册表写入时间推断");
+                }
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.item.install-date;
+                        font-size: 12px;
+                        font-italic: root.item.date-inferred;
+                        color: root.item.date-inferred
+                            ? (root.dark ? #8A8A96 : #888C94)
+                            : (root.dark ? #C4C4CC : #4B5563);
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            // 7. 来源列（col 5）：轻量徽标
+            Rectangle {
+                width: 96px;
+                clip: true;
+
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 4px;
+                    alignment: start;
+
+                    if root.item.source-badge != "" : Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        height: 22px;
+                        border-radius: 4px;
+                        background: root.dark ? #FFFFFF10 : #0000000A;
+                        border-width: 1px;
+                        border-color: root.dark ? #FFFFFF18 : #00000014;
+
+                        HorizontalLayout {
+                            padding-left: 6px;
+                            padding-right: 6px;
+
+                            Text {
+                                text: root.item.source-badge;
+                                font-size: 11px;
+                                color: root.dark ? #C4C4CC : #4B5563;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component AppTable inherits Rectangle {
+    in property <[AppRowUi]> rows;
+    in-out property <int> current-row: -1;
+    in-out property <int> sort-column: -1;
+    in-out property <bool> sort-ascending: true;
+
+    callback row-clicked(int);
+    callback row-double-clicked(int);
+    callback row-right-clicked(int, length, length);
+    callback checked-changed(int, bool);
+    callback sort-requested(int, bool);
+
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    function trigger-sort(col: int) {
+        if (root.sort-column == col) {
+            root.sort-ascending = !root.sort-ascending;
+        } else {
+            root.sort-column = col;
+            root.sort-ascending = true;
+        }
+        root.sort-requested(col, root.sort-ascending);
+    }
+
+    function select-row(idx: int) {
+        if (root.rows.length <= 0) {
+            return;
+        }
+        root.current-row = max(0, min(root.rows.length - 1, idx));
+        list-view.ensure-row-visible(root.current-row, ScrollBehavior.instant);
+        root.row-clicked(root.current-row);
+    }
+
+    min-width: 400px;
+    min-height: 200px;
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: root.dark ? #FFFFFF18 : #00000018;
+    background: Palette.background;
+    clip: true;
+    forward-focus: focus-scope;
+
+    VerticalLayout {
+        spacing: 0px;
+
+        // 固定表头
+        Rectangle {
+            height: 34px;
+            vertical-stretch: 0;
+            background: root.dark ? #24252B : #F4F5F7;
+            clip: true;
+
+            HorizontalLayout {
+                x: 0px;
+                width: list-view.visible-width > 0px ? list-view.visible-width : parent.width;
+                padding-left: 6px;
+                padding-right: 12px;
+                spacing: 0px;
+
+                // 复选框列占位
+                Rectangle {
+                    width: 30px;
+                    height: 34px;
+
+                    Rectangle {
+                        x: parent.width - 1px;
+                        y: 8px;
+                        width: 1px;
+                        height: parent.height - 16px;
+                        background: root.dark ? #FFFFFF14 : #00000012;
+                    }
+                }
+
+                TableHeaderCell {
+                    horizontal-stretch: 2;
+                    min-width: 125px;
+                    title: "名称";
+                    col-index: 0;
+                    active-sort-column: root.sort-column;
+                    sort-ascending: root.sort-ascending;
+                    clicked => { root.trigger-sort(0); }
+                }
+
+                TableHeaderCell {
+                    horizontal-stretch: 1;
+                    min-width: 80px;
+                    title: "发布者";
+                    col-index: 1;
+                    active-sort-column: root.sort-column;
+                    sort-ascending: root.sort-ascending;
+                    clicked => { root.trigger-sort(1); }
+                }
+
+                TableHeaderCell {
+                    horizontal-stretch: 0.5;
+                    min-width: 80px;
+                    title: "版本";
+                    col-index: 2;
+                    active-sort-column: root.sort-column;
+                    sort-ascending: root.sort-ascending;
+                    clicked => { root.trigger-sort(2); }
+                }
+
+                TableHeaderCell {
+                    width: 82px;
+                    title: "大小";
+                    col-index: 3;
+                    active-sort-column: root.sort-column;
+                    sort-ascending: root.sort-ascending;
+                    alignment: TextHorizontalAlignment.right;
+                    clicked => { root.trigger-sort(3); }
+                }
+
+                TableHeaderCell {
+                    width: 96px;
+                    title: "安装日期";
+                    col-index: 4;
+                    active-sort-column: root.sort-column;
+                    sort-ascending: root.sort-ascending;
+                    clicked => { root.trigger-sort(4); }
+                }
+
+                TableHeaderCell {
+                    width: 96px;
+                    title: "来源";
+                    col-index: 5;
+                    active-sort-column: root.sort-column;
+                    sort-ascending: root.sort-ascending;
+                    show-divider: false;
+                    clicked => { root.trigger-sort(5); }
+                }
+            }
+
+            // 表头底部分割线
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: root.dark ? #FFFFFF1A : #0000001A;
+            }
+        }
+
+        // 虚拟化行区域
+        Rectangle {
+            vertical-stretch: 1;
+
+            list-view := ListView {
+                width: 100%;
+                height: 100%;
+
+                for row[idx] in root.rows : AppTableRow {
+                    item: row;
+                    selected: idx == root.current-row;
+                    even: mod(idx, 2) == 0;
+
+                    row-clicked => {
+                        focus-scope.focus();
+                        root.current-row = idx;
+                        root.row-clicked(idx);
+                    }
+                    row-double-clicked => {
+                        focus-scope.focus();
+                        root.current-row = idx;
+                        root.row-double-clicked(row.app-id);
+                    }
+                    row-right-clicked(px, py) => {
+                        focus-scope.focus();
+                        root.current-row = idx;
+                        root.row-right-clicked(row.app-id, px, py);
+                    }
+                    checked-toggled(next) => {
+                        root.checked-changed(row.app-id, next);
+                    }
+                }
+            }
+
+            if root.rows.length == 0 : Text {
+                width: 100%;
+                height: 100%;
+                text: "暂无匹配的程序";
+                color: root.dark ? #8A8A96 : #6B7280;
+                font-size: 13px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    focus-scope := FocusScope {
+        x: 0px;
+        width: 0px;
+
+        key-pressed(event) => {
+            if (root.rows.length <= 0) {
+                return reject;
+            }
+            if (event.text == Key.UpArrow) {
+                root.select-row(root.current-row < 0 ? 0 : root.current-row - 1);
+                return accept;
+            } else if (event.text == Key.DownArrow) {
+                root.select-row(root.current-row < 0 ? 0 : root.current-row + 1);
+                return accept;
+            } else if (event.text == Key.Home) {
+                root.select-row(0);
+                return accept;
+            } else if (event.text == Key.End) {
+                root.select-row(root.rows.length - 1);
+                return accept;
+            } else if (event.text == Key.Space && root.current-row >= 0 && root.current-row < root.rows.length) {
+                root.checked-changed(root.rows[root.current-row].app-id, !root.rows[root.current-row].checked);
+                return accept;
+            }
+            reject
+        }
+    }
+}

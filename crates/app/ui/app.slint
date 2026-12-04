@@ -1,4 +1,7 @@
-import { StandardTableView, LineEdit, Button, VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { LineEdit, Button, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
+import { AppRowUi, AppTable } from "./custom_table.slint";
+
+export { AppRowUi }
 
 export component AppWindow inherits Window {
     title: "Fast Uninstaller";
@@ -8,25 +11,48 @@ export component AppWindow inherits Window {
     min-height: 400px;
 
     // ---- Rust -> UI ----
-    in property <[[StandardListViewItem]]> rows;
+    in property <[AppRowUi]> rows;
     in property <string> status-text: "正在读取已安装程序…";
     in property <bool> busy: true;
+    in property <int> checked-count: 0;
     in-out property <int> current-row: -1;
+    in-out property <int> current-sort-column: -1;
+    in-out property <bool> current-sort-ascending: true;
 
     // ---- UI -> Rust ----
     callback search-changed(string);
     callback sort-column(int, bool);
     callback uninstall-clicked(int);
     callback refresh-clicked();
+    callback row-checked-changed(int, bool);
+    callback row-double-clicked(int);
+    callback row-right-clicked(int, length, length);
 
     VerticalBox {
         HorizontalBox {
             padding: 0;
+            spacing: 8px;
+
             LineEdit {
+                horizontal-stretch: 1;
                 placeholder-text: "搜索 名称 / 发布者 …";
                 edited(text) => {
                     root.search-changed(text);
                 }
+            }
+
+            Text {
+                text: "已勾选 " + root.checked-count + " 项";
+                vertical-alignment: center;
+                font-size: 12.5px;
+                color: root.checked-count > 0
+                    ? Palette.accent-background
+                    : (Palette.color-scheme == ColorScheme.dark ? #9CA3AF : #6B7280);
+            }
+
+            Button {
+                text: "批量卸载";
+                enabled: false;
             }
 
             Button {
@@ -47,24 +73,25 @@ export component AppWindow inherits Window {
             }
         }
 
-        // StandardTableView 内部是虚拟化列表：只渲染可见行，上千条也不卡
-        StandardTableView {
+        // 基于 ListView 的虚拟化自定义表格：只渲染可见行，支持复选框、图标槽、行状态与右键回调
+        AppTable {
             vertical-stretch: 1;
-            columns: [
-                { title: "名称", width: 380px },
-                { title: "发布者", width: 220px },
-                { title: "版本", width: 140px },
-                { title: "大小", width: 90px },
-                { title: "安装日期", width: 100px },
-                { title: "来源", width: 110px },
-            ];
             rows: root.rows;
             current-row <=> root.current-row;
-            sort-ascending(index) => {
-                root.sort-column(index, true);
+            sort-column <=> root.current-sort-column;
+            sort-ascending <=> root.current-sort-ascending;
+
+            sort-requested(col, asc) => {
+                root.sort-column(col, asc);
             }
-            sort-descending(index) => {
-                root.sort-column(index, false);
+            checked-changed(app-id, checked) => {
+                root.row-checked-changed(app-id, checked);
+            }
+            row-double-clicked(app-id) => {
+                root.row-double-clicked(app-id);
+            }
+            row-right-clicked(app-id, px, py) => {
+                root.row-right-clicked(app-id, px, py);
             }
         }
 
