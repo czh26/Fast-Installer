@@ -10,8 +10,8 @@ pub mod protocol;
 
 pub use client::ElevatedClient;
 pub use protocol::{
-    MAX_FRAME_SIZE, PROTOCOL_VERSION, RegistryHive, RegistryView, Request, RequestEnvelope,
-    Response, ResponseEnvelope, UserContext,
+    IpcFileOpMode, IpcRegKeyEntry, IpcRegValue, MAX_FRAME_SIZE, PROTOCOL_VERSION, RegistryHive,
+    RegistryView, Request, RequestEnvelope, Response, ResponseEnvelope, UserContext,
 };
 
 use thiserror::Error;
@@ -170,7 +170,10 @@ pub fn enable_worker_privileges() -> Vec<(&'static str, Result<(), IpcError>)> {
         .collect()
 }
 
-fn enable_single_privilege(label: &'static str, priv_name: PCWSTR) -> Result<(), IpcError> {
+pub(crate) fn enable_single_privilege(
+    label: &'static str,
+    priv_name: PCWSTR,
+) -> Result<(), IpcError> {
     let mut raw_token = HANDLE::default();
     // SAFETY: `GetCurrentProcess()` 返回伪句柄，`raw_token` 立即交由 `OwnedHandle` 接管关闭。
     unsafe {
@@ -348,7 +351,7 @@ pub fn execute_delete_registry_key(
     }
 }
 
-fn check_registry_key_exists(
+pub(crate) fn check_registry_key_exists(
     user_ctx: &UserContext,
     hive: RegistryHive,
     view: RegistryView,
@@ -365,7 +368,7 @@ fn check_registry_key_exists(
     }
 }
 
-fn open_registry_key(
+pub(crate) fn open_registry_key(
     user_ctx: &UserContext,
     hive: RegistryHive,
     view: RegistryView,
@@ -394,7 +397,7 @@ fn open_registry_key(
     opts.open(resolved_path)
 }
 
-fn validate_and_normalize_reg_path(hive: RegistryHive, raw: &str) -> Result<String, IpcError> {
+fn parse_clean_reg_segments(raw: &str) -> Result<Vec<&str>, IpcError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(IpcError::InvalidArgument("注册表路径不能为空".to_owned()));
@@ -407,7 +410,7 @@ fn validate_and_normalize_reg_path(hive: RegistryHive, raw: &str) -> Result<Stri
 
     let stripped = trimmed.trim_matches('\\');
     if stripped.is_empty() {
-        return Err(IpcError::ProtectedTarget("禁止删除注册表根键".to_owned()));
+        return Err(IpcError::ProtectedTarget("禁止操作注册表根键".to_owned()));
     }
 
     let segments: Vec<&str> = stripped.split('\\').collect();
@@ -441,16 +444,50 @@ fn validate_and_normalize_reg_path(hive: RegistryHive, raw: &str) -> Result<Stri
 
     if segments.len() < 2 {
         return Err(IpcError::ProtectedTarget(format!(
-            "禁止删除一级受保护注册表键：{stripped}"
+            "禁止操作一级受保护注册表键：{stripped}"
         )));
     }
 
+    Ok(segments)
+}
+
+pub(crate) fn validate_and_normalize_reg_path(
+    hive: RegistryHive,
+    raw: &str,
+) -> Result<String, IpcError> {
+    let segments = parse_clean_reg_segments(raw)?;
     let norm = segments.join("\\");
     let lower = norm.to_ascii_lowercase();
 
     if is_protected_registry_path(hive, &lower) {
         return Err(IpcError::ProtectedTarget(format!(
             "禁止删除受保护系统注册表键：{norm}"
+        )));
+    }
+
+    Ok(norm)
+}
+
+pub(crate) fn validate_and_normalize_reg_value_parent(
+    hive: RegistryHive,
+    raw: &str,
+) -> Result<String, IpcError> {
+    let segments = parse_clean_reg_segments(raw)?;
+    let norm = segments.join("\\");
+    let lower = norm.to_ascii_lowercase();
+
+    // 允许操作 Run / RunOnce 等受保护容器键内的单个值，但仍拒绝系统关键或底层内核分支。
+    let allowed_value_container = matches!(
+        lower.as_str(),
+        "software\\microsoft\\windows\\currentversion\\run"
+            | "software\\microsoft\\windows\\currentversion\\runonce"
+            | "software\\wow6432node\\microsoft\\windows\\currentversion\\run"
+            | "software\\wow6432node\\microsoft\\windows\\currentversion\\runonce"
+    );
+
+    if !allowed_value_container && is_protected_registry_path(hive, &lower) {
+        return Err(IpcError::ProtectedTarget(format!(
+            "禁止修改受保护系统注册表键下的值：{norm}"
         )));
     }
 

@@ -105,6 +105,39 @@ pub struct RequestEnvelope {
     pub payload: Request,
 }
 
+/// 隔离区提权注册表写入所需的单个值记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcRegValue {
+    /// 值名称（空字符串表示 `(Default)` 默认值）。
+    pub name: String,
+    /// 原始 Win32 注册表类型码（`REG_SZ = 1`、`REG_EXPAND_SZ = 2`、`REG_BINARY = 3`、`REG_DWORD = 4`、`REG_MULTI_SZ = 7`、`REG_QWORD = 11` 等）。
+    pub reg_type: u32,
+    /// 原始字节数据。
+    pub raw_bytes: Vec<u8>,
+}
+
+/// 隔离区提权注册表还原所需的单键及下属值列表。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcRegKeyEntry {
+    /// 相对于目标还原根键的子键路径（根键本身为空字符串 `""`）。
+    pub subkey_rel: String,
+    /// 该键下的全部值列表。
+    pub values: Vec<IpcRegValue>,
+}
+
+/// 提权文件/目录隔离与删除模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IpcFileOpMode {
+    /// 移动或跨卷复制校验后移入隔离区目标路径。
+    MoveToQuarantine,
+    /// 从隔离区还原到原路径（`overwrite = true` 时允许覆盖已存在目标）。
+    RestoreFromQuarantine { overwrite: bool },
+    /// 永久删除文件或目录树。
+    PermanentDelete,
+    /// 覆写后粉碎删除。
+    Shred,
+}
+
 /// 主进程发往提权 Worker（或握手阶段反向发送）的请求负载。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
@@ -126,6 +159,49 @@ pub enum Request {
         working_dir: Option<String>,
         timeout_ms: Option<u64>,
         wait_msi_mutex: bool,
+    },
+    /// 启用 `SeBackupPrivilege` 后调用 `RegSaveKeyExW` 导出注册表二进制 `.hiv` 备份
+    QuarantineBackupRegHive {
+        hive: RegistryHive,
+        view: RegistryView,
+        path: String,
+        output_hive_path: String,
+        dry_run: bool,
+    },
+    /// 启用 `SeRestorePrivilege` 后调用 `RegRestoreKeyW` 从 `.hiv` 还原注册表键
+    QuarantineRestoreRegHive {
+        hive: RegistryHive,
+        view: RegistryView,
+        path: String,
+        input_hive_path: String,
+        force_overwrite: bool,
+        dry_run: bool,
+    },
+    /// 提权删除单个注册表值（不删除所属键）
+    PrivilegedRegDeleteValue {
+        hive: RegistryHive,
+        view: RegistryView,
+        key_path: String,
+        value_name: String,
+        dry_run: bool,
+    },
+    /// 提权写回注册表键树或单个值（支持可选先清空已重建的目标键树）
+    PrivilegedRegWrite {
+        hive: RegistryHive,
+        view: RegistryView,
+        key_path: String,
+        entries: Vec<IpcRegKeyEntry>,
+        clear_existing_tree: bool,
+        dry_run: bool,
+    },
+    /// 调用 `MoveFileExW(..., MOVEFILE_DELAY_UNTIL_REBOOT)` 标记重启后删除
+    ScheduleDeleteOnReboot { path: String, dry_run: bool },
+    /// 提权执行文件/目录隔离、还原、永久删除或粉碎
+    QuarantineMoveOrDelete {
+        source_path: String,
+        dest_path: Option<String>,
+        mode: IpcFileOpMode,
+        dry_run: bool,
     },
     /// 通知 Worker 优雅退出
     Shutdown,
@@ -165,6 +241,47 @@ pub enum Response {
         timed_out: bool,
         cancelled: bool,
         note: String,
+    },
+    /// 对 [`Request::QuarantineBackupRegHive`] 的执行结果
+    QuarantineBackupRegHiveResult {
+        saved: bool,
+        dry_run: bool,
+        message: String,
+    },
+    /// 对 [`Request::QuarantineRestoreRegHive`] 的执行结果
+    QuarantineRestoreRegHiveResult {
+        restored: bool,
+        dry_run: bool,
+        message: String,
+    },
+    /// 对 [`Request::PrivilegedRegDeleteValue`] 的执行结果
+    PrivilegedRegDeleteValueResult {
+        deleted: bool,
+        dry_run: bool,
+        message: String,
+    },
+    /// 对 [`Request::PrivilegedRegWrite`] 的执行结果
+    PrivilegedRegWriteResult {
+        keys_written: u64,
+        values_written: u64,
+        dry_run: bool,
+        message: String,
+    },
+    /// 对 [`Request::ScheduleDeleteOnReboot`] 的执行结果
+    ScheduleDeleteOnRebootResult {
+        scheduled: bool,
+        dry_run: bool,
+        message: String,
+    },
+    /// 对 [`Request::QuarantineMoveOrDelete`] 的执行结果
+    QuarantineMoveOrDeleteResult {
+        succeeded: bool,
+        bytes_affected: u64,
+        used_cross_volume_copy: bool,
+        sharing_violation: bool,
+        access_denied: bool,
+        dry_run: bool,
+        message: String,
     },
     /// 通用确认响应（用于 `Handshake`、`Shutdown` 等）
     Ack,
@@ -364,6 +481,53 @@ mod tests {
                 timeout_ms: Some(30_000),
                 wait_msi_mutex: true,
             },
+            Request::QuarantineBackupRegHive {
+                hive: RegistryHive::Hklm,
+                view: RegistryView::Native64,
+                path: r"SOFTWARE\Example\SubKey".to_owned(),
+                output_hive_path: r"C:\Temp\backup.hiv".to_owned(),
+                dry_run: true,
+            },
+            Request::QuarantineRestoreRegHive {
+                hive: RegistryHive::Hklm,
+                view: RegistryView::Native64,
+                path: r"SOFTWARE\Example\SubKey".to_owned(),
+                input_hive_path: r"C:\Temp\backup.hiv".to_owned(),
+                force_overwrite: true,
+                dry_run: true,
+            },
+            Request::PrivilegedRegDeleteValue {
+                hive: RegistryHive::Hklm,
+                view: RegistryView::Native64,
+                key_path: r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run".to_owned(),
+                value_name: "DemoApp".to_owned(),
+                dry_run: true,
+            },
+            Request::PrivilegedRegWrite {
+                hive: RegistryHive::Hkcu,
+                view: RegistryView::Default,
+                key_path: r"Software\FastUninstallerTest\Demo".to_owned(),
+                entries: vec![IpcRegKeyEntry {
+                    subkey_rel: String::new(),
+                    values: vec![IpcRegValue {
+                        name: "Test".to_owned(),
+                        reg_type: 1,
+                        raw_bytes: vec![b'a', 0, 0, 0],
+                    }],
+                }],
+                clear_existing_tree: true,
+                dry_run: true,
+            },
+            Request::ScheduleDeleteOnReboot {
+                path: r"C:\Temp\locked.dll".to_owned(),
+                dry_run: true,
+            },
+            Request::QuarantineMoveOrDelete {
+                source_path: r"C:\Temp\src".to_owned(),
+                dest_path: Some(r"C:\Temp\dst".to_owned()),
+                mode: IpcFileOpMode::MoveToQuarantine,
+                dry_run: true,
+            },
             Request::Shutdown,
         ];
 
@@ -410,6 +574,41 @@ mod tests {
                 timed_out: false,
                 cancelled: false,
                 note: "正常退出".to_owned(),
+            },
+            Response::QuarantineBackupRegHiveResult {
+                saved: true,
+                dry_run: false,
+                message: "已导出二进制 Hive".to_owned(),
+            },
+            Response::QuarantineRestoreRegHiveResult {
+                restored: true,
+                dry_run: false,
+                message: "已恢复注册表 Hive".to_owned(),
+            },
+            Response::PrivilegedRegDeleteValueResult {
+                deleted: true,
+                dry_run: false,
+                message: "已删除注册表值".to_owned(),
+            },
+            Response::PrivilegedRegWriteResult {
+                keys_written: 2,
+                values_written: 6,
+                dry_run: false,
+                message: "已还原注册表键值".to_owned(),
+            },
+            Response::ScheduleDeleteOnRebootResult {
+                scheduled: true,
+                dry_run: true,
+                message: "演练：将标记重启后删除".to_owned(),
+            },
+            Response::QuarantineMoveOrDeleteResult {
+                succeeded: true,
+                bytes_affected: 4096,
+                used_cross_volume_copy: false,
+                sharing_violation: false,
+                access_denied: false,
+                dry_run: false,
+                message: "已移动至隔离区".to_owned(),
             },
             Response::Ack,
             Response::Error {
