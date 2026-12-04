@@ -185,16 +185,13 @@ impl DevicePathMapper {
         }
 
         // 处理 `\SystemRoot\...`
-        if stripped.len() >= 12 && stripped[..12].eq_ignore_ascii_case(r"\SystemRoot\") {
-            return Some(format!(r"{}\{}", windows_root_dir_lower(), &stripped[12..]));
+        if let Some(rest) = strip_prefix_ignore_ascii_case(&stripped, r"\SystemRoot\") {
+            return Some(format!(r"{}\{rest}", windows_root_dir_lower()));
         }
 
         // 匹配 `QueryDosDeviceW` 映射表（严格边界检查）
         for (dev_prefix, dos_prefix) in &self.mappings {
-            if stripped.len() >= dev_prefix.len()
-                && stripped[..dev_prefix.len()].eq_ignore_ascii_case(dev_prefix)
-            {
-                let rest = &stripped[dev_prefix.len()..];
+            if let Some(rest) = strip_prefix_ignore_ascii_case(&stripped, dev_prefix) {
                 if rest.is_empty() {
                     return Some(format!(r"{dos_prefix}\"));
                 }
@@ -205,8 +202,10 @@ impl DevicePathMapper {
         }
 
         // 处理 UNC 映射 `\Device\Mup\server\share\...`
-        if stripped.len() > 12 && stripped[..12].eq_ignore_ascii_case(r"\Device\Mup\") {
-            return Some(format!(r"\\{}", &stripped[12..]));
+        if let Some(rest) = strip_prefix_ignore_ascii_case(&stripped, r"\Device\Mup\")
+            && !rest.is_empty()
+        {
+            return Some(format!(r"\\{rest}"));
         }
 
         // 处理 `\Device\LanmanRedirector\;<drive>:<session>\server\share\...`
@@ -584,8 +583,9 @@ fn is_dos_or_unc_path(s: &str) -> bool {
 }
 
 fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        s.get(prefix.len()..)
     } else {
         None
     }
@@ -909,5 +909,36 @@ mod tests {
         if let Some(mut child) = map_child.0.take() {
             let _ = child.wait();
         }
+    }
+
+    #[test]
+    fn to_dos_path_and_prefix_strip_never_panic_on_non_ascii_utf8_boundaries() {
+        let mapper = DevicePathMapper::from_pairs(vec![(
+            r"\Device\HarddiskVolume3".to_owned(),
+            "C:".to_owned(),
+        )]);
+
+        // 多字节中文字符跨越字节索引 12（原 `\SystemRoot\` / `\Device\Mup\` 切片边界）以及 dev_prefix 长度
+        assert_eq!(
+            strip_prefix_ignore_ascii_case(r"\爱爱爱爱爱\test.dll", r"\SystemRoot\"),
+            None
+        );
+        assert_eq!(mapper.to_dos_path(r"\爱爱爱爱爱\test.dll"), None);
+        assert_eq!(
+            mapper.to_dos_path(r"\Device\HarddiskVolume爱中文\a.dll"),
+            None
+        );
+        assert_eq!(
+            mapper
+                .to_dos_path(r"\Device\HarddiskVolume3\爱中文\a.dll")
+                .as_deref(),
+            Some(r"C:\爱中文\a.dll")
+        );
+        assert_eq!(
+            mapper
+                .to_dos_path(r"\Device\Mup\爱奇艺\共享\a.dll")
+                .as_deref(),
+            Some(r"\\爱奇艺\共享\a.dll")
+        );
     }
 }
