@@ -362,3 +362,21 @@ uninstall/
 | **P1：核心卸载闭环与零误删安全引擎** | 删得彻底、等得准确、100% 可后悔 | 1. 落地 `asInvoker` 主进程 + 按需提权 `--elevated-worker` 安全命名管道 IPC<br>2. 实现 `JobObject` 卸载器进程树归零等待 + Restart Manager 卸载前占用进程预检<br>3. 热点目录 + 注册表残留扫描引擎<br>4. 跨软件路径前缀树（Trie）独占校验 +「程序残留 vs 个人数据/存档」分离展示 + 保护白名单<br>5. 自管「事务隔离区（Quarantine）」文件移动 + `RegSaveKeyExW`/`.reg` 双备份 + 撤销中心原子一键回滚 | NSIS/Inno 卸载器不再提前抢跑扫残留；共享母目录（如 `D:\Tools`）测试绝不误勾整目录；卸载清理后可在撤销中心 100% 恢复文件与注册表 |
 | **P2：深度系统清理与批量自动化** | 专治流氓复活与装机批量卸载 | 1. 安装包指纹识别 + 批量串行静默卸载队列（含 NSIS `_?=`、`Global\_MSIExecute` 锁等待、未知卸载器串行交互）<br>2. Windows 服务、计划任务、防火墙规则、`PATH`（保持 `REG_EXPAND_SZ` 原样写回）清理<br>3. 「按任意文件夹 / `.exe` 强制清理」+ Explorer 拖放快捷方式定位软件<br>4. 接入 UWP/MSIX（`PackageManager`）、Scoop、Winget 实体归并去重 + 数字签名与最近使用时间列<br>5. CLI 命令行模式（`fu list/remove`）+ CSV / JSON / 带图标 HTML 报告导出 + `portable.flag` 便携模式 | 批量勾选多种安装包软件依次排队卸载并统一扫尾；清理 `PATH` 后不破坏 `%SystemRoot%` 等系统变量 |
 | **P3：独立工具套件与高阶护航** | 对标顶级商业软件的杀手锏套件 | 1. **Install & Trace（安装追踪）**：轻量快照 + NTFS USN 增量游标 + 进程树归因（覆盖 MSI 服务代写）<br>2. **右键「解除文件占用」独立极速小窗**：静态菜单 + 多选管道合并 + 三通道探测（RM + 三级过滤句柄 + DLL/内存映射）+ 系统核心进程禁强关防 BSOD<br>3. 启动项管理与托盘实时自启动拦截监控 + 右键菜单管理<br>4. 按需 Tier 2 NTFS MFT 全盘极速引擎 + 悬浮准星「猎人模式」+ Win11 `IExplorerCommand` 一级右键菜单扩展 | 追踪 MSI 与 exe 安装包零遗漏记录新增文件；解锁器遇到同步命名管道句柄 0 卡死，遇到系统关键进程句柄锁定禁碰防蓝屏 |
+
+---
+
+## 十一、实现变更记录
+
+以下记录 P0–P3 实际工程落地与 `99-B`/`99-C` 审计加固阶段相对于初版规划的具体技术调整：
+
+1. **Windows 依赖版本锁定与兼容边界**：工作区 `crates/core` 与 `crates/app` 显式统一锁定 `windows = "0.101.0"` 与 `windows-registry = "0.101.0"`（`0.62.2` 仅由 `slint` 内部传递引入）；`crates/core` 的 Windows 11 Sparse Package 注册模块封装 `PackageManager` + `AddPackageOptions::SetExternalLocationUri` WinRT 调用。
+2. **UI 框架版本与无阻塞事件循环**：采用 `slint = "1.19.1"`（配合自定义 `ListView` 虚拟化表格、拖放 `SetWindowSubclass + WM_DROPFILES` 桥接）；针对图标、`WinVerifyTrust`、WinRT 注册表查询、残留扫描与设置切换（Win11 菜单同步、托盘守护进程启停、失效条目预检、档案刷新），全部沉降到工作线程通过 `Weak::upgrade_in_event_loop` 回填，非测试代码零 `weak.unwrap()`。
+3. **Win11 外壳扩展 DLL 隔离配置**：根目录 `Cargo.toml` 独立定义了 `[profile.release-shell]`（继承 `release` 并强制 `panic = "unwind"`），结合 `crates/shell` 全部 COM/`DllGetClassObject` 入口的 `catch_unwind -> E_FAIL` 边界防火墙，满足永不拖垮 `explorer.exe` 宿主的要求；缺失受信任签名稀疏包时自动平滑回退到免管理员 HKCU 经典静态右键菜单。
+4. **安全引擎类型封闭与高危告警解耦（`99-C` 审计加固）**：
+   - `Verdict` 增加私有 `_seal: VerdictSeal` 密封字段，并将 `SafetyApproved::try_from_verdict` 收窄为 `pub(crate)`；外部调用者必须通过 `evaluate_and_approve` 或 `approve_user_selected_unlock_target` 获取已审批凭据，附带 `compile_fail` 文档测试固化编译期约束。
+   - 新增 `Verdict.danger_warning: bool`，将驱动服务（BSOD 风险）的红字高危告警与普通风险提示（`evidence_full`）彻底解耦，避免在 `LeftoverDialog` / `BatchQueueDialog` / `ForceCleanDialog` 界面中被一般条目稀释。
+5. **隔离区/Worker 边界与重解析点二次防线**：
+   - Worker IPC 为 `ContextMenuSetLegacyDisable` 透传 `RegistryView`，并与 `worker_exec_startup_set_approved` 共同强制校验 `RegistryHive::Hkcu` 请求的用户 SID（`validate_sid_str`）。
+   - `crates/core/src/quarantine/tx.rs` 在元数据采集、跨卷复制与覆写粉碎链路打开句柄时均启用 `FILE_FLAG_OPEN_REPARSE_POINT` 并调用 `GetFileInformationByHandle` 二次核验 `FILE_ATTRIBUTE_REPARSE_POINT`，封堵并发符号链接/联接置换（TOCTOU）。
+6. **便携配置模型分层**：将按需 MFT 全盘索引与便携扫描目录设置独立为 `MftPortableSettings`，与 `AppSettings` 的基础主题/语言/保留策略分离保存，支持实时切换与独立持久化。
+

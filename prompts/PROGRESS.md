@@ -26,8 +26,11 @@
 | P3 | P3-4A Tier 2 MFT 全盘索引 | `task/p3-4a` | `2d7a258` | 已合并 (`f6ddee5`) | 通过 (291 测,1 忽略) | 百万级紧凑 MFT 索引(61.99 MB，单测检索26~34ms/并发76ms)+USN增量+便携扫描(`pelite`)+IPC与设置/残留UI接入 |
 | P3 | P3-4B 猎人模式 | `task/w7-p3-4b` | `25da463` | 已合并 (`b0d5598`+`f8e693e`) | 通过 (300 测,1 忽略) | Win32置顶透明准星高亮覆层+窗口进程穿透+托盘区提示+自身/`explorer`/系统关键进程拦截+工具栏与 `HunterDialog` 接入 |
 | P3 | P3-4C Win11 一级右键菜单（crates/shell） | `task/w7-p3-4c` | `1688064` | 已合并 (`eece3c4`) | 通过 (304 测,1 忽略) | `[profile.release-shell]`(`panic="unwind"`)+全COM入口`catch_unwind`→`E_FAIL`+Sparse Package+HKCU自动回退+设置开关 (`uninstaller_shell.dll` 181,760 B) |
-| 验收 | 99-B/99-E 独立审查与 99-F 文档同步 | — | — | 待开始 | — | — |
+| 验收 | 99-B/99-E 独立审查、99-C 修复与 99-F 文档同步 | `main` | `6e3dccb` | 已合并 (`main`) | 通过 (310 测,1 忽略) | 完成静态安全/FFI/一致性独立审查与 `99-C` 加固：`Verdict` 私有封印与 `pub(crate)` 审批边界、`danger_warning` 红字解耦、`Hkcu` Worker SID 与 `RegistryView` 校验、`FILE_FLAG_OPEN_REPARSE_POINT` 句柄二次核验、UI 线程阻塞沉降与非测试零 `.unwrap()`/`.expect()`、`// SAFETY:` 全覆盖；全工作区 `fmt`/`clippy -D warnings`/`310` 测试（含 `3` 项 `compile_fail` 文档测试）全通过；产物 `uninstaller.exe` (`22,964,736 B`, fat-LTO) + `uninstaller_shell.dll` (`181,760 B`)；只读 CLI 冒烟（`--help`/`list`/`search`/`info`/`remove --dry-run --yes`/`export csv,json,html`）全部退出码 `0` |
 
 ## 待确认与手动验证清单
 
-- （将在各阶段完成后汇总）
+1. **真实 UAC 提权交互流程**：在普通非管理员桌面会话中执行涉及 HKLM 系统服务或受保护目录的清理操作，确认系统弹出的 UAC 提权对话框点击「是」与取消「否」后，主进程与 `--elevated-worker` 的连接/错误降级提示符合预期。
+2. **Windows 11 资源管理器原生一级右键菜单视觉展示**：在本机信任自签名/发布证书并将 `FastUninstaller.ShellExtension.msix` 与 `uninstaller_shell.dll` 完成注册后，在 Explorer 中单选与多选文件右键确认「Fast Uninstaller」一级级联菜单图标、中文标题及唤起 `unlock` / `--locate` 流程（当前自动化门禁仅验证 COM 工厂/菜单枚举与 HKCU 回退路径）。
+3. **Windows 11 任务管理器「启动」页真实状态比对**：在图形界面「启动项管理」页签中启用/禁用任意非关键第三方 HKCU `StartupApproved` 项，并在系统「任务管理器 → 启动应用」中确认状态即时一致。
+4. **GUI 主流程与交互工具链真机点选走查**：启动 Release 版 `uninstaller.exe` 检查列表/图标加载速度、真实第三方测试软件的完整卸载+Install & Trace 监控+「猎人模式」准星高亮选窗及交互式隔离区整单/逐项还原效果；如需运行需管理员权限的系统对象集成测试，可在提权终端手动执行：`cargo test -p uninstaller-core --test p2_2_system_leftovers_test -- --ignored --nocapture`。
