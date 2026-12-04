@@ -1,0 +1,1911 @@
+//! 残留扫描引擎（只读 dry-run，不执行任何删除或修改）。
+//!
+//! 给定一个 [`InstalledApp`] 与扫描上下文 [`ScanContext`]，本模块并行扫描：
+//! - [`files`]：热点目录（`AppData`、`ProgramData`、`Program Files`、`Common Files`、`Temp` 等）及 `InstallLocation`
+//! - [`shortcuts`]：桌面、开始菜单 `Programs`、快速启动栏与任务栏固定项中的 `.lnk` / `.url`
+//! - [`registry`]：`HKCU` / `HKLM`（64 与 32 位视图）下的软件键、自有 `Uninstall` 键、`App Paths`、`Run` / `RunOnce`
+//!
+//! 输出的 [`LeftoverItem`] 默认将 `confidence` 与 `data_nature` 设为 `Unknown`，
+//! 留待后续安全引擎（P1-4）做路径前缀树排他校验与个人数据分级。
+
+pub mod files;
+pub mod registry;
+pub mod shortcuts;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use thiserror::Error;
+use windows::Win32::Foundation::{HANDLE, MAX_PATH};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::Storage::FileSystem::GetFullPathNameW;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::UI::Shell::{
+    FOLDERID_CommonPrograms, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
+    FOLDERID_ProgramFilesCommon, FOLDERID_ProgramFilesCommonX64, FOLDERID_ProgramFilesCommonX86,
+    FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86, FOLDERID_Programs, FOLDERID_PublicDesktop,
+    KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+};
+use windows::core::{GUID, HSTRING, PWSTR};
+
+use crate::ipc::protocol::{RegistryHive, RegistryView, UserContext};
+use crate::model::{
+    Confidence, DataNature, Evidence, InstalledApp, LeftoverItem, LeftoverKind, LeftoverLocation,
+};
+use crate::uninstall::{expand_env, split_command};
+
+/// 通用停用词表（全小写）：不得作为独立匹配词，也不得作为仅凭名称命中的目录/键名。
+pub const COMMON_STOPWORDS: &[&str] = &[
+    "microsoft",
+    "windows",
+    "win32",
+    "win64",
+    "wow6432node",
+    "common",
+    "common files",
+    "update",
+    "updater",
+    "updates",
+    "setup",
+    "install",
+    "installer",
+    "uninstall",
+    "uninstaller",
+    "program",
+    "programs",
+    "program files",
+    "program data",
+    "programdata",
+    "appdata",
+    "local",
+    "locallow",
+    "roaming",
+    "temp",
+    "tmp",
+    "data",
+    "software",
+    "application",
+    "applications",
+    "app",
+    "apps",
+    "tool",
+    "tools",
+    "file",
+    "files",
+    "client",
+    "server",
+    "service",
+    "services",
+    "system",
+    "systems",
+    "user",
+    "users",
+    "public",
+    "default",
+    "desktop",
+    "documents",
+    "downloads",
+    "start menu",
+    "startup",
+    "bin",
+    "lib",
+    "libs",
+    "src",
+    "cache",
+    "caches",
+    "log",
+    "logs",
+    "config",
+    "configs",
+    "settings",
+    "backup",
+    "backups",
+    "runtime",
+    "redistributable",
+    "redist",
+    "package",
+    "packages",
+    "package cache",
+    "driver",
+    "drivers",
+    "shared",
+    "helper",
+    "core",
+    "base",
+    "main",
+    "current",
+    "version",
+    "release",
+    "stable",
+    "beta",
+    "alpha",
+    "x64",
+    "x86",
+    "amd64",
+    "arm64",
+    "win",
+    "64-bit",
+    "32-bit",
+    "64bit",
+    "32bit",
+    "edition",
+    "standard",
+    "professional",
+    "enterprise",
+    "community",
+    "home",
+    "free",
+    "pro",
+    "inc",
+    "ltd",
+    "corp",
+    "corporation",
+    "llc",
+    "gmbh",
+    "company",
+    "limited",
+    "group",
+    "holdings",
+    "technologies",
+    "technology",
+    "international",
+    "微软",
+    "系统",
+    "更新",
+    "安装",
+    "卸载",
+    "程序",
+    "软件",
+    "应用",
+    "工具",
+    "文件",
+    "数据",
+    "客户端",
+    "服务端",
+    "服务",
+    "目录",
+    "公共",
+    "默认",
+    "桌面",
+    "文档",
+    "下载",
+    "缓存",
+    "日志",
+    "配置",
+    "设置",
+    "有限公司",
+    "股份有限公司",
+    "科技有限公司",
+    "科技",
+    "网络",
+    "信息",
+];
+
+/// 通用卸载器或系统宿主可执行文件名（全小写），不作为软件特征 `exe_names`。
+const GENERIC_EXE_NAMES: &[&str] = &[
+    "uninstall.exe",
+    "uninstaller.exe",
+    "uninst.exe",
+    "uninst000.exe",
+    "remove.exe",
+    "setup.exe",
+    "install.exe",
+    "installer.exe",
+    "update.exe",
+    "updater.exe",
+    "maintenancetool.exe",
+    "helper.exe",
+    "crashreporter.exe",
+    "bootstrapper.exe",
+    "arpproducticon.exe",
+    "msiexec.exe",
+    "rundll32.exe",
+    "regsvr32.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "wscript.exe",
+    "cscript.exe",
+    "mshta.exe",
+    "sdbinst.exe",
+    "explorer.exe",
+    "control.exe",
+    "conhost.exe",
+    "svchost.exe",
+    "taskkill.exe",
+    "net.exe",
+    "sc.exe",
+    "schtasks.exe",
+    "reg.exe",
+    "wmic.exe",
+];
+
+/// 残留扫描相关错误类型。
+#[derive(Debug, Error)]
+pub enum LeftoverError {
+    /// 采集当前桌面用户上下文失败。
+    #[error("采集当前用户上下文失败：{0}")]
+    UserContext(String),
+
+    /// 调用 Win32 目录枚举或 COM 接口失败。
+    #[error("Windows 扫描调用失败（{context}）：{message}")]
+    Win32 {
+        /// 发生错误的调用上下文描述。
+        context: &'static str,
+        /// 详细错误消息。
+        message: String,
+    },
+}
+
+/// 从 [`InstalledApp`] 衍生出的匹配词集合与规范化安装目录。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MatchTerms {
+    /// 从 `DisplayName` 清洗并衍生出的软件名称词。
+    pub app_terms: Vec<String>,
+    /// 从 `Publisher` 去除公司后缀后得到的发布者名称词。
+    pub publisher_terms: Vec<String>,
+    /// 从 `UninstallString` / `QuietUninstallString` / `DisplayIcon` 提取的主程序 `.exe` 文件名。
+    pub exe_names: Vec<String>,
+    /// 从 `InstallLocation` 提取的末级目录名（过滤通用目录名与停用词）。
+    pub install_dir_names: Vec<String>,
+    /// 规范化后的安装目录路径（若 `InstallLocation` 非空且有效）。
+    pub normalized_install_location: Option<PathBuf>,
+}
+
+impl MatchTerms {
+    /// 判断是否未提取出任何有效的匹配条件。
+    pub fn is_empty(&self) -> bool {
+        self.app_terms.is_empty()
+            && self.publisher_terms.is_empty()
+            && self.exe_names.is_empty()
+            && self.install_dir_names.is_empty()
+            && self.normalized_install_location.is_none()
+    }
+}
+
+/// 快捷方式扫描目录配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortcutSearchDir {
+    /// 待扫描的快捷方式根目录路径。
+    pub path: PathBuf,
+    /// 是否递归遍历子目录（例如开始菜单 `Programs`）。
+    pub recursive: bool,
+    /// 最大递归深度（`1` 表示仅扫描当前目录第一层）。
+    pub max_depth: usize,
+}
+
+impl ShortcutSearchDir {
+    /// 构造仅扫描首层的快捷方式目录配置。
+    pub fn shallow(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            recursive: false,
+            max_depth: 1,
+        }
+    }
+
+    /// 构造递归扫描（限制最大深度）的快捷方式目录配置。
+    pub fn recursive(path: impl Into<PathBuf>, max_depth: usize) -> Self {
+        Self {
+            path: path.into(),
+            recursive: true,
+            max_depth: max_depth.max(1),
+        }
+    }
+}
+
+/// 注册表扫描根路径覆盖项（主要用于单测将扫描完全隔离在 `HKCU\Software\FastUninstallerTest\<id>` 下）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryRootOverride {
+    /// 结果归属的注册表根键标识（`HKCU` 或 `HKLM`）。
+    pub hive: RegistryHive,
+    /// 结果归属的注册表视图标识。
+    pub view: RegistryView,
+    /// 实际执行只读打开操作时使用的物理根键（单测中可统一设为 `RegistryHive::Hkcu`）。
+    pub physical_hive: RegistryHive,
+    /// `Software\<Publisher>\<App>` 与 `Software\<App>` 的基准路径。
+    pub software_base: String,
+    /// `Uninstall` 子键所在的基准路径。
+    pub uninstall_base: String,
+    /// `App Paths` 所在的基准路径。
+    pub app_paths_base: String,
+    /// `Run` 与 `RunOnce` 键路径列表。
+    pub run_bases: Vec<String>,
+}
+
+/// 残留扫描所需的目录、权限与全量软件上下文。
+#[derive(Debug, Clone, Default)]
+pub struct ScanContext {
+    /// 当前桌面用户上下文（SID 与核心 Known Folders）。
+    pub user_ctx: UserContext,
+    /// 当前用户 Roaming `AppData` 路径。
+    pub roaming_appdata: Option<PathBuf>,
+    /// 当前用户 `LocalAppData` 路径。
+    pub local_appdata: Option<PathBuf>,
+    /// 当前用户 `LocalAppData\Low` 路径。
+    pub local_appdata_low: Option<PathBuf>,
+    /// 系统公共 `%ProgramData%` 路径。
+    pub program_data: Option<PathBuf>,
+    /// 64 位 `Program Files` 路径。
+    pub program_files: Option<PathBuf>,
+    /// 32 位 `Program Files (x86)` 路径。
+    pub program_files_x86: Option<PathBuf>,
+    /// 64 位 `Common Files` 路径。
+    pub common_files: Option<PathBuf>,
+    /// 32 位 `Common Files (x86)` 路径。
+    pub common_files_x86: Option<PathBuf>,
+    /// 当前用户 `%Temp%` 目录路径。
+    pub temp_dir: Option<PathBuf>,
+    /// 当前用户主目录 `%UserProfile%`（仅用于点号配置目录 `.config\<app>` / `.<app>`）。
+    pub user_profile: Option<PathBuf>,
+    /// 待扫描快捷方式目录列表（桌面、开始菜单 `Programs`、Quick Launch、TaskBar 固定项）。
+    pub shortcut_dirs: Vec<ShortcutSearchDir>,
+    /// 注册表根路径覆盖（`None` 时扫描系统真实 `HKCU`/`HKLM`；`Some` 时仅扫描覆盖列表）。
+    pub registry_roots_override: Option<Vec<RegistryRootOverride>>,
+    /// 当前进程是否已获得管理员提权令牌。
+    pub is_elevated: bool,
+    /// 机器上当前已安装的全部软件清单（供后续 P1-4 安全排他校验使用）。
+    pub installed_apps: Vec<InstalledApp>,
+}
+
+impl ScanContext {
+    /// 采集当前系统环境与当前用户目录，构建完整的扫描上下文。
+    pub fn capture_current(installed_apps: Vec<InstalledApp>) -> Result<Self, LeftoverError> {
+        let user_ctx = UserContext::capture_current()
+            .map_err(|e| LeftoverError::UserContext(e.to_string()))?;
+        Ok(Self::from_user_context(user_ctx, installed_apps))
+    }
+
+    /// 根据显式传入的 [`UserContext`] 构建默认系统扫描上下文（为提权 Worker 场景预留）。
+    pub fn from_user_context(user_ctx: UserContext, installed_apps: Vec<InstalledApp>) -> Self {
+        let roaming_appdata = non_empty_path(&user_ctx.appdata);
+        let local_appdata = non_empty_path(&user_ctx.local_appdata);
+        let local_appdata_low = non_empty_path(&user_ctx.local_appdata_low);
+        let user_profile = non_empty_path(&user_ctx.user_profile);
+
+        let program_data =
+            known_folder_opt(&FOLDERID_ProgramData).or_else(|| env_path_opt("ProgramData"));
+        let program_files = known_folder_opt(&FOLDERID_ProgramFilesX64)
+            .or_else(|| known_folder_opt(&FOLDERID_ProgramFiles))
+            .or_else(|| env_path_opt("ProgramW6432"))
+            .or_else(|| env_path_opt("ProgramFiles"));
+        let program_files_x86 = known_folder_opt(&FOLDERID_ProgramFilesX86)
+            .or_else(|| env_path_opt("ProgramFiles(x86)"));
+        let common_files = known_folder_opt(&FOLDERID_ProgramFilesCommonX64)
+            .or_else(|| known_folder_opt(&FOLDERID_ProgramFilesCommon))
+            .or_else(|| env_path_opt("CommonProgramW6432"))
+            .or_else(|| env_path_opt("CommonProgramFiles"));
+        let common_files_x86 = known_folder_opt(&FOLDERID_ProgramFilesCommonX86)
+            .or_else(|| env_path_opt("CommonProgramFiles(x86)"));
+
+        let temp_dir = local_appdata
+            .as_ref()
+            .map(|p| p.join("Temp"))
+            .filter(|p| p.is_dir())
+            .or_else(|| Some(std::env::temp_dir()));
+
+        let mut shortcut_dirs = Vec::new();
+        if let Some(desktop) = non_empty_path(&user_ctx.desktop) {
+            shortcut_dirs.push(ShortcutSearchDir::shallow(desktop));
+        }
+        if let Some(pub_desktop) = known_folder_opt(&FOLDERID_PublicDesktop) {
+            shortcut_dirs.push(ShortcutSearchDir::shallow(pub_desktop));
+        }
+        if let Some(user_programs) = known_folder_opt(&FOLDERID_Programs)
+            .or_else(|| non_empty_path(&user_ctx.start_menu).map(|p| p.join("Programs")))
+        {
+            shortcut_dirs.push(ShortcutSearchDir::recursive(user_programs, 8));
+        }
+        if let Some(common_programs) = known_folder_opt(&FOLDERID_CommonPrograms) {
+            shortcut_dirs.push(ShortcutSearchDir::recursive(common_programs, 8));
+        }
+        if let Some(roaming) = &roaming_appdata {
+            let quick_launch = roaming
+                .join("Microsoft")
+                .join("Internet Explorer")
+                .join("Quick Launch");
+            shortcut_dirs.push(ShortcutSearchDir::shallow(&quick_launch));
+            shortcut_dirs.push(ShortcutSearchDir::shallow(
+                quick_launch.join("User Pinned").join("TaskBar"),
+            ));
+        }
+
+        Self {
+            user_ctx,
+            roaming_appdata,
+            local_appdata,
+            local_appdata_low,
+            program_data,
+            program_files,
+            program_files_x86,
+            common_files,
+            common_files_x86,
+            temp_dir,
+            user_profile,
+            shortcut_dirs,
+            registry_roots_override: None,
+            is_elevated: is_current_process_elevated(),
+            installed_apps,
+        }
+    }
+
+    /// 创建全空扫描上下文（单元测试专用，确保只扫描显式注入的临时目录与测试注册表键）。
+    pub fn empty_for_test() -> Self {
+        Self {
+            registry_roots_override: Some(Vec::new()),
+            ..Default::default()
+        }
+    }
+}
+
+/// 一次残留预览扫描的汇总报告。
+#[derive(Debug, Clone)]
+pub struct ScanReport {
+    /// 去重合并后的全部候选残留项目（`confidence` 与 `data_nature` 均为 `Unknown`）。
+    pub items: Vec<LeftoverItem>,
+    /// 本次残留扫描总耗时（文件 + 快捷方式 + 注册表 + 去重）。
+    pub elapsed: Duration,
+    /// 文件系统热点目录并行扫描耗时。
+    pub file_scan_elapsed: Duration,
+    /// 扫描过程中被跳过或受限的原因记录（如权限不足、无有效匹配词等）。
+    pub skipped_reasons: Vec<String>,
+}
+
+/// 执行只读残留扫描（文件系统 + 快捷方式 + 注册表），返回去重后的 [`ScanReport`]。
+///
+/// 本函数严格只读，绝不执行任何文件删除、移动或注册表修改。
+pub fn scan_leftovers(app: &InstalledApp, ctx: &ScanContext) -> ScanReport {
+    let total_start = Instant::now();
+    let terms = match_terms(app);
+
+    if terms.is_empty() && app.key_name.trim().is_empty() {
+        return ScanReport {
+            items: Vec::new(),
+            elapsed: total_start.elapsed(),
+            file_scan_elapsed: Duration::ZERO,
+            skipped_reasons: vec!["未能从软件元数据提取有效匹配词，已跳过扫描".to_owned()],
+        };
+    }
+
+    let (file_res, (shortcut_res, reg_res)) = rayon::join(
+        || files::scan_files(app, &terms, ctx),
+        || {
+            rayon::join(
+                || shortcuts::scan_shortcuts(app, &terms, ctx),
+                || registry::scan_registry(app, &terms, ctx),
+            )
+        },
+    );
+
+    let mut skipped_reasons = Vec::new();
+    skipped_reasons.extend(file_res.skipped_reasons);
+    skipped_reasons.extend(shortcut_res.skipped_reasons);
+    skipped_reasons.extend(reg_res.skipped_reasons);
+
+    let mut all_items =
+        Vec::with_capacity(file_res.items.len() + shortcut_res.items.len() + reg_res.items.len());
+    all_items.extend(file_res.items);
+    all_items.extend(shortcut_res.items);
+    all_items.extend(reg_res.items);
+
+    let items = deduplicate_items(all_items);
+
+    ScanReport {
+        items,
+        elapsed: total_start.elapsed(),
+        file_scan_elapsed: file_res.elapsed,
+        skipped_reasons,
+    }
+}
+
+/// 从 [`InstalledApp`] 的显示名称、发布者、安装目录与卸载命令/图标提取匹配特征词。
+pub fn match_terms(app: &InstalledApp) -> MatchTerms {
+    let normalized_install_location = normalize_path(&app.install_location);
+    let publisher_terms = extract_publisher_terms(&app.publisher);
+
+    let mut app_terms = Vec::new();
+    let raw_name = app.name.trim();
+    if !raw_name.is_empty() {
+        let cleaned = clean_display_name(raw_name);
+        push_unique_valid_term(&mut app_terms, &cleaned);
+
+        // 若程序名以发布者前缀开头（例如 "Mozilla Firefox" / "Microsoft Edge"），补充剥离前缀后的短名称。
+        for pub_term in &publisher_terms {
+            if let Some(stripped) = strip_leading_vendor_prefix(&cleaned, pub_term) {
+                push_unique_valid_term(&mut app_terms, stripped);
+            }
+        }
+        if let Some(stripped) = strip_leading_vendor_prefix(&cleaned, "Microsoft") {
+            push_unique_valid_term(&mut app_terms, stripped);
+        }
+    }
+
+    let mut install_dir_names = Vec::new();
+    if let Some(ref install_dir) = normalized_install_location {
+        extract_install_dir_names(install_dir, &mut install_dir_names);
+    }
+
+    let mut exe_names = Vec::new();
+    extract_exe_from_command(&app.uninstall_string, &mut exe_names);
+    extract_exe_from_command(&app.quiet_uninstall_string, &mut exe_names);
+    extract_exe_from_icon(&app.display_icon, &mut exe_names);
+
+    MatchTerms {
+        app_terms,
+        publisher_terms,
+        exe_names,
+        install_dir_names,
+        normalized_install_location,
+    }
+}
+
+/// 根据类型与规范化位置生成稳定的候选残留项 ID，并构造默认状态（`Unknown`）的 [`LeftoverItem`]。
+pub(crate) fn make_leftover_item(
+    kind: LeftoverKind,
+    location: LeftoverLocation,
+    size_bytes: u64,
+    evidence: Vec<Evidence>,
+) -> LeftoverItem {
+    let id = build_stable_item_id(kind, &location);
+    LeftoverItem {
+        id,
+        kind,
+        location,
+        size_bytes,
+        evidence,
+        confidence: Confidence::Unknown,
+        data_nature: DataNature::Unknown,
+    }
+}
+
+fn build_stable_item_id(kind: LeftoverKind, location: &LeftoverLocation) -> String {
+    let prefix = match kind {
+        LeftoverKind::File => "file",
+        LeftoverKind::Dir => "dir",
+        LeftoverKind::RegKey => "regk",
+        LeftoverKind::RegValue => "regv",
+        LeftoverKind::Shortcut => "lnk",
+    };
+    let dedup_key = location_dedup_key(location);
+    let hash = fnv1a_128(format!("{prefix}:{dedup_key}").as_bytes());
+    format!("{prefix}_{hash:016x}")
+}
+
+fn fnv1a_128(bytes: &[u8]) -> u128 {
+    const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= b as u128;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+fn location_dedup_key(location: &LeftoverLocation) -> String {
+    match location {
+        LeftoverLocation::Path(p) => {
+            let norm = normalize_path_buf(p);
+            format!("path:{}", norm.to_string_lossy().to_lowercase())
+        }
+        LeftoverLocation::Registry {
+            hive,
+            view,
+            key_path,
+            value_name,
+        } => {
+            let h = match hive {
+                RegistryHive::Hklm => "hklm",
+                RegistryHive::Hkcu => "hkcu",
+            };
+            let v = match view {
+                RegistryView::Native64 => "64",
+                RegistryView::Wow6432 => "32",
+                RegistryView::Default => "def",
+            };
+            let k = key_path.trim().trim_matches('\\').to_lowercase();
+            match value_name {
+                Some(val) => format!("reg:{h}:{v}:{k}::{}", val.to_lowercase()),
+                None => format!("reg:{h}:{v}:{k}"),
+            }
+        }
+    }
+}
+
+fn deduplicate_items(items: Vec<LeftoverItem>) -> Vec<LeftoverItem> {
+    let mut map: HashMap<String, usize> = HashMap::with_capacity(items.len());
+    let mut out: Vec<LeftoverItem> = Vec::with_capacity(items.len());
+
+    for item in items {
+        let key = location_dedup_key(&item.location);
+        if let Some(&idx) = map.get(&key) {
+            let existing = &mut out[idx];
+            if item.kind == LeftoverKind::Shortcut && existing.kind == LeftoverKind::File {
+                existing.kind = LeftoverKind::Shortcut;
+            }
+            existing.size_bytes = existing.size_bytes.max(item.size_bytes);
+            for ev in item.evidence {
+                if !existing.evidence.contains(&ev) {
+                    existing.evidence.push(ev);
+                }
+            }
+            existing.id = build_stable_item_id(existing.kind, &existing.location);
+        } else {
+            let idx = out.len();
+            map.insert(key, idx);
+            out.push(item);
+        }
+    }
+
+    out.sort_by(|a, b| {
+        let ka = kind_sort_order(a.kind);
+        let kb = kind_sort_order(b.kind);
+        ka.cmp(&kb).then_with(|| {
+            a.location
+                .display_path()
+                .to_lowercase()
+                .cmp(&b.location.display_path().to_lowercase())
+        })
+    });
+
+    out
+}
+
+fn kind_sort_order(kind: LeftoverKind) -> u8 {
+    match kind {
+        LeftoverKind::Dir => 0,
+        LeftoverKind::File => 1,
+        LeftoverKind::Shortcut => 2,
+        LeftoverKind::RegKey => 3,
+        LeftoverKind::RegValue => 4,
+    }
+}
+
+/// 匹配名称（目录名、文件名或注册表子键名）的命中结果。
+#[derive(Debug, Default)]
+pub(crate) struct NameMatchHit {
+    pub app_term: Option<String>,
+    pub exe_name: Option<String>,
+    pub publisher_term: Option<String>,
+}
+
+/// 将单个目录名或键名与 [`MatchTerms`] 比对（内部已拦截停用词与过短名称）。
+pub(crate) fn match_name_against_terms(candidate: &str, terms: &MatchTerms) -> NameMatchHit {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || is_stopword_or_too_short(trimmed) {
+        return NameMatchHit::default();
+    }
+
+    let mut hit = NameMatchHit::default();
+
+    for term in &terms.app_terms {
+        if term_matches_name(trimmed, term) {
+            hit.app_term = Some(term.clone());
+            break;
+        }
+    }
+
+    if hit.app_term.is_none() {
+        for dir_term in &terms.install_dir_names {
+            if term_matches_name(trimmed, dir_term) {
+                hit.app_term = Some(dir_term.clone());
+                break;
+            }
+        }
+    }
+
+    for exe in &terms.exe_names {
+        let stem = Path::new(exe)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(exe);
+        if is_valid_match_term(stem) && term_matches_name(trimmed, stem) {
+            hit.exe_name = Some(exe.clone());
+            break;
+        }
+    }
+
+    for pub_term in &terms.publisher_terms {
+        if publisher_matches_name(trimmed, pub_term) {
+            hit.publisher_term = Some(pub_term.clone());
+            break;
+        }
+    }
+
+    hit
+}
+
+pub(crate) fn term_matches_name(candidate: &str, term: &str) -> bool {
+    let cand = candidate.trim();
+    let term = term.trim();
+    if cand.is_empty() || term.is_empty() {
+        return false;
+    }
+
+    let cand_lower = cand.to_lowercase();
+    let term_lower = term.to_lowercase();
+
+    if cand_lower == term_lower {
+        return true;
+    }
+
+    let cand_nosep = strip_separators(&cand_lower);
+    let term_nosep = strip_separators(&term_lower);
+    if (term_nosep.chars().count() >= 3 || count_cjk(&term_nosep) >= 2) && cand_nosep == term_nosep
+    {
+        return true;
+    }
+
+    // 边界感知前缀匹配（如 "Python" -> "Python312" / "Python 3.12" / "7-Zip 23.01"）。
+    if let Some(rest) = cand_lower.strip_prefix(&term_lower)
+        && let Some(next_ch) = rest.chars().next()
+        && (matches!(next_ch, ' ' | '-' | '_' | '.' | '(' | '（')
+            || next_ch.is_ascii_digit()
+            || (count_cjk(&term_lower) >= 2 && is_cjk(next_ch)))
+    {
+        return true;
+    }
+
+    // 反向域名或包名段精确匹配（例如 "org.mozilla.firefox" 中段 "firefox"）。
+    if term_lower.chars().count() >= 4 || count_cjk(&term_lower) >= 2 {
+        for seg in cand_lower.split(['.', ' ', '-', '_']) {
+            if seg == term_lower {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+pub(crate) fn publisher_matches_name(candidate: &str, publisher_term: &str) -> bool {
+    let cand_lower = candidate.trim().to_lowercase();
+    let pub_lower = publisher_term.trim().to_lowercase();
+    if cand_lower.is_empty() || pub_lower.is_empty() {
+        return false;
+    }
+    if cand_lower == pub_lower {
+        return true;
+    }
+    let cand_nosep = strip_separators(&cand_lower);
+    let pub_nosep = strip_separators(&pub_lower);
+    (pub_nosep.chars().count() >= 3 || count_cjk(&pub_nosep) >= 2) && cand_nosep == pub_nosep
+}
+
+/// 规范化路径（展开环境变量、去除引号与 `\\?\` 前缀、折叠 `.`/`..`、去掉非根末尾 `\`）。
+pub(crate) fn normalize_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded = expand_env(trimmed);
+    let expanded = expanded.trim().trim_matches('"').trim();
+    if expanded.is_empty() {
+        return None;
+    }
+    Some(normalize_path_buf(Path::new(expanded)))
+}
+
+pub(crate) fn normalize_path_buf(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(local) = raw.strip_prefix(r"\\?\") {
+        local.to_owned()
+    } else {
+        raw
+    };
+
+    let resolved = if looks_absolute_win_path(&stripped) {
+        full_path_name(&stripped).unwrap_or(stripped)
+    } else {
+        stripped
+    };
+
+    let trimmed = trim_trailing_backslash(&resolved);
+    PathBuf::from(trimmed)
+}
+
+pub(crate) fn paths_equal(a: &Path, b: &Path) -> bool {
+    let an = normalize_path_buf(a).to_string_lossy().to_lowercase();
+    let bn = normalize_path_buf(b).to_string_lossy().to_lowercase();
+    !an.is_empty() && an == bn
+}
+
+pub(crate) fn is_path_equal_or_under(candidate: &Path, base: &Path) -> bool {
+    let cand = normalize_path_buf(candidate)
+        .to_string_lossy()
+        .to_lowercase();
+    let base_s = normalize_path_buf(base).to_string_lossy().to_lowercase();
+    if cand.is_empty() || base_s.is_empty() {
+        return false;
+    }
+    if cand == base_s {
+        return true;
+    }
+    if let Some(rest) = cand.strip_prefix(&base_s) {
+        base_s.ends_with('\\') || rest.starts_with('\\')
+    } else {
+        false
+    }
+}
+
+/// 判断任意命令/配置文本在展开环境变量后是否引用了安装目录（带路径边界校验，拒绝裸盘符与系统根目录）。
+pub(crate) fn text_references_dir(raw_text: &str, install_dir: &Path) -> bool {
+    let expanded = expand_env(raw_text.trim());
+    if expanded.is_empty() {
+        return false;
+    }
+    let norm_dir = normalize_path_buf(install_dir);
+    if is_unsafe_substring_anchor(&norm_dir) {
+        return false;
+    }
+
+    let haystack = expanded.replace('/', "\\").to_lowercase();
+    let needle = norm_dir.to_string_lossy().to_lowercase();
+    if needle.len() < 4 {
+        return false;
+    }
+
+    let hay_bytes = haystack.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = haystack[search_from..].find(&needle) {
+        let start = search_from + rel;
+        let end = start + needle.len();
+        let before_ok = start == 0
+            || matches!(
+                hay_bytes[start - 1],
+                b' ' | b'\t' | b'"' | b'\'' | b'=' | b';' | b',' | b'(' | b'['
+            );
+        let after_ok = end == hay_bytes.len()
+            || matches!(
+                hay_bytes[end],
+                b'\\' | b'"' | b'\'' | b' ' | b'\t' | b';' | b',' | b')' | b']'
+            );
+        if before_ok && after_ok {
+            return true;
+        }
+        search_from = start + needle.len();
+    }
+
+    false
+}
+
+/// 防止将盘符根（如 `C:\`）或顶层系统/用户公共目录作为字符串引用锚点或递归算体积目标。
+pub(crate) fn is_unsafe_substring_anchor(path: &Path) -> bool {
+    let s = path.to_string_lossy().to_lowercase();
+    let trimmed = s.trim_end_matches('\\');
+    // 盘符根（如 C:）或单段路径
+    if trimmed.len() <= 2 || !trimmed.contains('\\') {
+        return true;
+    }
+    let lower_no_drive = trimmed.split_once('\\').map(|(_, rest)| rest).unwrap_or("");
+    if matches!(
+        lower_no_drive,
+        "windows"
+            | "windows\\system32"
+            | "windows\\syswow64"
+            | "program files"
+            | "program files (x86)"
+            | "programdata"
+            | "users"
+            | "program files\\common files"
+            | "program files (x86)\\common files"
+    ) {
+        return true;
+    }
+
+    // 保护 `Users\<name>` 与 `Users\<name>\AppData\*` / `Desktop` / `Documents` / `Downloads` 本身
+    let parts: Vec<&str> = lower_no_drive.split('\\').collect();
+    if parts.first() == Some(&"users") {
+        if parts.len() <= 2 {
+            return true;
+        }
+        if parts.len() == 3
+            && matches!(
+                parts[2],
+                "appdata" | "desktop" | "documents" | "downloads" | "pictures" | "music" | "videos"
+            )
+        {
+            return true;
+        }
+        if parts.len() == 4
+            && parts[2] == "appdata"
+            && matches!(parts[3], "roaming" | "local" | "locallow")
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn looks_absolute_win_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let has_drive =
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    has_drive || s.starts_with(r"\\")
+}
+
+fn trim_trailing_backslash(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        return s;
+    }
+    let trimmed = s.trim_end_matches('\\');
+    if trimmed.len() == 2 && bytes.get(1) == Some(&b':') {
+        // 避免把 `C:\` 截成 `C:`
+        &s[..3]
+    } else if trimmed.is_empty() {
+        s
+    } else {
+        trimmed
+    }
+}
+
+fn full_path_name(raw: &str) -> Option<String> {
+    let wide = HSTRING::from(raw);
+    let mut buf = vec![0u16; MAX_PATH as usize * 2];
+    // SAFETY: `wide` 为有效的以 `\0` 结尾宽字符串，`buf` 为可写缓冲区。
+    let len = unsafe { GetFullPathNameW(&wide, Some(&mut buf), None) };
+    if len == 0 {
+        return None;
+    }
+    if (len as usize) > buf.len() {
+        buf.resize(len as usize, 0);
+        // SAFETY: 按首次返回值扩容后的缓冲区足够容纳完整路径。
+        let len2 = unsafe { GetFullPathNameW(&wide, Some(&mut buf), None) };
+        if len2 == 0 || (len2 as usize) >= buf.len() {
+            return None;
+        }
+        return Some(String::from_utf16_lossy(&buf[..len2 as usize]));
+    }
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+/// 生成供 `FindFirstFileExW` 使用的 `\\?\...\*` 长路径通配模式。
+pub(crate) fn to_find_pattern(dir: &Path) -> HSTRING {
+    let norm = normalize_path_buf(dir);
+    let s = norm.to_string_lossy();
+    let prefixed = if s.starts_with(r"\\?\") {
+        s.into_owned()
+    } else if let Some(unc) = s.strip_prefix(r"\\") {
+        format!(r"\\?\UNC\{unc}")
+    } else if looks_absolute_win_path(&s) {
+        format!(r"\\?\{s}")
+    } else {
+        s.into_owned()
+    };
+    let joined = if prefixed.ends_with('\\') {
+        format!("{prefixed}*")
+    } else {
+        format!(r"{prefixed}\*")
+    };
+    HSTRING::from(joined.as_str())
+}
+
+fn clean_display_name(raw: &str) -> String {
+    let mut s = remove_metadata_parens(raw.trim());
+
+    loop {
+        s = s
+            .trim()
+            .trim_end_matches(['-', '_', ',', ';', ':', '/'])
+            .trim()
+            .to_owned();
+        if s.is_empty() {
+            break;
+        }
+
+        // 处理形如 "AppName-x64" 或 "AppName_zh-CN" 的连字符后缀
+        let mut stripped_hyphen_suffix = false;
+        for suffix in [
+            "-x64", "_x64", "-x86", "_x86", "-amd64", "_amd64", "-arm64", "_arm64", "-64bit",
+            "_64bit", "-32bit", "_32bit", "-zh-cn", "_zh-cn", "-en-us", "_en-us",
+        ] {
+            if let Some(prefix) = strip_ascii_suffix_ci(&s, suffix)
+                && !prefix.is_empty()
+            {
+                s = prefix.to_owned();
+                stripped_hyphen_suffix = true;
+                break;
+            }
+        }
+        if stripped_hyphen_suffix {
+            continue;
+        }
+
+        let Some((head, tail)) = rsplit_once_whitespace(&s) else {
+            break;
+        };
+        if is_version_or_arch_or_lang_token(tail) {
+            s = head.to_owned();
+            continue;
+        }
+        break;
+    }
+
+    collapse_whitespace(&s)
+}
+
+fn remove_metadata_parens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        let close = match ch {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '（' => Some('）'),
+            _ => None,
+        };
+        if let Some(close_ch) = close
+            && let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close_ch)
+        {
+            let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+            if is_metadata_paren_group(&inner) {
+                if !out.ends_with(' ') && i + 1 + rel_end + 1 < chars.len() {
+                    out.push(' ');
+                }
+                i += rel_end + 2;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+
+    collapse_whitespace(&out)
+}
+
+fn is_metadata_paren_group(inner: &str) -> bool {
+    let tokens: Vec<&str> = inner
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '/' | '|'))
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    tokens.iter().all(|t| is_version_or_arch_or_lang_token(t))
+}
+
+fn is_version_or_arch_or_lang_token(token: &str) -> bool {
+    let t = token
+        .trim_matches(['-', '_', ',', ';', ':', '.'])
+        .to_ascii_lowercase();
+    if t.is_empty() {
+        return true;
+    }
+    if matches!(
+        t.as_str(),
+        "x64"
+            | "x86"
+            | "x86_64"
+            | "amd64"
+            | "arm64"
+            | "aarch64"
+            | "win64"
+            | "win32"
+            | "64-bit"
+            | "32-bit"
+            | "64bit"
+            | "32bit"
+            | "64位"
+            | "32位"
+            | "bit"
+            | "zh-cn"
+            | "zh-tw"
+            | "zh-hk"
+            | "en-us"
+            | "en-gb"
+            | "ja-jp"
+            | "ko-kr"
+            | "fr-fr"
+            | "de-de"
+            | "es-es"
+            | "ru-ru"
+            | "pt-br"
+            | "it-it"
+            | "multilingual"
+            | "user"
+            | "system"
+            | "machine"
+            | "msi"
+            | "portable"
+            | "edition"
+            | "ver"
+            | "version"
+            | "build"
+            | "lts"
+    ) {
+        return true;
+    }
+
+    looks_like_version_token(&t)
+}
+
+fn looks_like_version_token(token: &str) -> bool {
+    let s = token.strip_prefix('v').unwrap_or(token);
+    if s.is_empty() {
+        return false;
+    }
+    // 例如 `23.01`、`3.12.1`、`2.1`、`14.40.33810`、`2.47.0.windows.1`
+    if s.contains('.') {
+        let mut parts = s.split('.');
+        let first_ok = parts
+            .next()
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        let second_ok = parts
+            .next()
+            .is_some_and(|p| !p.is_empty() && p.bytes().next().is_some_and(|b| b.is_ascii_digit()));
+        if first_ok && second_ok {
+            return true;
+        }
+    }
+    // 明确带 `v` 前缀的版本号，如 `v2`、`v18`；或 `r12` / `sp1`
+    if token.starts_with('v') && s.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(rest) = token.strip_prefix("sp").or_else(|| token.strip_prefix('r'))
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
+fn extract_publisher_terms(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let mut base = strip_company_legal_suffixes(trimmed);
+    base = strip_all_parens(&base);
+    base = strip_company_legal_suffixes(&base);
+    let base = collapse_whitespace(&base);
+
+    let short = strip_business_descriptors(&base);
+
+    let mut out = Vec::new();
+    // 优先放入更简洁的品牌词（如 "Tencent"），再保留完整清洗词（如 "Tencent Technology"）。
+    push_unique_valid_term(&mut out, &short);
+    push_unique_valid_term(&mut out, &base);
+    out
+}
+
+fn strip_company_legal_suffixes(input: &str) -> String {
+    const EN_SUFFIXES: &[&str] = &[
+        "co., ltd.",
+        "co.,ltd.",
+        "co. ltd.",
+        "co.ltd.",
+        "co., ltd",
+        "co. ltd",
+        "co ltd",
+        "company limited",
+        "company ltd.",
+        "company ltd",
+        "pty. ltd.",
+        "pty ltd",
+        "pte. ltd.",
+        "pte ltd",
+        "incorporated",
+        "corporation",
+        "limited",
+        "inc.",
+        "inc",
+        "ltd.",
+        "ltd",
+        "corp.",
+        "corp",
+        "l.l.c.",
+        "llc",
+        "llp",
+        "gmbh",
+        "s.a.",
+        "s.r.l.",
+        "b.v.",
+        "n.v.",
+        "k.k.",
+        "ag",
+        "co.",
+        "company",
+    ];
+    const CN_SUFFIXES: &[&str] = &[
+        "信息技术股份有限公司",
+        "网络科技有限公司",
+        "信息科技有限公司",
+        "软件科技有限公司",
+        "软件股份有限公司",
+        "科技有限公司",
+        "股份有限公司",
+        "有限责任公司",
+        "信息技术有限公司",
+        "软件有限公司",
+        "网络有限公司",
+        "科技集团",
+        "有限公司",
+        "集团",
+    ];
+
+    let mut s = input.trim().to_owned();
+    loop {
+        s = s
+            .trim()
+            .trim_end_matches([',', ';', '-', '，', '。'])
+            .trim()
+            .to_owned();
+        let mut changed = false;
+
+        for suf in CN_SUFFIXES {
+            if let Some(prefix) = s.strip_suffix(suf)
+                && !prefix.is_empty()
+            {
+                s = prefix.to_owned();
+                changed = true;
+                break;
+            }
+        }
+        if changed {
+            continue;
+        }
+
+        for suf in EN_SUFFIXES {
+            if let Some(prefix) = strip_ascii_suffix_ci(&s, suf)
+                && !prefix.is_empty()
+            {
+                let boundary_ok = prefix
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_whitespace() || matches!(c, ',' | '.' | ')' | '）'));
+                if boundary_ok {
+                    s = prefix.to_owned();
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    s.trim()
+        .trim_end_matches([',', ';', '-', '.'])
+        .trim()
+        .to_owned()
+}
+
+fn strip_all_parens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut depth_round = 0usize;
+    let mut depth_square = 0usize;
+    for ch in input.chars() {
+        match ch {
+            '(' | '（' => depth_round += 1,
+            ')' | '）' => depth_round = depth_round.saturating_sub(1),
+            '[' => depth_square += 1,
+            ']' => depth_square = depth_square.saturating_sub(1),
+            _ if depth_round == 0 && depth_square == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    collapse_whitespace(&out)
+}
+
+fn strip_business_descriptors(input: &str) -> String {
+    const EN_DESC: &[&str] = &[
+        "technologies",
+        "technology",
+        "software",
+        "systems",
+        "solutions",
+        "networks",
+        "network",
+        "interactive",
+        "entertainment",
+        "digital",
+        "studios",
+        "studio",
+        "labs",
+        "holdings",
+        "group",
+        "international",
+    ];
+    const CN_DESC: &[&str] = &["科技", "软件", "网络", "信息", "电子", "工作室"];
+
+    let mut s = input.trim().to_owned();
+    loop {
+        let mut changed = false;
+        for desc in CN_DESC {
+            if let Some(prefix) = s.strip_suffix(desc)
+                && !prefix.is_empty()
+            {
+                s = prefix.trim().to_owned();
+                changed = true;
+                break;
+            }
+        }
+        if changed {
+            continue;
+        }
+        for desc in EN_DESC {
+            if let Some(prefix) = strip_ascii_suffix_ci(&s, desc)
+                && !prefix.is_empty()
+                && prefix.chars().last().is_some_and(|c| c.is_whitespace())
+            {
+                s = prefix.trim().to_owned();
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    s
+}
+
+fn strip_ascii_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    if s.len() < suffix.len() {
+        return None;
+    }
+    let idx = s.len() - suffix.len();
+    let tail = s.get(idx..)?;
+    if tail.eq_ignore_ascii_case(suffix) {
+        Some(&s[..idx])
+    } else {
+        None
+    }
+}
+
+fn strip_leading_vendor_prefix<'a>(text: &'a str, vendor: &str) -> Option<&'a str> {
+    let text_t = text.trim();
+    let vendor_t = vendor.trim();
+    if vendor_t.is_empty() || text_t.len() <= vendor_t.len() {
+        return None;
+    }
+    let prefix = text_t.get(..vendor_t.len())?;
+    if !prefix.eq_ignore_ascii_case(vendor_t) {
+        return None;
+    }
+    let rest = text_t.get(vendor_t.len()..)?;
+    let first = rest.chars().next()?;
+    if first.is_whitespace() || matches!(first, '-' | '_' | ':') || count_cjk(vendor_t) >= 2 {
+        let cleaned =
+            rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | ':'));
+        if !cleaned.is_empty() {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+fn extract_install_dir_names(install_dir: &Path, out: &mut Vec<String>) {
+    let components: Vec<String> = install_dir
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(os) => {
+                let s = os.to_string_lossy().trim().to_owned();
+                if s.is_empty() { None } else { Some(s) }
+            }
+            _ => None,
+        })
+        .collect();
+
+    if let Some(leaf) = components.last() {
+        let leaf_lower = leaf.to_lowercase();
+        let is_generic_leaf = matches!(
+            leaf_lower.as_str(),
+            "bin" | "app" | "current" | "x64" | "x86" | "win64" | "win32"
+        ) || looks_like_version_token(&leaf_lower);
+
+        if is_generic_leaf && components.len() >= 2 {
+            let parent = &components[components.len() - 2];
+            push_unique_valid_term(out, parent);
+        } else {
+            push_unique_valid_term(out, leaf);
+        }
+    }
+}
+
+fn extract_exe_from_command(raw_cmd: &str, out: &mut Vec<String>) {
+    let trimmed = raw_cmd.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let expanded = expand_env(trimmed);
+    let (exe_raw, _params) = split_command(&expanded);
+    let exe_clean = exe_raw.trim().trim_matches('"').trim();
+    if exe_clean.is_empty() {
+        return;
+    }
+    push_valid_exe_path(Path::new(exe_clean), out);
+}
+
+fn extract_exe_from_icon(raw_icon: &str, out: &mut Vec<String>) {
+    let trimmed = raw_icon.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let path_part = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or_default()
+    } else if let Some((before_comma, after_comma)) = trimmed.rsplit_once(',') {
+        let after_t = after_comma.trim();
+        if after_t
+            .strip_prefix(['-', '+'])
+            .unwrap_or(after_t)
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+        {
+            before_comma
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    let expanded = expand_env(path_part.trim());
+    push_valid_exe_path(Path::new(expanded.trim()), out);
+}
+
+fn push_valid_exe_path(path: &Path, out: &mut Vec<String>) {
+    let path_lower = path.to_string_lossy().to_lowercase();
+    if path_lower.contains(r"\windows\system32\")
+        || path_lower.contains(r"\windows\syswow64\")
+        || path_lower.contains(r"\windows\installer\")
+    {
+        return;
+    }
+
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let file_name = file_name.trim();
+    let lower = file_name.to_ascii_lowercase();
+    if !lower.ends_with(".exe") || is_generic_exe_name(&lower) {
+        return;
+    }
+    let stem = file_name
+        .strip_suffix(".exe")
+        .or_else(|| file_name.strip_suffix(".EXE"))
+        .unwrap_or(file_name);
+    if !is_valid_match_term(stem) {
+        return;
+    }
+
+    if !out.iter().any(|x| x.eq_ignore_ascii_case(file_name)) {
+        out.push(file_name.to_owned());
+    }
+}
+
+pub(crate) fn is_generic_exe_name(name_lower: &str) -> bool {
+    if GENERIC_EXE_NAMES.contains(&name_lower) {
+        return true;
+    }
+    if let Some(rest) = name_lower.strip_prefix("unins")
+        && let Some(digits) = rest.strip_suffix(".exe")
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
+fn push_unique_valid_term(list: &mut Vec<String>, candidate: &str) {
+    let cleaned = collapse_whitespace(candidate.trim());
+    if !is_valid_match_term(&cleaned) {
+        return;
+    }
+    let lower = cleaned.to_lowercase();
+    if !list.iter().any(|existing| existing.to_lowercase() == lower) {
+        list.push(cleaned);
+    }
+}
+
+pub(crate) fn is_valid_match_term(term: &str) -> bool {
+    !is_stopword_or_too_short(term)
+}
+
+fn is_stopword_or_too_short(term: &str) -> bool {
+    let t = term.trim().trim_matches(['-', '_', '.', ',']);
+    if t.is_empty() {
+        return true;
+    }
+    let lower = t.to_lowercase();
+    if COMMON_STOPWORDS.contains(&lower.as_str()) {
+        return true;
+    }
+
+    let cjk_count = count_cjk(t);
+    let alnum_count = t.chars().filter(|c| c.is_alphanumeric()).count();
+    let has_alpha = t.chars().any(|c| c.is_alphabetic());
+
+    if cjk_count > 0 {
+        let ascii_alnum = t.chars().filter(|c| c.is_ascii_alphanumeric()).count();
+        if cjk_count < 2 && ascii_alnum < 2 {
+            return true;
+        }
+    } else if alnum_count < 3 || !has_alpha {
+        return true;
+    }
+
+    // 若拆词后全部词元均是停用词、纯数字或过短无效词，则整体拒绝。
+    let tokens: Vec<&str> = lower
+        .split(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '.' | ',' | '/'))
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    !tokens.is_empty()
+        && tokens.iter().all(|tok| {
+            COMMON_STOPWORDS.contains(tok)
+                || tok.chars().all(|c| c.is_ascii_digit())
+                || (count_cjk(tok) == 0 && tok.chars().filter(|c| c.is_alphanumeric()).count() < 2)
+        })
+}
+
+fn count_cjk(s: &str) -> usize {
+    s.chars().filter(|&c| is_cjk(c)).count()
+}
+
+fn is_cjk(c: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&c)
+        || ('\u{3400}'..='\u{4DBF}').contains(&c)
+        || ('\u{F900}'..='\u{FAFF}').contains(&c)
+}
+
+fn strip_separators(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '_' | '.' | '\t'))
+        .collect()
+}
+
+fn collapse_whitespace(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn rsplit_once_whitespace(s: &str) -> Option<(&str, &str)> {
+    let trimmed = s.trim_end();
+    let idx = trimmed.rfind(char::is_whitespace)?;
+    let head = trimmed[..idx].trim_end();
+    let tail = trimmed[idx..].trim_start();
+    if head.is_empty() || tail.is_empty() {
+        None
+    } else {
+        Some((head, tail))
+    }
+}
+
+fn non_empty_path(s: &str) -> Option<PathBuf> {
+    let t = s.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(t))
+    }
+}
+
+fn env_path_opt(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+struct CoTaskGuard(PWSTR);
+
+impl Drop for CoTaskGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` 由 `SHGetKnownFolderPath` 分配，必须用 `CoTaskMemFree` 释放。
+            unsafe {
+                CoTaskMemFree(Some(self.0.0.cast()));
+            }
+        }
+    }
+}
+
+fn known_folder_opt(folder_id: &GUID) -> Option<PathBuf> {
+    // SAFETY: `folder_id` 为有效静态 `GUID`，返回的指针立即交由 `CoTaskGuard` 管理。
+    let raw = unsafe { SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None) }.ok()?;
+    let guard = CoTaskGuard(raw);
+    // SAFETY: `SHGetKnownFolderPath` 成功返回有效以 `\0` 结尾 UTF-16 字符串。
+    let path_str = unsafe { guard.0.to_string() }.ok()?;
+    non_empty_path(&path_str)
+}
+
+struct TokenHandleGuard(HANDLE);
+
+impl Drop for TokenHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            // SAFETY: `self.0` 由 `OpenProcessToken` 成功返回且尚未关闭。
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn is_current_process_elevated() -> bool {
+    let mut raw_token = HANDLE::default();
+    // SAFETY: `GetCurrentProcess` 返回伪句柄无需关闭，`raw_token` 立即交由 `TokenHandleGuard` 管理。
+    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) };
+    if opened.is_err() || raw_token.is_invalid() || raw_token.0.is_null() {
+        return false;
+    }
+    let token = TokenHandleGuard(raw_token);
+
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut ret_len = 0u32;
+    // SAFETY: `token.0` 为有效查询句柄，`elevation` 栈结构大小与传入 `cbSize` 匹配。
+    let ok = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+    };
+    ok.is_ok() && elevation.TokenIsElevated != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Scope;
+
+    #[test]
+    fn match_terms_handles_typical_names_and_publisher() {
+        let firefox = InstalledApp {
+            name: "Mozilla Firefox (x64 zh-CN)".into(),
+            publisher: "Mozilla Corporation".into(),
+            install_location: r"C:\Program Files\Mozilla Firefox".into(),
+            display_icon: r"C:\Program Files\Mozilla Firefox\firefox.exe,0".into(),
+            uninstall_string: r#""C:\Program Files\Mozilla Firefox\uninstall\helper.exe""#.into(),
+            ..Default::default()
+        };
+        let ft = match_terms(&firefox);
+        assert!(
+            ft.app_terms.iter().any(|t| t == "Mozilla Firefox"),
+            "{ft:?}"
+        );
+        assert!(ft.app_terms.iter().any(|t| t == "Firefox"), "{ft:?}");
+        assert_eq!(ft.publisher_terms, vec!["Mozilla"]);
+        assert_eq!(ft.install_dir_names, vec!["Mozilla Firefox"]);
+        assert_eq!(ft.exe_names, vec!["firefox.exe"]);
+
+        let seven_zip = InstalledApp {
+            name: "7-Zip 23.01 (x64)".into(),
+            publisher: "Igor Pavlov".into(),
+            uninstall_string: r#""C:\Program Files\7-Zip\Uninstall.exe""#.into(),
+            display_icon: r"C:\Program Files\7-Zip\7zFM.exe".into(),
+            ..Default::default()
+        };
+        let zt = match_terms(&seven_zip);
+        assert_eq!(zt.app_terms, vec!["7-Zip"]);
+        assert_eq!(zt.exe_names, vec!["7zFM.exe"]);
+
+        let qq = InstalledApp {
+            name: "腾讯QQ".into(),
+            publisher: "Tencent Technology(Shenzhen) Company Limited".into(),
+            ..Default::default()
+        };
+        let qt = match_terms(&qq);
+        assert_eq!(qt.app_terms, vec!["腾讯QQ"]);
+        assert!(
+            qt.publisher_terms.iter().any(|t| t == "Tencent"),
+            "publisher_terms={:?}",
+            qt.publisher_terms
+        );
+
+        let python = InstalledApp {
+            name: "Python 3.12.1 (64-bit)".into(),
+            publisher: "Python Software Foundation".into(),
+            ..Default::default()
+        };
+        let pt = match_terms(&python);
+        assert_eq!(pt.app_terms, vec!["Python"]);
+    }
+
+    #[test]
+    fn match_terms_filters_stopwords_short_terms_and_generic_uninstallers() {
+        let noisy = InstalledApp {
+            name: "Microsoft Common Update Tool v1.0".into(),
+            publisher: "Microsoft Corporation".into(),
+            uninstall_string: r#""C:\Program Files\Common\unins000.exe" /SILENT"#.into(),
+            quiet_uninstall_string: r"msiexec.exe /x {1234} /qn".into(),
+            display_icon: r"C:\Windows\System32\rundll32.exe".into(),
+            install_location: r"C:\Program Files\Common".into(),
+            ..Default::default()
+        };
+        let mt = match_terms(&noisy);
+        assert!(mt.publisher_terms.is_empty(), "{mt:?}");
+        assert!(mt.exe_names.is_empty(), "{mt:?}");
+        assert!(mt.install_dir_names.is_empty(), "{mt:?}");
+
+        let short_en = InstalledApp {
+            name: "Go".into(),
+            publisher: "AB Inc.".into(),
+            uninstall_string: r"C:\Tools\setup.exe".into(),
+            ..Default::default()
+        };
+        let st = match_terms(&short_en);
+        assert!(st.app_terms.is_empty(), "{st:?}");
+        assert!(st.publisher_terms.is_empty(), "{st:?}");
+        assert!(st.exe_names.is_empty(), "{st:?}");
+    }
+
+    #[test]
+    fn boundary_matching_avoids_false_positives() {
+        let git_terms = MatchTerms {
+            app_terms: vec!["Git".into()],
+            publisher_terms: vec!["Tencent".into()],
+            ..Default::default()
+        };
+        assert!(
+            match_name_against_terms("Git", &git_terms)
+                .app_term
+                .is_some()
+        );
+        assert!(
+            match_name_against_terms("Git-2.47", &git_terms)
+                .app_term
+                .is_some()
+        );
+        assert!(
+            match_name_against_terms("Git for Windows", &git_terms)
+                .app_term
+                .is_some()
+        );
+        assert!(
+            match_name_against_terms("GitHub", &git_terms)
+                .app_term
+                .is_none()
+        );
+        assert!(
+            match_name_against_terms("Common", &git_terms)
+                .app_term
+                .is_none()
+        );
+        assert!(
+            match_name_against_terms("Update", &git_terms)
+                .app_term
+                .is_none()
+        );
+        assert!(
+            match_name_against_terms("Microsoft", &git_terms)
+                .app_term
+                .is_none()
+        );
+        assert!(
+            match_name_against_terms("Data", &git_terms)
+                .app_term
+                .is_none()
+        );
+        assert!(
+            match_name_against_terms("Tencent", &git_terms)
+                .publisher_term
+                .is_some()
+        );
+        assert!(
+            match_name_against_terms("TencentMeeting", &git_terms)
+                .publisher_term
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn real_apps_preview_scan_benchmark() {
+        let reg_scan = crate::registry::scan_installed_apps();
+        let ctx =
+            ScanContext::capture_current(reg_scan.apps.clone()).expect("采集真实扫描上下文失败");
+
+        let mut candidates: Vec<&InstalledApp> = reg_scan
+            .apps
+            .iter()
+            .filter(|a| {
+                a.category() == crate::model::AppCategory::Apps
+                    && !a.install_location.trim().is_empty()
+            })
+            .take(3)
+            .collect();
+
+        if candidates.len() < 3 {
+            for app in reg_scan
+                .apps
+                .iter()
+                .filter(|a| a.category() == crate::model::AppCategory::Apps)
+            {
+                if !candidates
+                    .iter()
+                    .any(|c| c.registry_path == app.registry_path)
+                {
+                    candidates.push(app);
+                    if candidates.len() == 3 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        assert!(
+            !candidates.is_empty(),
+            "本机应至少有 1 个可用于只读预览测试的应用"
+        );
+        println!(
+            "=== 本机真实软件只读残留预览基准测试（共选取 {} 个软件，is_elevated={}） ===",
+            candidates.len(),
+            ctx.is_elevated
+        );
+
+        for app in candidates {
+            let scope_str = app
+                .scope
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| Scope::User.to_string());
+            let report = scan_leftovers(app, &ctx);
+            let dir_cnt = report
+                .items
+                .iter()
+                .filter(|i| i.kind == LeftoverKind::Dir)
+                .count();
+            let file_cnt = report
+                .items
+                .iter()
+                .filter(|i| i.kind == LeftoverKind::File)
+                .count();
+            let lnk_cnt = report
+                .items
+                .iter()
+                .filter(|i| i.kind == LeftoverKind::Shortcut)
+                .count();
+            let regk_cnt = report
+                .items
+                .iter()
+                .filter(|i| i.kind == LeftoverKind::RegKey)
+                .count();
+            let regv_cnt = report
+                .items
+                .iter()
+                .filter(|i| i.kind == LeftoverKind::RegValue)
+                .count();
+
+            println!(
+                "- [{}] {} | 总候选={} (Dir={}, File={}, Shortcut={}, RegKey={}, RegValue={}) | file_scan={:?}, total={:?}",
+                scope_str,
+                app.display_name(),
+                report.items.len(),
+                dir_cnt,
+                file_cnt,
+                lnk_cnt,
+                regk_cnt,
+                regv_cnt,
+                report.file_scan_elapsed,
+                report.elapsed
+            );
+            for item in report.items.iter().take(5) {
+                let ev_desc = item
+                    .evidence
+                    .iter()
+                    .map(|e| e.description())
+                    .collect::<Vec<_>>()
+                    .join("；");
+                println!(
+                    "    * [{}] {} ({} bytes) -> {}",
+                    item.kind.label(),
+                    item.location.display_path(),
+                    item.size_bytes,
+                    ev_desc
+                );
+            }
+        }
+    }
+}

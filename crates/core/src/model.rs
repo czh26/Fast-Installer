@@ -1,9 +1,12 @@
 //! 核心数据模型定义。
 
 use std::fmt;
+use std::path::PathBuf;
 
 use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
+
+use crate::ipc::protocol::{RegistryHive, RegistryView};
 
 /// 程序来自哪个注册表位置（架构与作用域）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -189,6 +192,257 @@ pub fn format_size_kb(kb: u64) -> String {
     }
 }
 
+/// 候选残留项目的资源类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LeftoverKind {
+    /// 单个文件（如临时日志或独立配置文件）。
+    File,
+    /// 文件夹（如安装目录或 AppData 子目录）。
+    Dir,
+    /// 注册表键（包含其下子键与值）。
+    RegKey,
+    /// 单个注册表值（如 `Run` / `RunOnce` 自启动值）。
+    RegValue,
+    /// 快捷方式文件（`.lnk` 或 `.url`）。
+    Shortcut,
+}
+
+impl LeftoverKind {
+    /// 返回用于界面与日志展示的简体中文类型名称。
+    pub fn label(self) -> &'static str {
+        match self {
+            LeftoverKind::File => "文件",
+            LeftoverKind::Dir => "目录",
+            LeftoverKind::RegKey => "注册表键",
+            LeftoverKind::RegValue => "注册表值",
+            LeftoverKind::Shortcut => "快捷方式",
+        }
+    }
+}
+
+impl fmt::Display for LeftoverKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// 候选残留项目所在位置（文件系统路径或注册表键/值）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LeftoverLocation {
+    /// 文件系统绝对路径。
+    Path(PathBuf),
+    /// 注册表键或具体值位置。
+    Registry {
+        /// 根键（`HKLM` 或 `HKCU`）。
+        hive: RegistryHive,
+        /// 注册表架构视图（64 位原生、32 位 WOW64 或默认视图）。
+        view: RegistryView,
+        /// 相对根键的子键路径（例如 `SOFTWARE\Vendor\App`）。
+        key_path: String,
+        /// 若为注册表值项则包含值名（空字符串表示默认 `(Default)` 值）；若为整个键则为 `None`。
+        value_name: Option<String>,
+    },
+}
+
+impl LeftoverLocation {
+    /// 返回便于打印、日志和界面展示的路径文本。
+    pub fn display_path(&self) -> String {
+        match self {
+            LeftoverLocation::Path(path) => path.display().to_string(),
+            LeftoverLocation::Registry {
+                hive,
+                view,
+                key_path,
+                value_name,
+            } => {
+                let clean_key = key_path.trim_matches('\\');
+                let base = match (hive, view) {
+                    (RegistryHive::Hklm, RegistryView::Wow6432) => {
+                        if let Some(rest) = strip_prefix_ascii_ci(clean_key, "SOFTWARE\\") {
+                            let rest_lower = rest.to_ascii_lowercase();
+                            if rest_lower == "wow6432node"
+                                || rest_lower.starts_with("wow6432node\\")
+                            {
+                                format!(r"HKLM\{clean_key}")
+                            } else {
+                                format!(r"HKLM\SOFTWARE\WOW6432Node\{rest}")
+                            }
+                        } else if clean_key.eq_ignore_ascii_case("SOFTWARE") {
+                            r"HKLM\SOFTWARE\WOW6432Node".to_owned()
+                        } else if clean_key.is_empty() {
+                            "HKLM (32位视图)".to_owned()
+                        } else {
+                            format!(r"HKLM\{clean_key} (32位视图)")
+                        }
+                    }
+                    (RegistryHive::Hklm, _) => {
+                        if clean_key.is_empty() {
+                            "HKLM".to_owned()
+                        } else {
+                            format!(r"HKLM\{clean_key}")
+                        }
+                    }
+                    (RegistryHive::Hkcu, _) => {
+                        if clean_key.is_empty() {
+                            "HKCU".to_owned()
+                        } else {
+                            format!(r"HKCU\{clean_key}")
+                        }
+                    }
+                };
+                match value_name {
+                    Some(name) if name.is_empty() => format!("{base} -> (默认)"),
+                    Some(name) => format!("{base} -> {name}"),
+                    None => base,
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Display for LeftoverLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.display_path())
+    }
+}
+
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() < prefix.len() {
+        return None;
+    }
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// 命中候选残留项的判断依据（证据链）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Evidence {
+    /// 路径与注册表记录的 `InstallLocation` 完全一致。
+    PathEqualsInstallLocation,
+    /// 路径位于 `InstallLocation` 目录内部。
+    PathUnderInstallLocation,
+    /// 注册表值或配置内容引用了程序安装目录。
+    ValueReferencesInstallDir {
+        /// 引用安装目录的注册表值名称（默认值为空字符串）。
+        value_name: String,
+    },
+    /// 目录、文件或注册表键名匹配程序名称衍生词。
+    NameMatchesAppName {
+        /// 命中的程序名关键词。
+        matched_term: String,
+    },
+    /// 目录或注册表键名匹配发布者名称衍生词。
+    NameMatchesPublisher {
+        /// 命中的发布者关键词。
+        matched_term: String,
+    },
+    /// 快捷方式的目标路径、工作目录或图标路径指向安装目录内。
+    ShortcutTargetsInstallDir {
+        /// 解析到的目标或关联路径。
+        target: String,
+    },
+    /// 快捷方式指向的目标已不存在且路径/名称命中目标程序特征词。
+    ShortcutBrokenTarget {
+        /// 失效快捷方式指向的目标路径。
+        target: String,
+    },
+    /// 目标软件自身的 `Uninstall\<key_name>` 注册表子键仍存在。
+    UninstallKeySelf,
+    /// 名称或路径命中软件主可执行文件名。
+    ExecutableNameMatch {
+        /// 命中的可执行文件名（如 `firefox.exe`）。
+        exe_name: String,
+    },
+}
+
+impl Evidence {
+    /// 返回面向用户展示的简体中文简短证据说明。
+    pub fn description(&self) -> String {
+        match self {
+            Evidence::PathEqualsInstallLocation => "与程序安装目录完全一致".to_owned(),
+            Evidence::PathUnderInstallLocation => "位于程序安装目录内部".to_owned(),
+            Evidence::ValueReferencesInstallDir { value_name } => {
+                if value_name.is_empty() {
+                    "默认值引用了程序安装目录".to_owned()
+                } else {
+                    format!("值 \"{value_name}\" 引用了程序安装目录")
+                }
+            }
+            Evidence::NameMatchesAppName { matched_term } => {
+                format!("名称匹配软件关键词 \"{matched_term}\"")
+            }
+            Evidence::NameMatchesPublisher { matched_term } => {
+                format!("名称匹配发布者 \"{matched_term}\"")
+            }
+            Evidence::ShortcutTargetsInstallDir { target } => {
+                format!("快捷方式指向安装目录（{target}）")
+            }
+            Evidence::ShortcutBrokenTarget { target } => {
+                format!("快捷方式指向已失效目标（{target}）")
+            }
+            Evidence::UninstallKeySelf => "软件自身的 Uninstall 注册表键仍存在".to_owned(),
+            Evidence::ExecutableNameMatch { exe_name } => {
+                format!("关联主程序可执行文件 \"{exe_name}\"")
+            }
+        }
+    }
+}
+
+impl fmt::Display for Evidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.description())
+    }
+}
+
+/// 残留项目的证据置信度等级（由后续安全分类器计算，扫描阶段默认为 [`Confidence::Unknown`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum Confidence {
+    /// 尚未经安全分类器评估。
+    #[default]
+    Unknown,
+    /// 高置信度（如明确路径指向安装目录、自有 Uninstall 键等）。
+    High,
+    /// 中置信度（名称精确匹配但缺少绝对路径引用证据）。
+    Medium,
+    /// 低置信度（弱关键词或宽泛名称命中）。
+    Low,
+}
+
+/// 残留项目的数据性质分类（用于将程序垃圾与用户个人数据强制隔离）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum DataNature {
+    /// 尚未经安全分类器分类。
+    #[default]
+    Unknown,
+    /// 程序本体、缓存、日志与配置残留。
+    ProgramResidue,
+    /// 用户存档、聊天记录、工程文件或浏览器配置等个人数据。
+    PersonalData,
+}
+
+/// 一条候选残留项目及其大小与证据链。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftoverItem {
+    /// 稳定唯一标识（基于类型与规范化位置生成）。
+    pub id: String,
+    /// 资源类型（文件、目录、注册表键、注册表值、快捷方式）。
+    pub kind: LeftoverKind,
+    /// 资源所在位置。
+    pub location: LeftoverLocation,
+    /// 占用字节数（注册表项默认为 `0`）。
+    pub size_bytes: u64,
+    /// 触发该候选项的证据链。
+    pub evidence: Vec<Evidence>,
+    /// 证据置信度（P1-3 扫描阶段默认填 [`Confidence::Unknown`]）。
+    pub confidence: Confidence,
+    /// 数据性质（P1-3 扫描阶段默认填 [`DataNature::Unknown`]）。
+    pub data_nature: DataNature,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,5 +539,59 @@ mod tests {
         let mut broken = base_app();
         broken.flags |= AppFlags::BROKEN_UNINSTALLER;
         assert_eq!(broken.category(), AppCategory::Broken);
+    }
+
+    #[test]
+    fn leftover_location_display_and_evidence_description() {
+        let fs_loc = LeftoverLocation::Path(PathBuf::from(r"C:\Program Files\DemoApp"));
+        assert_eq!(fs_loc.display_path(), r"C:\Program Files\DemoApp");
+
+        let wow_key = LeftoverLocation::Registry {
+            hive: RegistryHive::Hklm,
+            view: RegistryView::Wow6432,
+            key_path: r"SOFTWARE\DemoVendor\DemoApp".to_owned(),
+            value_name: None,
+        };
+        assert_eq!(
+            wow_key.display_path(),
+            r"HKLM\SOFTWARE\WOW6432Node\DemoVendor\DemoApp"
+        );
+
+        let run_val = LeftoverLocation::Registry {
+            hive: RegistryHive::Hkcu,
+            view: RegistryView::Default,
+            key_path: r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run".to_owned(),
+            value_name: Some("DemoApp".to_owned()),
+        };
+        assert_eq!(
+            run_val.display_path(),
+            r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run -> DemoApp"
+        );
+
+        let default_val = LeftoverLocation::Registry {
+            hive: RegistryHive::Hklm,
+            view: RegistryView::Native64,
+            key_path: r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\demo.exe".to_owned(),
+            value_name: Some(String::new()),
+        };
+        assert_eq!(
+            default_val.display_path(),
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\demo.exe -> (默认)"
+        );
+
+        assert_eq!(LeftoverKind::Shortcut.label(), "快捷方式");
+        assert!(!Evidence::PathEqualsInstallLocation.description().is_empty());
+        assert!(
+            Evidence::ValueReferencesInstallDir {
+                value_name: "InstallPath".into()
+            }
+            .description()
+            .contains("InstallPath")
+        );
+        assert!(
+            Evidence::UninstallKeySelf
+                .description()
+                .contains("Uninstall")
+        );
     }
 }
