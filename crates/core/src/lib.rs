@@ -71,16 +71,24 @@ pub use force_clean::{
     select_primary_exe_in_dir, validate_force_clean_target,
 };
 
+pub use leftovers::{
+    CompactMftIndex, DEFAULT_MAX_PATH_DEPTH, EnvPathTarget, EverythingDiagnosticStatus,
+    ExtendedRegistryOverride, LeftoverError, MatchTerms, MftEntry, MftError, MftIncrementalStats,
+    MftLeftoverScanOutput, MftMemoryBreakdown, MftPathMatch, MftRefreshReport, MftSessionIndex,
+    MftSessionSummary, ParsedServiceImage, RegistryRootOverride, ResolvedShortcutInfo, ScanContext,
+    ScanReport, ShortcutSearchDir, VolumeMftMeta, VolumeMftStatus, check_everything_cli_available,
+    classify_volume_for_mft, match_terms, mft_matches_to_leftover_items, packed_guid_to_standard,
+    parse_service_image_path, resolve_lnk_info, resolve_lnk_target, scan_leftovers,
+    search_mft_leftovers, search_mft_leftovers_and_evaluate,
+    search_mft_leftovers_via_worker_or_local, search_mft_leftovers_with_terms,
+    standard_guid_to_packed, worker_exec_mft_build_or_refresh,
+    worker_exec_mft_discover_portable_dirs, worker_exec_mft_query_leftovers,
+    worker_exec_mft_release,
+};
 #[cfg(debug_assertions)]
 pub use leftovers::{
     DebugTestObjectsReport, cleanup_debug_test_objects, create_debug_test_objects,
     default_debug_fixture_dir,
-};
-pub use leftovers::{
-    EnvPathTarget, ExtendedRegistryOverride, LeftoverError, MatchTerms, ParsedServiceImage,
-    RegistryRootOverride, ResolvedShortcutInfo, ScanContext, ScanReport, ShortcutSearchDir,
-    match_terms, packed_guid_to_standard, parse_service_image_path, resolve_lnk_info,
-    resolve_lnk_target, scan_leftovers, standard_guid_to_packed,
 };
 pub use logger::{
     DEFAULT_MAX_LOG_BACKUPS, DEFAULT_MAX_LOG_FILE_BYTES, LOGS_DIR_NAME, LogEntry, LogOutcome,
@@ -125,14 +133,18 @@ pub use search::{
 };
 pub use settings::{
     AppLanguage, AppSettings, AppTheme, DEFAULT_QUARANTINE_MAX_GB, MAX_QUARANTINE_MAX_GB,
-    MAX_RETENTION_DAYS, MIN_QUARANTINE_MAX_GB, MIN_RETENTION_DAYS, SETTINGS_FILE_NAME,
-    SettingsError, default_settings_path, settings_path_with,
+    MAX_RETENTION_DAYS, MFT_PORTABLE_SETTINGS_FILE_NAME, MIN_QUARANTINE_MAX_GB, MIN_RETENTION_DAYS,
+    MftPortableSettings, SETTINGS_FILE_NAME, SettingsError, default_mft_portable_settings_path,
+    default_settings_path, mft_portable_settings_path_with, settings_path_with,
 };
 pub use sources::{
-    AllSourcesScanResult, MergeExample, MergeOutput, MergeReason, SourceError, SourceStats,
-    WingetEntry, WingetLocalDbInfo, annotate_with_winget, inspect_local_state_dbs,
-    is_scoop_available, is_winget_available, scan_all_sources, scan_primary_sources,
-    uninstall_uwp_package, uninstall_uwp_package_with_progress,
+    AllSourcesScanResult, MAX_PORTABLE_SCAN_DEPTH, MergeExample, MergeOutput, MergeReason,
+    PORTABLE_SOURCE_BADGE, PortableMftDiscoveryResult, PortableScanResult, SourceError,
+    SourceStats, WingetEntry, WingetLocalDbInfo, annotate_with_winget,
+    discover_portable_dirs_from_mft, discover_portable_dirs_via_worker_or_local,
+    inspect_local_state_dbs, is_scoop_available, is_winget_available, read_pe_version_info,
+    scan_all_sources, scan_portable_apps, scan_portable_directories, scan_portable_with_mft,
+    scan_primary_sources, uninstall_uwp_package, uninstall_uwp_package_with_progress,
 };
 pub use trace::{
     ActiveTraceSession, DEFAULT_MSI_IDLE_WAIT_MS, DEFAULT_USN_MAX_RECORDS_PER_VOLUME,

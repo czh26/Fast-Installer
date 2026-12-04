@@ -14,6 +14,7 @@ pub mod debug_fixtures;
 pub mod env_path;
 pub mod files;
 pub mod firewall;
+pub mod mft;
 pub mod registry;
 pub mod services;
 pub mod shortcuts;
@@ -25,6 +26,16 @@ pub use debug_fixtures::{
     default_debug_fixture_dir,
 };
 pub use env_path::EnvPathTarget;
+pub use mft::{
+    CompactMftIndex, DEFAULT_MAX_PATH_DEPTH, EverythingDiagnosticStatus, MftEntry, MftError,
+    MftIncrementalStats, MftLeftoverScanOutput, MftMemoryBreakdown, MftPathMatch, MftRefreshReport,
+    MftSessionIndex, MftSessionSummary, VolumeMftMeta, VolumeMftStatus,
+    check_everything_cli_available, classify_volume_for_mft, mft_matches_to_leftover_items,
+    search_mft_leftovers, search_mft_leftovers_and_evaluate,
+    search_mft_leftovers_via_worker_or_local, search_mft_leftovers_with_terms,
+    worker_exec_mft_build_or_refresh, worker_exec_mft_discover_portable_dirs,
+    worker_exec_mft_query_leftovers, worker_exec_mft_release,
+};
 pub use registry::{packed_guid_to_standard, standard_guid_to_packed};
 pub use services::{ParsedServiceImage, parse_service_image_path};
 pub use shortcuts::{ResolvedShortcutInfo, resolve_lnk_info, resolve_lnk_target};

@@ -229,6 +229,59 @@ pub struct IpcVolumeUsnDelta {
     pub note: String,
 }
 
+/// Tier 2 NTFS MFT 单卷索引状态与跳过原因（供 IPC 传输）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcVolumeMftStatus {
+    /// 盘符（如 `"C:"`）。
+    pub drive: String,
+    /// 文件系统名称（如 `"NTFS"`、`"ReFS"`、`"FAT32"`）。
+    pub filesystem: String,
+    /// 若被跳过（非 NTFS / 网络盘 / 权限不足），给出简体中文原因；就绪时为 `None`。
+    pub skipped_reason: Option<String>,
+    /// 本卷索引的有效条目数。
+    pub indexed_count: u64,
+    /// 本卷当前的 USN 游标（`NextUsn`）。
+    pub next_usn: i64,
+    /// 本卷 `UsnJournalID`。
+    pub journal_id: u64,
+}
+
+/// Tier 2 MFT 检索命中的单条路径匹配结果（紧凑传输，仅返回命中的极少数路径）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcMftSearchMatch {
+    /// 完整路径文本。
+    pub path: String,
+    /// 是否为目录。
+    pub is_dir: bool,
+    /// 所属盘符。
+    pub volume_drive: String,
+    /// 命中的特征词。
+    pub matched_term: String,
+    /// 命中方式简体中文说明。
+    pub match_reason: String,
+    /// 是否精确匹配末端词。
+    pub is_exact_match: bool,
+    /// 是否仅命中发布者词。
+    pub is_publisher_only: bool,
+}
+
+/// Tier 2 MFT Worker 会话摘要统计。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcMftSessionSummary {
+    /// 总节点数。
+    pub total_entries: u64,
+    /// 活跃节点数。
+    pub live_entries: u64,
+    /// 估算堆内存字节数。
+    pub estimated_heap_bytes: u64,
+    /// 建库或最近一次增量刷新耗时（毫秒）。
+    pub build_or_refresh_ms: u64,
+    /// 是否刚经历了增量刷新。
+    pub refreshed_incrementally: bool,
+    /// 各卷状态报告。
+    pub volumes: Vec<IpcVolumeMftStatus>,
+}
+
 /// 主进程发往提权 Worker（或握手阶段反向发送）的请求负载。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
@@ -390,6 +443,23 @@ pub enum Request {
     },
     /// 提权通过 Restart Manager 重启资源管理器
     UnlockRestartExplorer { dry_run: bool },
+    /// Tier 2 NTFS MFT：构建或增量刷新提权 Worker 持有的会话级全盘 MFT 索引
+    MftBuildOrRefreshSession { force_rebuild: bool },
+    /// Tier 2 NTFS MFT：在提权 Worker 会话索引中按匹配词全盘检索残留候选路径
+    MftQueryLeftovers {
+        app_terms: Vec<String>,
+        publisher_terms: Vec<String>,
+        exe_names: Vec<String>,
+        install_dir_names: Vec<String>,
+        auto_refresh: bool,
+    },
+    /// Tier 2 NTFS MFT：在提权 Worker 会话索引中发现含 `.exe` 且未被现有安装列表覆盖的候选便携目录
+    MftDiscoverPortableDirs {
+        covered_dirs: Vec<String>,
+        auto_refresh: bool,
+    },
+    /// Tier 2 NTFS MFT：显式释放提权 Worker 持有的会话级 MFT 内存索引
+    MftReleaseSession,
     /// Debug 专用：创建或清理名为 `FastUninstallerTest_*` 的管理员手测系统对象
     #[cfg(debug_assertions)]
     DebugSetupTestObjects {
@@ -540,6 +610,20 @@ pub enum Response {
         access_denied: bool,
         dry_run: bool,
         message: String,
+    },
+    /// 对 [`Request::MftBuildOrRefreshSession`] 或 [`Request::MftReleaseSession`] 的结果
+    MftSessionResult { summary: IpcMftSessionSummary },
+    /// 对 [`Request::MftQueryLeftovers`] 的紧凑命中结果
+    MftQueryLeftoversResult {
+        matches: Vec<IpcMftSearchMatch>,
+        summary: IpcMftSessionSummary,
+        query_elapsed_ms: u64,
+    },
+    /// 对 [`Request::MftDiscoverPortableDirs`] 的绿色便携软件候选目录列表
+    MftDiscoverPortableDirsResult {
+        candidate_dirs: Vec<String>,
+        summary: IpcMftSessionSummary,
+        query_elapsed_ms: u64,
     },
     /// Debug 专用测试对象操作结果
     #[cfg(debug_assertions)]
@@ -885,6 +969,21 @@ mod tests {
                 dry_run: true,
             },
             Request::UnlockRestartExplorer { dry_run: true },
+            Request::MftBuildOrRefreshSession {
+                force_rebuild: true,
+            },
+            Request::MftQueryLeftovers {
+                app_terms: vec!["7-Zip".to_owned()],
+                publisher_terms: vec!["Igor Pavlov".to_owned()],
+                exe_names: vec!["7zFM.exe".to_owned()],
+                install_dir_names: vec!["7-Zip".to_owned()],
+                auto_refresh: true,
+            },
+            Request::MftDiscoverPortableDirs {
+                covered_dirs: vec![r"C:\Program Files\7-Zip".to_owned()],
+                auto_refresh: false,
+            },
+            Request::MftReleaseSession,
             Request::Shutdown,
         ];
 
@@ -1054,6 +1153,55 @@ mod tests {
                 access_denied: false,
                 dry_run: false,
                 message: "已重命名".to_owned(),
+            },
+            Response::MftSessionResult {
+                summary: IpcMftSessionSummary {
+                    total_entries: 1024,
+                    live_entries: 1000,
+                    estimated_heap_bytes: 65536,
+                    build_or_refresh_ms: 42,
+                    refreshed_incrementally: false,
+                    volumes: vec![IpcVolumeMftStatus {
+                        drive: "C:".to_owned(),
+                        filesystem: "NTFS".to_owned(),
+                        skipped_reason: None,
+                        indexed_count: 1000,
+                        next_usn: 8192,
+                        journal_id: 1,
+                    }],
+                },
+            },
+            Response::MftQueryLeftoversResult {
+                matches: vec![IpcMftSearchMatch {
+                    path: r"C:\Users\Demo\AppData\Roaming\7-Zip".to_owned(),
+                    is_dir: true,
+                    volume_drive: "C:".to_owned(),
+                    matched_term: "7-Zip".to_owned(),
+                    match_reason: "Tier 2 MFT 索引命中目录名".to_owned(),
+                    is_exact_match: true,
+                    is_publisher_only: false,
+                }],
+                summary: IpcMftSessionSummary {
+                    total_entries: 1024,
+                    live_entries: 1000,
+                    estimated_heap_bytes: 65536,
+                    build_or_refresh_ms: 5,
+                    refreshed_incrementally: true,
+                    volumes: Vec::new(),
+                },
+                query_elapsed_ms: 12,
+            },
+            Response::MftDiscoverPortableDirsResult {
+                candidate_dirs: vec![r"D:\Tools\Sysinternals".to_owned()],
+                summary: IpcMftSessionSummary {
+                    total_entries: 1024,
+                    live_entries: 1000,
+                    estimated_heap_bytes: 65536,
+                    build_or_refresh_ms: 5,
+                    refreshed_incrementally: true,
+                    volumes: Vec::new(),
+                },
+                query_elapsed_ms: 18,
             },
             Response::Ack,
             Response::Error {

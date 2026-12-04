@@ -8,6 +8,10 @@ pub mod client;
 pub mod pipe;
 pub mod protocol;
 
+pub use crate::leftovers::mft::{
+    worker_exec_mft_build_or_refresh, worker_exec_mft_discover_portable_dirs,
+    worker_exec_mft_query_leftovers, worker_exec_mft_release,
+};
 pub use crate::unlock::{
     worker_exec_unlock_close_handle, worker_exec_unlock_deep_probe, worker_exec_unlock_end_process,
     worker_exec_unlock_move_or_rename, worker_exec_unlock_rename_on_reboot,
@@ -15,9 +19,10 @@ pub use crate::unlock::{
 };
 pub use client::ElevatedClient;
 pub use protocol::{
-    IpcFileOpMode, IpcRegKeyEntry, IpcRegValue, IpcUsnFileEvent, IpcUsnFileId, IpcVolumeUsnCursor,
-    IpcVolumeUsnDelta, IpcVolumeUsnState, MAX_FRAME_SIZE, PROTOCOL_VERSION, RegistryHive,
-    RegistryView, Request, RequestEnvelope, Response, ResponseEnvelope, UserContext,
+    IpcFileOpMode, IpcMftSearchMatch, IpcMftSessionSummary, IpcRegKeyEntry, IpcRegValue,
+    IpcUsnFileEvent, IpcUsnFileId, IpcVolumeMftStatus, IpcVolumeUsnCursor, IpcVolumeUsnDelta,
+    IpcVolumeUsnState, MAX_FRAME_SIZE, PROTOCOL_VERSION, RegistryHive, RegistryView, Request,
+    RequestEnvelope, Response, ResponseEnvelope, UserContext,
 };
 
 use thiserror::Error;

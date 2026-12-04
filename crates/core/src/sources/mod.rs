@@ -6,10 +6,12 @@
 //! - [`scoop`]：Scoop 本地 `apps\*\current\manifest.json` 扫描器；
 //! - [`chocolatey`]：Chocolatey 本地 `lib\*\*.nuspec` 扫描器；
 //! - [`winget`]：Winget 来源标注器（后台 CLI 刷新 + 本地 `winget_index.bin` 缓存）；
+//! - [`portable`]：绿色便携软件目录扫描与 Tier 2 MFT 辅助发现；
 //! - [`merge`]：保守实体归并去重引擎。
 
 pub mod chocolatey;
 pub mod merge;
+pub mod portable;
 pub mod scoop;
 pub mod uwp;
 pub mod winget;
@@ -29,6 +31,11 @@ use winget::{
 
 pub use chocolatey::{ChocolateyScanResult, scan_chocolatey_apps};
 pub use merge::{MergeExample, MergeOutput, MergeReason, annotate_with_winget};
+pub use portable::{
+    MAX_PORTABLE_SCAN_DEPTH, PORTABLE_SOURCE_BADGE, PortableMftDiscoveryResult, PortableScanResult,
+    discover_portable_dirs_from_mft, discover_portable_dirs_via_worker_or_local,
+    read_pe_version_info, scan_portable_apps, scan_portable_directories, scan_portable_with_mft,
+};
 pub use scoop::{ScoopRoot, ScoopScanResult, is_scoop_available, scan_scoop_apps};
 pub use uwp::{
     UwpScanResult, UwpUninstallReport, scan_uwp_apps, uninstall_uwp_package,

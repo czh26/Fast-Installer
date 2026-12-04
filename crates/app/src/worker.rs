@@ -12,10 +12,13 @@ use uninstaller_core::ipc::protocol::{read_frame, write_frame};
 use uninstaller_core::ipc::{
     IpcError, PROTOCOL_VERSION, Request, RequestEnvelope, Response, ResponseEnvelope, UserContext,
     enable_worker_privileges, execute_delete_registry_key, spawn_parent_watchdog,
-    worker_exec_unlock_close_handle, worker_exec_unlock_deep_probe, worker_exec_unlock_end_process,
+    worker_exec_mft_build_or_refresh, worker_exec_mft_discover_portable_dirs,
+    worker_exec_mft_query_leftovers, worker_exec_mft_release, worker_exec_unlock_close_handle,
+    worker_exec_unlock_deep_probe, worker_exec_unlock_end_process,
     worker_exec_unlock_move_or_rename, worker_exec_unlock_rename_on_reboot,
     worker_exec_unlock_restart_explorer,
 };
+use uninstaller_core::leftovers::mft::MftSessionIndex;
 #[cfg(debug_assertions)]
 use uninstaller_core::quarantine::worker_exec_debug_setup_test_objects;
 use uninstaller_core::quarantine::{
@@ -223,6 +226,7 @@ pub fn run_elevated_worker(args: WorkerArgs) -> Result<(), IpcError> {
         }
     }
 
+    let mut mft_session: Option<MftSessionIndex> = None;
     loop {
         let req_env: RequestEnvelope = match pipe.read_frame_with_timeout(WORKER_IDLE_TIMEOUT) {
             Ok(env) => env,
@@ -257,7 +261,7 @@ pub fn run_elevated_worker(args: WorkerArgs) -> Result<(), IpcError> {
         }
 
         let is_shutdown = matches!(req_env.payload, Request::Shutdown);
-        let resp_payload = dispatch_request(req_env.user_ctx, req_env.payload);
+        let resp_payload = dispatch_request(req_env.user_ctx, req_env.payload, &mut mft_session);
         let resp_env = ResponseEnvelope {
             version: PROTOCOL_VERSION,
             id: req_env.id,
@@ -273,10 +277,17 @@ pub fn run_elevated_worker(args: WorkerArgs) -> Result<(), IpcError> {
     Ok(())
 }
 
-fn dispatch_request(user_ctx: UserContext, payload: Request) -> Response {
+fn dispatch_request(
+    user_ctx: UserContext,
+    payload: Request,
+    mft_session: &mut Option<MftSessionIndex>,
+) -> Response {
     match payload {
         Request::Ping => Response::Pong,
-        Request::Shutdown => Response::Ack,
+        Request::Shutdown => {
+            let _ = worker_exec_mft_release(mft_session);
+            Response::Ack
+        }
         Request::DeleteRegistryKey {
             hive,
             view,
@@ -567,6 +578,28 @@ fn dispatch_request(user_ctx: UserContext, payload: Request) -> Response {
             &install_dir,
             cleanup_only,
         )),
+        Request::MftBuildOrRefreshSession { force_rebuild } => {
+            worker_exec_mft_build_or_refresh(mft_session, force_rebuild)
+        }
+        Request::MftQueryLeftovers {
+            app_terms,
+            publisher_terms,
+            exe_names,
+            install_dir_names,
+            auto_refresh,
+        } => worker_exec_mft_query_leftovers(
+            mft_session,
+            &app_terms,
+            &publisher_terms,
+            &exe_names,
+            &install_dir_names,
+            auto_refresh,
+        ),
+        Request::MftDiscoverPortableDirs {
+            covered_dirs,
+            auto_refresh,
+        } => worker_exec_mft_discover_portable_dirs(mft_session, &covered_dirs, auto_refresh),
+        Request::MftReleaseSession => worker_exec_mft_release(mft_session),
         Request::Handshake { .. } => Response::Error {
             code: 4002,
             message: "连接已完成握手，禁止重复发送 Handshake".to_owned(),
