@@ -83,7 +83,7 @@ fn elevated_worker_binary_smoke_test() {
         }
     ));
 
-    // 3. RunProcessAndWait 占位返回
+    // 3. RunProcessAndWait 真实 Job Object 进程树执行
     write_frame(
         &mut pipe,
         &RequestEnvelope {
@@ -91,10 +91,11 @@ fn elevated_worker_binary_smoke_test() {
             id: 3,
             user_ctx: user_ctx.clone(),
             payload: Request::RunProcessAndWait {
-                file: "dummy.exe".to_owned(),
-                params: "/S".to_owned(),
+                file: "cmd.exe".to_owned(),
+                params: "/c exit 0".to_owned(),
                 working_dir: None,
-                timeout_ms: Some(1000),
+                timeout_ms: Some(5000),
+                wait_msi_mutex: false,
             },
         },
     )
@@ -106,24 +107,49 @@ fn elevated_worker_binary_smoke_test() {
         proc_res.payload,
         Response::ProcessWaitResult {
             exit_code: 0,
+            peak_processes,
+            total_processes_spawned,
             timed_out: false,
+            cancelled: false,
             ..
-        }
+        } if peak_processes >= 1 && total_processes_spawned >= 1
     ));
+
+    // 3b. 不存在的可执行文件应真实返回错误，而非占位成功
+    write_frame(
+        &mut pipe,
+        &RequestEnvelope {
+            version: PROTOCOL_VERSION,
+            id: 4,
+            user_ctx: user_ctx.clone(),
+            payload: Request::RunProcessAndWait {
+                file: "nonexistent_fast_uninstaller_smoke_test_binary.exe".to_owned(),
+                params: String::new(),
+                working_dir: None,
+                timeout_ms: Some(1000),
+                wait_msi_mutex: false,
+            },
+        },
+    )
+    .expect("发送无效 RunProcessAndWait 失败");
+    let missing_res: ResponseEnvelope =
+        read_frame(&mut pipe).expect("读取无效 RunProcessAndWait 响应失败");
+    assert_eq!(missing_res.id, 4);
+    assert!(matches!(missing_res.payload, Response::Error { .. }));
 
     // 4. Shutdown -> Ack
     write_frame(
         &mut pipe,
         &RequestEnvelope {
             version: PROTOCOL_VERSION,
-            id: 4,
+            id: 5,
             user_ctx,
             payload: Request::Shutdown,
         },
     )
     .expect("发送 Shutdown 失败");
     let ack: ResponseEnvelope = read_frame(&mut pipe).expect("读取 Shutdown Ack 失败");
-    assert_eq!(ack.id, 4);
+    assert_eq!(ack.id, 5);
     assert_eq!(ack.payload, Response::Ack);
 
     drop(pipe);
