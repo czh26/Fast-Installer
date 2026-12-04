@@ -441,6 +441,9 @@ fn full_e2e_uninstall_scan_safety_quarantine_logger_and_byte_exact_undo() {
             app_paths_base: app_paths_base_rel,
             run_bases: vec![run_base_rel],
         }]),
+        extended_registry_override: None,
+        scan_system_objects: false,
+        msi_uninstaller_finished: false,
         is_elevated: false,
         installed_apps: vec![target_app.clone(), sibling_app],
     };

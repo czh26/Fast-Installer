@@ -300,16 +300,16 @@ impl BatchLeftoverRowView {
             evidence_list.join("；")
         };
         let blocked = !entry.verdict.allowed;
-        let reason = if blocked {
+        let reason = if blocked || !entry.verdict.reasons.is_empty() {
             entry.verdict.reasons.join("；")
         } else {
             String::new()
         };
 
         let size_text = if entry.item.size_bytes == 0
-            && matches!(
+            && !matches!(
                 entry.item.kind,
-                LeftoverKind::RegKey | LeftoverKind::RegValue
+                LeftoverKind::File | LeftoverKind::Dir | LeftoverKind::Shortcut
             ) {
             String::new()
         } else {
@@ -318,7 +318,7 @@ impl BatchLeftoverRowView {
 
         Self {
             id: entry.item.id.clone(),
-            kind_label: leftover_kind_label(entry.item.kind).to_owned(),
+            kind_label: entry.item.kind.label().to_owned(),
             location: entry.item.location.display_path(),
             size_text,
             evidence_summary,
@@ -1106,14 +1106,4 @@ fn build_group_rows(
             BatchLeftoverRowView::from_evaluated(entry, group_idx, checked)
         })
         .collect()
-}
-
-fn leftover_kind_label(kind: LeftoverKind) -> &'static str {
-    match kind {
-        LeftoverKind::Dir => "目录",
-        LeftoverKind::File => "文件",
-        LeftoverKind::Shortcut => "快捷方式",
-        LeftoverKind::RegKey => "注册表键",
-        LeftoverKind::RegValue => "注册表值",
-    }
 }

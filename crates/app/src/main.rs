@@ -1548,17 +1548,16 @@ fn spawn_broken_removal_execute(ui: &AppWindow) {
 }
 
 fn leftover_kind_label(kind: LeftoverKind) -> &'static str {
-    match kind {
-        LeftoverKind::Dir => "目录",
-        LeftoverKind::File => "文件",
-        LeftoverKind::Shortcut => "快捷方式",
-        LeftoverKind::RegKey => "注册表键",
-        LeftoverKind::RegValue => "注册表值",
-    }
+    kind.label()
 }
 
 fn leftover_size_text(size_bytes: u64, kind: LeftoverKind) -> String {
-    if size_bytes == 0 && matches!(kind, LeftoverKind::RegKey | LeftoverKind::RegValue) {
+    if size_bytes == 0
+        && !matches!(
+            kind,
+            LeftoverKind::File | LeftoverKind::Dir | LeftoverKind::Shortcut
+        )
+    {
         return String::new();
     }
     if size_bytes == 0 {
@@ -1615,7 +1614,7 @@ fn to_leftover_row_ui_checked(
         evidence_list.join("；")
     };
     let blocked = !entry.verdict.allowed;
-    let reason = if blocked {
+    let reason = if blocked || !entry.verdict.reasons.is_empty() {
         entry.verdict.reasons.join("；")
     } else {
         String::new()
@@ -2092,12 +2091,61 @@ fn open_leftover_location(ui: &AppWindow, loc: &str) {
         || upper.starts_with("HKEY_CURRENT_USER\\")
         || upper.starts_with("HKEY_CLASSES_ROOT\\")
     {
-        let reg_part = trimmed.split(" -> ").next().unwrap_or(trimmed);
+        let reg_part = trimmed
+            .split(" -> ")
+            .next()
+            .unwrap_or(trimmed)
+            .split(" [")
+            .next()
+            .unwrap_or(trimmed);
         let dummy_app = InstalledApp {
             registry_path: reg_part.to_owned(),
             ..Default::default()
         };
         spawn_open_regedit(ui, dummy_app);
+        return;
+    }
+
+    if trimmed.starts_with("服务")
+        || trimmed.starts_with("计划任务:")
+        || trimmed.starts_with("防火墙规则")
+    {
+        if let Some((_, rhs)) = trimmed.split_once(" -> ") {
+            let candidate = rhs.trim();
+            let p = PathBuf::from(candidate);
+            if p.exists() {
+                open_dir_in_explorer(ui, p);
+                return;
+            }
+            if let Some(parent) = p.parent()
+                && parent.exists()
+            {
+                open_dir_in_explorer(ui, parent.to_path_buf());
+                return;
+            }
+        }
+        if trimmed.starts_with("服务")
+            && let Some((_, rest)) = trimmed.split_once(':')
+        {
+            let svc_name = rest
+                .trim()
+                .split(" -> ")
+                .next()
+                .unwrap_or("")
+                .split(" [")
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !svc_name.is_empty() {
+                let dummy_app = InstalledApp {
+                    registry_path: format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{svc_name}"),
+                    ..Default::default()
+                };
+                spawn_open_regedit(ui, dummy_app);
+                return;
+            }
+        }
+        ui.set_status_text(format!("系统级对象暂不支持直接定位文件：{trimmed}").into());
         return;
     }
 

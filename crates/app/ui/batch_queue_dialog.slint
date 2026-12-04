@@ -536,9 +536,12 @@ component BatchLeftoverItemRow inherits Rectangle {
     callback open-location(string);
 
     private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    private property <bool> has-danger-warning: !root.item.blocked && root.item.reason != "";
     private property <string> tip-text: root.item.blocked && root.item.reason != ""
         ? (root.item.location + "\n\n阻止原因: " + root.item.reason + "\n证据: " + root.item.evidence-full)
-        : (root.item.location + "\n\n证据: " + root.item.evidence-full);
+        : (root.has-danger-warning
+            ? (root.item.location + "\n\n高风险警告: " + root.item.reason + "\n证据: " + root.item.evidence-full)
+            : (root.item.location + "\n\n证据: " + root.item.evidence-full));
 
     min-height: 46px;
     background: mod(root.row-index, 2) == 0
@@ -561,11 +564,11 @@ component BatchLeftoverItemRow inherits Rectangle {
         }
 
         Rectangle {
-            width: 66px;
+            width: 92px;
             height: 20px;
             y: (parent.height - self.height) / 2;
             border-radius: 4px;
-            background: root.item.blocked
+            background: (root.item.blocked || root.has-danger-warning)
                 ? (root.dark ? #EF444428 : #FEE2E2)
                 : (root.dark ? #FFFFFF14 : #E5E7EB);
 
@@ -573,7 +576,7 @@ component BatchLeftoverItemRow inherits Rectangle {
                 text: root.item.kind-label;
                 font-size: 10.5px;
                 font-weight: 600;
-                color: root.item.blocked
+                color: (root.item.blocked || root.has-danger-warning)
                     ? (root.dark ? #FCA5A5 : #B91C1C)
                     : Palette.foreground;
                 horizontal-alignment: center;
@@ -603,9 +606,12 @@ component BatchLeftoverItemRow inherits Rectangle {
                 Text {
                     text: root.item.blocked && root.item.reason != ""
                         ? ("⛔ 阻止原因: " + root.item.reason)
-                        : root.item.evidence-summary;
+                        : (root.has-danger-warning
+                            ? root.item.reason
+                            : root.item.evidence-summary);
                     font-size: 11px;
-                    color: root.item.blocked
+                    font-weight: root.has-danger-warning ? 600 : 400;
+                    color: (root.item.blocked || root.has-danger-warning)
                         ? (root.dark ? #FCA5A5 : #B91C1C)
                         : (root.dark ? #9CA3AF : #6B7280);
                     overflow: elide;

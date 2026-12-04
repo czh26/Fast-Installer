@@ -872,7 +872,12 @@ pub fn execute_checked_cleanup(
                 .unwrap_or_else(|| "清理失败（未知原因）".to_owned());
             let fs_path = match &item.location {
                 LeftoverLocation::Path(p) => Some(p.clone()),
-                LeftoverLocation::Registry { .. } => None,
+                LeftoverLocation::Registry { .. }
+                | LeftoverLocation::Service { .. }
+                | LeftoverLocation::ScheduledTask { .. }
+                | LeftoverLocation::FirewallRule { .. }
+                | LeftoverLocation::EnvPathSegment { .. }
+                | LeftoverLocation::SharedDllRef { .. } => None,
             };
             let can_reboot =
                 fs_path.as_ref().is_some_and(|p| p.exists()) && is_lock_or_access_failure(&err_msg);

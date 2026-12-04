@@ -105,17 +105,32 @@ component LeftoverItemRow inherits Rectangle {
     private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
     private property <bool> show-details: false;
 
+    private property <bool> has-danger-warning: !root.item.blocked && root.item.reason != "";
+
     pure function kind-icon(kind-label: string) -> string {
         if (kind-label == "目录") { return "📁"; }
         if (kind-label == "文件") { return "📄"; }
         if (kind-label == "快捷方式") { return "🔗"; }
         if (kind-label == "注册表键") { return "🗝"; }
+        if (kind-label == "注册表值") { return "🔑"; }
+        if (kind-label == "系统服务") { return "⚙"; }
+        if (kind-label == "计划任务") { return "⏱"; }
+        if (kind-label == "防火墙规则") { return "🛡"; }
+        if (kind-label == "环境变量PATH") { return "🌐"; }
+        if (kind-label == "共享DLL计数") { return "🧩"; }
+        if (kind-label == "文件关联") { return "📎"; }
+        if (kind-label == "右键菜单") { return "📋"; }
+        if (kind-label == "COM 组件") { return "🔌"; }
+        if (kind-label == "MSI 残留") { return "📦"; }
+        if (kind-label == "MUI/兼容痕迹") { return "🧾"; }
         return "🔑";
     }
 
     private property <string> tip-text: root.item.blocked && root.item.reason != ""
         ? (root.item.location + "\n\n阻止原因: " + root.item.reason + "\n完整证据: " + root.item.evidence-full)
-        : (root.item.location + "\n\n完整证据: " + root.item.evidence-full);
+        : (root.has-danger-warning
+            ? (root.item.location + "\n\n高风险警告: " + root.item.reason + "\n完整证据: " + root.item.evidence-full)
+            : (root.item.location + "\n\n完整证据: " + root.item.evidence-full));
 
     min-height: root.show-details ? 74px : 48px;
     background: mod(root.row-index, 2) == 0
@@ -140,11 +155,11 @@ component LeftoverItemRow inherits Rectangle {
             }
 
             Rectangle {
-                width: 86px;
+                width: 102px;
                 height: 22px;
                 y: (parent.height - self.height) / 2;
                 border-radius: 4px;
-                background: root.item.blocked
+                background: (root.item.blocked || root.has-danger-warning)
                     ? (root.dark ? #EF444428 : #FEE2E2)
                     : (root.dark ? #FFFFFF14 : #E5E7EB);
 
@@ -152,7 +167,7 @@ component LeftoverItemRow inherits Rectangle {
                     text: root.kind-icon(root.item.kind-label) + " " + root.item.kind-label;
                     font-size: 10.5px;
                     font-weight: 600;
-                    color: root.item.blocked
+                    color: (root.item.blocked || root.has-danger-warning)
                         ? (root.dark ? #FCA5A5 : #B91C1C)
                         : Palette.foreground;
                     horizontal-alignment: center;
@@ -189,9 +204,12 @@ component LeftoverItemRow inherits Rectangle {
                     Text {
                         text: root.item.blocked && root.item.reason != ""
                             ? ("⛔ 阻止原因: " + root.item.reason)
-                            : ("证据: " + root.item.evidence-summary + "（点击可展开完整证据）");
+                            : (root.has-danger-warning
+                                ? root.item.reason
+                                : ("证据: " + root.item.evidence-summary + "（点击可展开完整证据）"));
                         font-size: 11px;
-                        color: root.item.blocked
+                        font-weight: root.has-danger-warning ? 600 : 400;
+                        color: (root.item.blocked || root.has-danger-warning)
                             ? (root.dark ? #FCA5A5 : #B91C1C)
                             : (root.dark ? #9CA3AF : #6B7280);
                         overflow: elide;
@@ -243,6 +261,14 @@ component LeftoverItemRow inherits Rectangle {
                 if root.item.blocked && root.item.reason != "" : Text {
                     text: "安全引擎阻断原因：" + root.item.reason;
                     font-size: 11px;
+                    color: root.dark ? #FCA5A5 : #B91C1C;
+                    wrap: word-wrap;
+                }
+
+                if root.has-danger-warning : Text {
+                    text: root.item.reason;
+                    font-size: 11px;
+                    font-weight: 600;
                     color: root.dark ? #FCA5A5 : #B91C1C;
                     wrap: word-wrap;
                 }
