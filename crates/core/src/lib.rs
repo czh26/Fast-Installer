@@ -3,12 +3,14 @@
 //! - [`cache`]：便携模式数据目录解析、图标像素与目录真实体积磁盘缓存
 //! - [`enrich`]：后台图标提取（RGBA）与低优先级目录真实体积计算
 //! - [`registry`]：从注册表并行枚举已安装程序
+//! - [`broken_entry`]：失效卸载条目的安全校验、备份导出、注册表定位与清理
 //! - [`uninstall`]：解析、启动并基于 Job Object 等待卸载进程树
 //! - [`unlock`]：基于 Restart Manager 探测与安全解除文件占用
 //! - [`leftovers`]：只读残留扫描引擎（文件、快捷方式与注册表）
 //! - [`search`]：多音字拼音与 `nucleo` 模糊打分搜索引擎
 //! - [`ipc`]：普通权限主进程与提权 Worker 之间的安全命名管道 IPC
 
+pub mod broken_entry;
 pub mod cache;
 pub mod enrich;
 pub mod ipc;
@@ -19,6 +21,11 @@ pub mod search;
 pub mod uninstall;
 pub mod unlock;
 
+pub use broken_entry::{
+    BrokenEntryError, BrokenEntryRemovalReport, check_broken_entry_eligible, default_backup_dir,
+    default_data_dir, format_regedit_last_key, open_in_regedit, plan_backup_file_path,
+    remove_broken_entry,
+};
 pub use cache::{
     CacheError, DIR_SIZE_CACHE_HEADER, DirSizeCache, ICON_CACHE_HEADER, IconCache, IconPixels,
     PORTABLE_FLAG_FILE, cache_dir, compute_dir_size_cache_key, compute_icon_cache_key, data_dir,

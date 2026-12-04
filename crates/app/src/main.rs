@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -14,18 +15,31 @@ use std::time::Instant;
 
 use slint::{Image, Model, ModelRc, SharedString, VecModel};
 use uninstaller_core::ipc::{ElevatedClient, IpcError};
+use uninstaller_core::uninstall::expand_env;
 use uninstaller_core::{
-    AppCategory, AppFlags, CommandSpec, InstalledApp, Locker, LockerAppType, RunOptions,
-    RunOutcome, UninstallCompletionStatus, UninstallError, find_lockers, registry,
+    AppCategory, AppFlags, BrokenEntryError, CommandSpec, InstalledApp, Locker, LockerAppType,
+    RunOptions, RunOutcome, Scope, UninstallCompletionStatus, UninstallError,
+    check_broken_entry_eligible, find_lockers, open_in_regedit, registry, remove_broken_entry,
     run_and_wait_tree, shutdown_lockers,
 };
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::{HSTRING, PCWSTR, w};
 
 slint::include_modules!();
 
 /// `AppRowUi::row_status`：普通条目。
 const ROW_STATUS_NORMAL: i32 = 0;
+/// `AppRowUi::row_status`：最近 7 天新安装。
+const ROW_STATUS_RECENT: i32 = 1;
 /// `AppRowUi::row_status`：失效条目。
 const ROW_STATUS_BROKEN: i32 = 2;
+
+/// 体积筛选阈值：`1 GB = 1024 * 1024 KB`。
+const SIZE_1GB_KB: u64 = 1024 * 1024;
+/// 最近安装高亮与筛选天数上限。
+const RECENT_INSTALL_DAYS: i64 = 7;
 
 /// 预先构建的小写排序键，避免每次排序重复调用 `to_lowercase()`。
 #[derive(Debug, Clone)]
@@ -33,6 +47,39 @@ struct SortKeys {
     name_lc: String,
     publisher_lc: String,
     version_lc: String,
+}
+
+/// 顶部分类标签统计计数（四者之和严格等于总扫描条目数）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CategoryCounts {
+    apps: usize,
+    system_components: usize,
+    hidden_and_updates: usize,
+    broken: usize,
+}
+
+impl CategoryCounts {
+    fn for_category(self, category: AppCategory) -> usize {
+        match category {
+            AppCategory::Apps => self.apps,
+            AppCategory::SystemComponents => self.system_components,
+            AppCategory::HiddenAndUpdates => self.hidden_and_updates,
+            AppCategory::Broken => self.broken,
+        }
+    }
+
+    #[cfg(test)]
+    fn total(self) -> usize {
+        self.apps + self.system_components + self.hidden_and_updates + self.broken
+    }
+}
+
+/// 快捷筛选胶囊组合状态（支持多选叠加）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct QuickFilters {
+    recent_7d: bool,
+    gt_1gb: bool,
+    broken: bool,
 }
 
 /// 等待用户确认占用的待卸载上下文。
@@ -46,18 +93,28 @@ struct PendingUninstall {
 /// UI 线程上的应用状态。
 struct State {
     apps: Vec<InstalledApp>,
-    /// 预先构建的基础 UI 行缓存，搜索/排序时直接复用，避免重复 `format!`。
+    /// 预先构建的基础 UI 行缓存，搜索/排序/切标签时直接复用，避免重复 `format!`。
     cached_rows: Vec<AppRowUi>,
     /// 预先算好的小写搜索键（名称 + 发布者），避免每次输入都重新 `to_lowercase()`。
     search_keys: Vec<String>,
     /// 预先算好的小写排序键。
     sort_keys: Vec<SortKeys>,
-    /// 勾选状态集合（保存 `app_id`，即 `apps` 下标），搜索过滤/排序/清空搜索后不丢失。
+    /// 各分类计数。
+    counts: CategoryCounts,
+    /// 当前激活的分类标签。
+    active_category: AppCategory,
+    /// 当前激活的快捷筛选胶囊。
+    filters: QuickFilters,
+    /// 本地当前日期 `(year, month, day)`，用于计算最近 7 天安装。
+    today: (i32, u32, u32),
+    /// 勾选状态集合（保存 `app_id`，即 `apps` 下标），搜索过滤/排序/清空搜索/切换分类后不丢失。
     checked: HashSet<usize>,
     /// 单层扁平列表模型，直接交给 Slint `ListView` 虚拟化渲染。
     rows_model: Rc<VecModel<AppRowUi>>,
     /// 当前显示的行 -> `apps` 下标
     visible: Vec<usize>,
+    /// 当前选中的 `app_id`（`apps` 下标）。
+    selected_app_id: Option<usize>,
     query: String,
     sort: Option<(i32, bool)>,
     scan_ms: f64,
@@ -65,6 +122,8 @@ struct State {
     elevated_client: Arc<ElevatedClient>,
     /// 等待占用确认弹窗的数据。
     pending_uninstall: Option<PendingUninstall>,
+    /// 等待确认删除的失效条目。
+    pending_broken_removal: Option<InstalledApp>,
     /// 当前正在等待的卸载器取消令牌。
     uninstall_cancel: Option<Arc<AtomicBool>>,
 }
@@ -76,14 +135,20 @@ impl Default for State {
             cached_rows: Vec::new(),
             search_keys: Vec::new(),
             sort_keys: Vec::new(),
+            counts: CategoryCounts::default(),
+            active_category: AppCategory::Apps,
+            filters: QuickFilters::default(),
+            today: local_today(),
             checked: HashSet::new(),
             rows_model: Rc::new(VecModel::default()),
             visible: Vec::new(),
+            selected_app_id: None,
             query: String::new(),
             sort: None,
             scan_ms: 0.0,
             elevated_client: Arc::new(ElevatedClient::new()),
             pending_uninstall: None,
+            pending_broken_removal: None,
             uninstall_cancel: None,
         }
     }
@@ -98,10 +163,191 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| f(&mut s.borrow_mut()))
 }
 
+fn local_today() -> (i32, u32, u32) {
+    // SAFETY: `GetLocalTime` 为线程安全、无前置条件的 Win32 本地时间读取。
+    let st = unsafe { GetLocalTime() };
+    (
+        i32::from(st.wYear),
+        u32::from(st.wMonth),
+        u32::from(st.wDay),
+    )
+}
+
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = i64::from(year) - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_ymd(raw: &str) -> Option<(i32, u32, u32)> {
+    let trimmed = raw.trim();
+    let mut parts = trimmed.split('-');
+    let y: i32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&m) {
+        return None;
+    }
+    let max_day = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if d == 0 || d > max_day {
+        return None;
+    }
+    Some((y, m, d))
+}
+
+fn is_installed_within_days(install_date: &str, today: (i32, u32, u32), max_days: i64) -> bool {
+    let Some((y, m, d)) = parse_ymd(install_date) else {
+        return false;
+    };
+    let diff = days_from_civil(today.0, today.1, today.2) - days_from_civil(y, m, d);
+    (0..=max_days).contains(&diff)
+}
+
+fn category_from_index(idx: i32) -> AppCategory {
+    match idx {
+        1 => AppCategory::SystemComponents,
+        2 => AppCategory::HiddenAndUpdates,
+        3 => AppCategory::Broken,
+        _ => AppCategory::Apps,
+    }
+}
+
+fn category_label(category: AppCategory) -> &'static str {
+    match category {
+        AppCategory::Apps => "全部应用",
+        AppCategory::SystemComponents => "系统组件",
+        AppCategory::HiddenAndUpdates => "隐藏与更新",
+        AppCategory::Broken => "失效条目",
+    }
+}
+
+fn resolve_existing_install_location(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let direct = Path::new(trimmed);
+    if direct.exists() {
+        return Some(direct.to_path_buf());
+    }
+    let unquoted = trimmed.trim_matches('"').trim();
+    if !unquoted.is_empty() {
+        let p = Path::new(unquoted);
+        if p.exists() {
+            return Some(p.to_path_buf());
+        }
+        let expanded = expand_env(unquoted);
+        if !expanded.is_empty() {
+            let ep = Path::new(&expanded);
+            if ep.exists() {
+                return Some(ep.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_homepage_url(app: &InstalledApp) -> Option<String> {
+    for raw in [&app.url_info_about, &app.help_link] {
+        let candidate = raw.trim();
+        if candidate.is_empty()
+            || candidate
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            continue;
+        }
+        let lower = candidate.to_ascii_lowercase();
+        if lower.starts_with("https://") || lower.starts_with("http://") {
+            return Some(candidate.to_owned());
+        }
+        if !candidate.contains("://") && !candidate.contains(':') && candidate.contains('.') {
+            return Some(format!("https://{candidate}"));
+        }
+    }
+    None
+}
+
+fn percent_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            b' ' => out.push('+'),
+            other => {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "%{other:02X}");
+            }
+        }
+    }
+    out
+}
+
+fn build_detail_ui(app_id: usize, app: &InstalledApp, row: Option<&AppRowUi>) -> AppDetailUi {
+    let broken_check = check_broken_entry_eligible(app);
+    let (broken_eligible, broken_ineligible_reason) = match broken_check {
+        Ok(()) => (true, SharedString::default()),
+        Err(err) => (false, SharedString::from(err.to_string())),
+    };
+
+    let (icon, has_icon) = row
+        .map(|r| (r.icon.clone(), r.has_icon))
+        .unwrap_or_default();
+
+    AppDetailUi {
+        app_id: app_id as i32,
+        has_selection: true,
+        icon,
+        has_icon,
+        name: SharedString::from(app.display_name()),
+        key_name: SharedString::from(app.key_name.as_str()),
+        publisher: SharedString::from(app.publisher.as_str()),
+        version: SharedString::from(app.version.as_str()),
+        size_text: SharedString::from(app.size_display()),
+        install_date: SharedString::from(app.install_date.as_str()),
+        date_inferred: app.install_date_inferred,
+        scope_text: SharedString::from(app.scope.map(|s| s.to_string()).unwrap_or_default()),
+        category_text: SharedString::from(category_label(app.category())),
+        registry_path: SharedString::from(app.registry_path.as_str()),
+        install_location: SharedString::from(app.install_location.as_str()),
+        install_location_exists: resolve_existing_install_location(&app.install_location).is_some(),
+        uninstall_string: SharedString::from(app.uninstall_string.as_str()),
+        quiet_uninstall_string: SharedString::from(app.quiet_uninstall_string.as_str()),
+        modify_path: SharedString::from(app.modify_path.as_str()),
+        install_source: SharedString::from(app.install_source.as_str()),
+        url_info_about: SharedString::from(app.url_info_about.as_str()),
+        help_link: SharedString::from(app.help_link.as_str()),
+        comments: SharedString::from(app.comments.as_str()),
+        can_open_homepage: resolve_homepage_url(app).is_some(),
+        can_uninstall: CommandSpec::from_installed_app(app).is_ok(),
+        is_broken: app.flags.contains(AppFlags::BROKEN_UNINSTALLER),
+        broken_eligible,
+        broken_ineligible_reason,
+    }
+}
+
 fn build_cached_entry(
     idx: usize,
     app: &InstalledApp,
     checked: bool,
+    today: (i32, u32, u32),
 ) -> (AppRowUi, SortKeys, String) {
     let display_name = app.display_name();
     let name_lc = display_name.to_lowercase();
@@ -111,6 +357,8 @@ fn build_cached_entry(
 
     let row_status = if app.flags.contains(AppFlags::BROKEN_UNINSTALLER) {
         ROW_STATUS_BROKEN
+    } else if is_installed_within_days(&app.install_date, today, RECENT_INSTALL_DAYS) {
+        ROW_STATUS_RECENT
     } else {
         ROW_STATUS_NORMAL
     };
@@ -150,33 +398,76 @@ impl State {
         self.checked.len()
     }
 
+    fn current_detail_ui(&self) -> AppDetailUi {
+        let Some(app_id) = self.selected_app_id else {
+            return AppDetailUi::default();
+        };
+        let Some(app) = self.apps.get(app_id) else {
+            return AppDetailUi::default();
+        };
+        build_detail_ui(app_id, app, self.cached_rows.get(app_id))
+    }
+
+    fn selected_visible_row(&self) -> i32 {
+        let Some(app_id) = self.selected_app_id else {
+            return -1;
+        };
+        self.visible
+            .iter()
+            .position(|&i| i == app_id)
+            .and_then(|pos| i32::try_from(pos).ok())
+            .unwrap_or(-1)
+    }
+
     fn set_apps(&mut self, apps: Vec<InstalledApp>, scan_ms: f64) {
-        // 刷新列表时尽量按注册表路径保留尚存条目的勾选状态
+        // 刷新列表时尽量按注册表路径保留尚存条目的勾选与选中状态
         let prev_checked_paths: HashSet<String> = self
             .checked
             .iter()
             .filter_map(|&idx| self.apps.get(idx).map(|a| a.registry_path.clone()))
             .filter(|p| !p.is_empty())
             .collect();
+        let prev_selected_path = self
+            .selected_app_id
+            .and_then(|idx| self.apps.get(idx))
+            .map(|a| a.registry_path.clone())
+            .filter(|p| !p.is_empty());
 
         let mut new_checked = HashSet::new();
+        let mut new_selected = None;
+        let mut counts = CategoryCounts::default();
         let mut cached_rows = Vec::with_capacity(apps.len());
         let mut sort_keys = Vec::with_capacity(apps.len());
         let mut search_keys = Vec::with_capacity(apps.len());
 
         for (idx, app) in apps.iter().enumerate() {
+            match app.category() {
+                AppCategory::Apps => counts.apps += 1,
+                AppCategory::SystemComponents => counts.system_components += 1,
+                AppCategory::HiddenAndUpdates => counts.hidden_and_updates += 1,
+                AppCategory::Broken => counts.broken += 1,
+            }
+
             let is_checked = !app.registry_path.is_empty()
                 && prev_checked_paths.contains(app.registry_path.as_str());
             if is_checked {
                 new_checked.insert(idx);
             }
-            let (row, keys, search_key) = build_cached_entry(idx, app, is_checked);
+            if new_selected.is_none()
+                && let Some(sel_path) = &prev_selected_path
+                && app.registry_path == *sel_path
+            {
+                new_selected = Some(idx);
+            }
+            let (row, keys, search_key) = build_cached_entry(idx, app, is_checked, self.today);
             cached_rows.push(row);
             sort_keys.push(keys);
             search_keys.push(search_key);
         }
 
         self.checked = new_checked;
+        self.selected_app_id = new_selected;
+        self.counts = counts;
         self.apps = apps;
         self.cached_rows = cached_rows;
         self.sort_keys = sort_keys;
@@ -185,12 +476,33 @@ impl State {
         self.recompute();
     }
 
-    /// 根据搜索词和排序重新计算可见行，并刷新单层扁平 `VecModel`。
+    /// 根据当前分类标签、快捷筛选胶囊、搜索词和排序重新计算可见行，并刷新单层扁平 `VecModel`。
     fn recompute(&mut self) {
         let t0 = Instant::now();
         let q = self.query.trim().to_lowercase();
+        let category = self.active_category;
+        let filters = self.filters;
+        let today = self.today;
+
         self.visible = (0..self.apps.len())
-            .filter(|&i| q.is_empty() || self.search_keys[i].contains(&q))
+            .filter(|&i| {
+                let app = &self.apps[i];
+                if app.category() != category {
+                    return false;
+                }
+                if filters.recent_7d
+                    && !is_installed_within_days(&app.install_date, today, RECENT_INSTALL_DAYS)
+                {
+                    return false;
+                }
+                if filters.gt_1gb && app.size_kb < SIZE_1GB_KB {
+                    return false;
+                }
+                if filters.broken && !app.flags.contains(AppFlags::BROKEN_UNINSTALLER) {
+                    return false;
+                }
+                q.is_empty() || self.search_keys[i].contains(&q)
+            })
             .collect();
 
         if let Some((col, asc)) = self.sort {
@@ -210,6 +522,12 @@ impl State {
             });
         }
 
+        if let Some(sel) = self.selected_app_id
+            && !self.visible.contains(&sel)
+        {
+            self.selected_app_id = None;
+        }
+
         let rows: Vec<AppRowUi> = self
             .visible
             .iter()
@@ -219,10 +537,12 @@ impl State {
 
         if cfg!(debug_assertions) {
             eprintln!(
-                "[debug] recompute + set_vec({} / {} 条, query={:?}, sort={:?}) 用时 {:?}",
+                "[debug] recompute({:?}) + set_vec({} / {} 条, query={:?}, filters={:?}, sort={:?}) 用时 {:?}",
+                self.active_category,
                 self.visible.len(),
                 self.apps.len(),
                 self.query,
+                self.filters,
                 self.sort,
                 t0.elapsed()
             );
@@ -251,15 +571,17 @@ impl State {
     }
 
     fn status(&self) -> String {
-        if self.visible.len() == self.apps.len() {
+        let cat_total = self.counts.for_category(self.active_category);
+        let cat_name = category_label(self.active_category);
+        if self.visible.len() == cat_total {
             format!(
-                "共 {} 个程序 · 注册表扫描 {:.1} ms",
+                "{cat_name} {cat_total} 项（总计 {} 项）· 注册表扫描 {:.1} ms",
                 self.apps.len(),
                 self.scan_ms
             )
         } else {
             format!(
-                "显示 {} / {} 个程序 · 注册表扫描 {:.1} ms",
+                "{cat_name} 显示 {} / {cat_total} 项（总计 {} 项）· 注册表扫描 {:.1} ms",
                 self.visible.len(),
                 self.apps.len(),
                 self.scan_ms
@@ -270,7 +592,12 @@ impl State {
 
 /// 把 State 摘要状态推送到 UI（列表数据由 `State::rows_model` 原地通知刷新）。
 fn refresh_view(ui: &AppWindow, state: &State) {
-    ui.set_current_row(-1);
+    ui.set_count_apps(state.counts.apps as i32);
+    ui.set_count_system(state.counts.system_components as i32);
+    ui.set_count_hidden(state.counts.hidden_and_updates as i32);
+    ui.set_count_broken(state.counts.broken as i32);
+    ui.set_current_row(state.selected_visible_row());
+    ui.set_detail(state.current_detail_ui());
     ui.set_checked_count(state.checked_count() as i32);
     ui.set_status_text(state.status().into());
 }
@@ -290,14 +617,11 @@ fn start_scan_with_notice(ui: &AppWindow, notice: Option<String>) {
     std::thread::spawn(move || {
         let result = registry::scan_installed_apps();
         let scan_ms = result.elapsed.as_secs_f64() * 1000.0;
-        let apps = result
-            .apps
-            .into_iter()
-            .filter(|a| a.category() == AppCategory::Apps)
-            .collect();
+        let apps = result.apps;
 
         let _ = weak.upgrade_in_event_loop(move |ui| {
             with_state(|st| {
+                st.today = local_today();
                 st.set_apps(apps, scan_ms);
                 refresh_view(&ui, st);
                 if let Some(msg) = notice {
@@ -500,6 +824,152 @@ fn spawn_uninstall_runner(
     });
 }
 
+fn open_url_in_browser(ui: &AppWindow, url: String, action_label: String) {
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let url_h = HSTRING::from(url.as_str());
+        // SAFETY: `url_h` 为栈上有效 `HSTRING`，在后台线程打开默认浏览器。
+        let ret = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                &url_h,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        let code = ret.0 as isize;
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            if code > 32 {
+                ui.set_status_text(format!("已{action_label}：{url}").into());
+            } else {
+                ui.set_status_text(format!("{action_label}失败（错误码 {code}）").into());
+            }
+        });
+    });
+}
+
+fn open_dir_in_explorer(ui: &AppWindow, path: PathBuf) {
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let res = if path.is_file() {
+            let select_arg = format!("/select,{}", path.display());
+            Command::new("explorer.exe").arg(select_arg).spawn()
+        } else {
+            Command::new("explorer.exe").arg(&path).spawn()
+        };
+        let _ = weak.upgrade_in_event_loop(move |ui| match res {
+            Ok(_) => ui.set_status_text(format!("已在资源管理器中打开：{}", path.display()).into()),
+            Err(e) => ui.set_status_text(format!("打开安装目录失败：{e}").into()),
+        });
+    });
+}
+
+fn spawn_open_regedit(ui: &AppWindow, app: InstalledApp) {
+    let app_name = app.display_name().to_owned();
+    ui.set_status_text(format!("正在注册表编辑器中定位「{app_name}」…").into());
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let res = open_in_regedit(&app);
+        let _ = weak.upgrade_in_event_loop(move |ui| match res {
+            Ok(last_key) => {
+                ui.set_status_text(format!("已打开 regedit 并定位到：{last_key}").into());
+            }
+            Err(err) => {
+                ui.set_status_text(format!("在注册表中定位失败：{err}").into());
+            }
+        });
+    });
+}
+
+fn start_broken_removal_confirm(ui: &AppWindow, app_id: i32) {
+    let Some(app) = with_state(|st| {
+        usize::try_from(app_id)
+            .ok()
+            .and_then(|idx| st.apps.get(idx))
+            .cloned()
+    }) else {
+        return;
+    };
+
+    if let Err(err) = check_broken_entry_eligible(&app) {
+        ui.set_status_text(format!("不可直接删除此条目：{err}").into());
+        return;
+    }
+
+    let preview = match remove_broken_entry(&app, None, true, None) {
+        Ok(report) => report,
+        Err(err) => {
+            ui.set_status_text(format!("无法准备失效条目清理：{err}").into());
+            return;
+        }
+    };
+
+    let app_name = app.display_name().to_owned();
+    let needs_elevation = matches!(app.scope, Some(Scope::MachineX64 | Scope::MachineX86));
+    with_state(|st| {
+        st.pending_broken_removal = Some(app);
+    });
+    ui.set_broken_dialog_app_name(app_name.into());
+    ui.set_broken_dialog_registry_path(preview.registry_path.into());
+    ui.set_broken_dialog_backup_path(preview.backup_file.display().to_string().into());
+    ui.set_broken_dialog_needs_elevation(needs_elevation);
+    ui.set_broken_dialog_visible(true);
+}
+
+fn spawn_broken_removal_execute(ui: &AppWindow) {
+    let Some((app, client)) = with_state(|st| {
+        st.pending_broken_removal
+            .take()
+            .map(|app| (app, st.elevated_client.clone()))
+    }) else {
+        return;
+    };
+
+    let app_name = app.display_name().to_owned();
+    ui.set_busy(true);
+    ui.set_status_text(format!("正在备份并删除失效条目「{app_name}」…").into());
+
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let res = remove_broken_entry(&app, None, false, Some(client.as_ref()));
+        let _ = weak.upgrade_in_event_loop(move |ui| match res {
+            Ok(report) => {
+                let notice = if report.deleted {
+                    format!(
+                        "已删除失效条目「{app_name}」（已备份至 {}）",
+                        report.backup_file.display()
+                    )
+                } else {
+                    format!(
+                        "失效条目「{app_name}」处理完成：{}（已备份至 {}）",
+                        report.message,
+                        report.backup_file.display()
+                    )
+                };
+                start_scan_with_notice(&ui, Some(notice));
+            }
+            Err(BrokenEntryError::ElevationCancelled) => {
+                ui.set_busy(false);
+                ui.set_status_text("已取消提权，未删除失效注册表条目".into());
+            }
+            Err(err) => {
+                ui.set_busy(false);
+                ui.set_status_text(format!("删除失效条目失败：{err}").into());
+            }
+        });
+    });
+}
+
+fn select_app_for_detail(ui: &AppWindow, app_id: Option<usize>) {
+    with_state(|st| {
+        st.selected_app_id = app_id;
+        ui.set_current_row(st.selected_visible_row());
+        ui.set_detail(st.current_detail_ui());
+    });
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     if let Some(worker_res) = worker::maybe_run_from_args(std::env::args().skip(1)) {
         if let Err(err) = worker_res {
@@ -528,6 +998,32 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     });
 
+    // 切换分类标签页
+    let weak = ui.as_weak();
+    ui.on_category_changed(move |cat_idx| {
+        let ui = weak.unwrap();
+        with_state(|st| {
+            st.active_category = category_from_index(cat_idx);
+            st.recompute();
+            refresh_view(&ui, st);
+        });
+    });
+
+    // 切换快捷筛选胶囊（多选叠加）
+    let weak = ui.as_weak();
+    ui.on_filter_changed(move |recent_7d, gt_1gb, broken| {
+        let ui = weak.unwrap();
+        with_state(|st| {
+            st.filters = QuickFilters {
+                recent_7d,
+                gt_1gb,
+                broken,
+            };
+            st.recompute();
+            refresh_view(&ui, st);
+        });
+    });
+
     // 点击表头排序
     let weak = ui.as_weak();
     ui.on_sort_column(move |col, asc| {
@@ -550,30 +1046,202 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     });
 
-    // 双击行：打开详情占位（将在 P0-5 接入详情面板）
+    // 单击行：更新右侧详情面板
+    let weak = ui.as_weak();
+    ui.on_row_clicked(move |row_idx| {
+        let ui = weak.unwrap();
+        let app_id = with_state(|st| {
+            usize::try_from(row_idx)
+                .ok()
+                .and_then(|r| st.visible.get(r).copied())
+        });
+        select_app_for_detail(&ui, app_id);
+    });
+
+    // 双击行：打开详情抽屉并加载详情
     let weak = ui.as_weak();
     ui.on_row_double_clicked(move |app_id| {
         let ui = weak.unwrap();
-        let name = with_state(|st| {
+        let valid_id = usize::try_from(app_id).ok();
+        select_app_for_detail(&ui, valid_id);
+    });
+
+    // 右键行：同步选中状态并在鼠标坐标附近弹出上下文菜单
+    let weak = ui.as_weak();
+    ui.on_row_right_clicked(move |app_id, pointer_x, pointer_y| {
+        let ui = weak.unwrap();
+        let valid_id = usize::try_from(app_id).ok();
+        let menu_info = with_state(|st| {
+            st.selected_app_id = valid_id.filter(|&id| id < st.apps.len());
+            let detail = st.current_detail_ui();
+            ui.set_current_row(st.selected_visible_row());
+            ui.set_detail(detail.clone());
+            st.selected_app_id.map(|id| {
+                (
+                    id as i32,
+                    detail.name,
+                    detail.can_uninstall,
+                    detail.install_location_exists,
+                    !detail.registry_path.is_empty(),
+                    detail.broken_eligible,
+                    detail.broken_ineligible_reason,
+                )
+            })
+        });
+        if let Some((
+            id,
+            name,
+            can_uninstall,
+            can_open_dir,
+            can_open_regedit,
+            broken_eligible,
+            broken_reason,
+        )) = menu_info
+        {
+            ui.set_ctx_menu_app_id(id);
+            ui.set_ctx_menu_name(name);
+            ui.set_ctx_menu_can_uninstall(can_uninstall);
+            ui.set_ctx_menu_can_open_dir(can_open_dir);
+            ui.set_ctx_menu_can_open_regedit(can_open_regedit);
+            ui.set_ctx_menu_broken_eligible(broken_eligible);
+            ui.set_ctx_menu_broken_reason(broken_reason);
+            ui.set_ctx_menu_x(pointer_x);
+            ui.set_ctx_menu_y(pointer_y);
+            ui.set_ctx_menu_visible(true);
+        }
+    });
+
+    // 复制文本到剪贴板
+    let weak = ui.as_weak();
+    ui.on_copy_text(move |text: SharedString| {
+        let ui = weak.unwrap();
+        let raw = text.to_string();
+        if raw.is_empty() {
+            return;
+        }
+        match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(raw.clone())) {
+            Ok(()) => {
+                let preview: String = raw.chars().take(48).collect();
+                let suffix = if raw.chars().count() > 48 { "…" } else { "" };
+                ui.set_status_text(format!("已复制：{preview}{suffix}").into());
+            }
+            Err(err) => {
+                ui.set_status_text(format!("写入剪贴板失败：{err}").into());
+            }
+        }
+    });
+
+    // 打开安装目录
+    let weak = ui.as_weak();
+    ui.on_open_install_dir(move |app_id| {
+        let ui = weak.unwrap();
+        let dir = with_state(|st| {
+            usize::try_from(app_id)
+                .ok()
+                .and_then(|idx| st.apps.get(idx))
+                .and_then(|app| resolve_existing_install_location(&app.install_location))
+        });
+        if let Some(path) = dir {
+            open_dir_in_explorer(&ui, path);
+        } else {
+            ui.set_status_text("安装目录不存在或未配置".into());
+        }
+    });
+
+    // 在注册表中定位
+    let weak = ui.as_weak();
+    ui.on_open_regedit(move |app_id| {
+        let ui = weak.unwrap();
+        let app = with_state(|st| {
+            usize::try_from(app_id)
+                .ok()
+                .and_then(|idx| st.apps.get(idx))
+                .cloned()
+        });
+        if let Some(app) = app {
+            spawn_open_regedit(&ui, app);
+        }
+    });
+
+    // 打开官网
+    let weak = ui.as_weak();
+    ui.on_open_homepage(move |app_id| {
+        let ui = weak.unwrap();
+        let url = with_state(|st| {
+            usize::try_from(app_id)
+                .ok()
+                .and_then(|idx| st.apps.get(idx))
+                .and_then(resolve_homepage_url)
+        });
+        if let Some(url) = url {
+            open_url_in_browser(&ui, url, "打开官网".to_owned());
+        } else {
+            ui.set_status_text("该程序未提供有效的官网或帮助链接".into());
+        }
+    });
+
+    // 在线搜索
+    let weak = ui.as_weak();
+    ui.on_search_online(move |app_id| {
+        let ui = weak.unwrap();
+        let query = with_state(|st| {
+            usize::try_from(app_id)
+                .ok()
+                .and_then(|idx| st.apps.get(idx))
+                .map(|app| app.display_name().trim().to_owned())
+        });
+        if let Some(name) = query
+            && !name.is_empty()
+        {
+            let encoded = percent_encode_query(&name);
+            let url = format!("https://www.bing.com/search?q={encoded}");
+            open_url_in_browser(&ui, url, format!("在线搜索「{name}」"));
+        }
+    });
+
+    // 扫描残留（预览）占位：将在 Wave 3 合并 P1-4 后弹出完整分组预览
+    let weak = ui.as_weak();
+    ui.on_preview_leftovers_requested(move |app_id| {
+        let ui = weak.unwrap();
+        let app_name = with_state(|st| {
             usize::try_from(app_id)
                 .ok()
                 .and_then(|idx| st.apps.get(idx))
                 .map(|a| a.display_name().to_owned())
         });
-        if let Some(name) = name {
-            eprintln!("打开详情占位: app_id={app_id}, name={name}");
-            ui.set_status_text(format!("打开详情占位: app_id={app_id}（{name}）").into());
+        if let Some(name) = app_name {
+            eprintln!("[preview] 残留预览占位: app_id={app_id}, name={name}");
+            ui.set_status_text(format!("「{name}」的残留预览将在安全引擎合并后就绪").into());
         } else {
-            eprintln!("打开详情占位: app_id={app_id}");
+            ui.set_status_text("残留预览将在安全引擎合并后就绪".into());
         }
     });
 
-    // 右键行：弹出菜单占位（将在 P0-5 接入上下文菜单）
-    ui.on_row_right_clicked(move |app_id, pointer_x, pointer_y| {
-        eprintln!("右键菜单占位: app_id={app_id}, x={pointer_x:.1}, y={pointer_y:.1}");
+    // 失效条目删除确认弹窗触发 / 确认 / 取消
+    let weak = ui.as_weak();
+    ui.on_request_remove_broken(move |app_id| {
+        let ui = weak.unwrap();
+        start_broken_removal_confirm(&ui, app_id);
     });
 
-    // 卸载：先后台 Restart Manager 预检，再通过 Job Object 等待完整进程树结束
+    let weak = ui.as_weak();
+    ui.on_confirm_remove_broken(move || {
+        let ui = weak.unwrap();
+        ui.set_broken_dialog_visible(false);
+        spawn_broken_removal_execute(&ui);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_cancel_remove_broken(move || {
+        let ui = weak.unwrap();
+        ui.set_broken_dialog_visible(false);
+        with_state(|st| {
+            st.pending_broken_removal = None;
+        });
+        ui.set_status_text("已取消删除失效条目".into());
+    });
+
+    // 卸载（工具栏按当前可见行号）
     let weak = ui.as_weak();
     ui.on_uninstall_clicked(move |row| {
         let ui = weak.unwrap();
@@ -582,6 +1250,21 @@ fn main() -> Result<(), slint::PlatformError> {
                 .ok()
                 .and_then(|r| st.visible.get(r))
                 .map(|&i| st.apps[i].clone())
+        });
+        if let Some(app) = app {
+            spawn_uninstall_precheck(&ui, app);
+        }
+    });
+
+    // 卸载（详情抽屉 / 右键菜单按 app_id）
+    let weak = ui.as_weak();
+    ui.on_uninstall_app_requested(move |app_id| {
+        let ui = weak.unwrap();
+        let app = with_state(|st| {
+            usize::try_from(app_id)
+                .ok()
+                .and_then(|idx| st.apps.get(idx))
+                .cloned()
         });
         if let Some(app) = app {
             spawn_uninstall_precheck(&ui, app);
@@ -741,10 +1424,14 @@ mod tests {
             },
         ];
 
-        let mut st = State::default();
+        let mut st = State {
+            today: (2026, 8, 1),
+            ..Default::default()
+        };
         st.set_apps(std::mem::take(&mut apps), 12.5);
         assert_eq!(st.rows_model.row_count(), 3);
         assert_eq!(st.checked_count(), 0);
+        assert_eq!(st.counts.total(), 3);
 
         // 验证预构建字段与占位状态
         let row0 = st.rows_model.row_data(0).unwrap();
@@ -835,6 +1522,252 @@ mod tests {
         assert!(!st.set_checked(-1, true));
         assert!(!st.set_checked(999, true));
         assert_eq!(st.checked_count(), 3);
+    }
+
+    #[test]
+    fn category_counts_sum_equals_total_and_tab_switching() {
+        let apps = vec![
+            // Apps (2)
+            InstalledApp {
+                key_name: "app1".into(),
+                name: "Normal App".into(),
+                uninstall_string: r"C:\App1\uninst.exe".into(),
+                ..Default::default()
+            },
+            InstalledApp {
+                key_name: "app2".into(),
+                name: "Edge Like".into(),
+                uninstall_string: r"C:\Edge\setup.exe".into(),
+                flags: AppFlags::NO_REMOVE,
+                ..Default::default()
+            },
+            // SystemComponents (2，其中一个同时带 BROKEN_UNINSTALLER 仍归入系统组件)
+            InstalledApp {
+                key_name: "sys1".into(),
+                name: "System Runtime".into(),
+                uninstall_string: r"C:\Sys\uninst.exe".into(),
+                flags: AppFlags::SYSTEM_COMPONENT,
+                ..Default::default()
+            },
+            InstalledApp {
+                key_name: "sys_broken".into(),
+                name: "System Broken Driver".into(),
+                uninstall_string: r"C:\Missing\drv.exe".into(),
+                flags: AppFlags::SYSTEM_COMPONENT | AppFlags::BROKEN_UNINSTALLER,
+                ..Default::default()
+            },
+            // HiddenAndUpdates (3：更新补丁、无 DisplayName、无卸载命令)
+            InstalledApp {
+                key_name: "upd1".into(),
+                name: "KB5001234 Update".into(),
+                uninstall_string: r"C:\Windows\wusa.exe".into(),
+                flags: AppFlags::UPDATE_OR_HOTFIX,
+                ..Default::default()
+            },
+            InstalledApp {
+                key_name: "nameless".into(),
+                name: String::new(),
+                uninstall_string: r"C:\Hidden\uninst.exe".into(),
+                flags: AppFlags::NO_DISPLAY_NAME,
+                ..Default::default()
+            },
+            InstalledApp {
+                key_name: "no_cmd".into(),
+                name: "No Uninstaller Entry".into(),
+                flags: AppFlags::NO_REMOVE,
+                ..Default::default()
+            },
+            // Broken (2)
+            InstalledApp {
+                key_name: "broken1".into(),
+                name: "Ghost App 1".into(),
+                uninstall_string: r"C:\Missing\ghost1.exe".into(),
+                flags: AppFlags::BROKEN_UNINSTALLER,
+                ..Default::default()
+            },
+            InstalledApp {
+                key_name: "broken2".into(),
+                name: "Ghost App 2".into(),
+                uninstall_string: r"C:\Missing\ghost2.exe".into(),
+                flags: AppFlags::BROKEN_UNINSTALLER,
+                ..Default::default()
+            },
+        ];
+
+        let total = apps.len();
+        let mut st = State::default();
+        st.set_apps(apps, 8.2);
+
+        assert_eq!(st.counts.apps, 2);
+        assert_eq!(st.counts.system_components, 2);
+        assert_eq!(st.counts.hidden_and_updates, 3);
+        assert_eq!(st.counts.broken, 2);
+        assert_eq!(st.counts.total(), total);
+
+        let mut tab_rows_sum = 0usize;
+        for (tab_idx, expected_cat, expected_len) in [
+            (0, AppCategory::Apps, 2),
+            (1, AppCategory::SystemComponents, 2),
+            (2, AppCategory::HiddenAndUpdates, 3),
+            (3, AppCategory::Broken, 2),
+        ] {
+            st.active_category = category_from_index(tab_idx);
+            assert_eq!(st.active_category, expected_cat);
+            st.recompute();
+            assert_eq!(st.rows_model.row_count(), expected_len);
+            tab_rows_sum += st.rows_model.row_count();
+        }
+        assert_eq!(tab_rows_sum, st.apps.len());
+    }
+
+    #[test]
+    fn filter_pills_stacking_and_recent_install_row_status() {
+        let mut st = State {
+            today: (2026, 6, 10),
+            ..Default::default()
+        };
+
+        let apps = vec![
+            // 0: 0 天前安装（2026-06-10），体积 1.5 GB -> 最近7天 + >1GB + row_status=1
+            InstalledApp {
+                key_name: "recent_big".into(),
+                name: "Recent Big Studio".into(),
+                install_date: "2026-06-10".into(),
+                size_kb: 1_572_864,
+                uninstall_string: r"C:\A\uninst.exe".into(),
+                ..Default::default()
+            },
+            // 1: 7 天前安装（2026-06-03），体积 500 MB -> 最近7天 + row_status=1
+            InstalledApp {
+                key_name: "recent_small".into(),
+                name: "Recent Small Tool".into(),
+                install_date: "2026-06-03".into(),
+                size_kb: 512_000,
+                uninstall_string: r"C:\B\uninst.exe".into(),
+                ..Default::default()
+            },
+            // 2: 8 天前安装（2026-06-02），体积 2 GB -> 非最近7天 + >1GB + row_status=0
+            InstalledApp {
+                key_name: "old_big".into(),
+                name: "Old Big Suite".into(),
+                install_date: "2026-06-02".into(),
+                size_kb: 2_097_152,
+                uninstall_string: r"C:\C\uninst.exe".into(),
+                ..Default::default()
+            },
+            // 3: 系统组件且带 BROKEN_UNINSTALLER（2026-06-09）-> row_status=2（失效优先于新装）
+            InstalledApp {
+                key_name: "sys_broken".into(),
+                name: "System Broken Comp".into(),
+                install_date: "2026-06-09".into(),
+                size_kb: SIZE_1GB_KB,
+                uninstall_string: r"C:\D\missing.exe".into(),
+                flags: AppFlags::SYSTEM_COMPONENT | AppFlags::BROKEN_UNINSTALLER,
+                ..Default::default()
+            },
+            // 4: 失效条目（2026-06-05，2GB）
+            InstalledApp {
+                key_name: "broken_big".into(),
+                name: "Broken Big Game".into(),
+                install_date: "2026-06-05".into(),
+                size_kb: 2 * SIZE_1GB_KB,
+                uninstall_string: r"C:\E\missing.exe".into(),
+                flags: AppFlags::BROKEN_UNINSTALLER,
+                ..Default::default()
+            },
+        ];
+
+        st.set_apps(apps, 5.0);
+
+        // 验证 row_status：前两条 Apps 为 1（新安装），第 3 条为 0，后两条失效为 2
+        assert_eq!(st.cached_rows[0].row_status, ROW_STATUS_RECENT);
+        assert_eq!(st.cached_rows[1].row_status, ROW_STATUS_RECENT);
+        assert_eq!(st.cached_rows[2].row_status, ROW_STATUS_NORMAL);
+        assert_eq!(st.cached_rows[3].row_status, ROW_STATUS_BROKEN);
+        assert_eq!(st.cached_rows[4].row_status, ROW_STATUS_BROKEN);
+
+        // 1) 仅开启「最近 7 天安装」
+        st.filters = QuickFilters {
+            recent_7d: true,
+            gt_1gb: false,
+            broken: false,
+        };
+        st.recompute();
+        assert_eq!(st.visible, vec![0, 1]);
+
+        // 2) 仅开启「体积 > 1GB」
+        st.filters = QuickFilters {
+            recent_7d: false,
+            gt_1gb: true,
+            broken: false,
+        };
+        st.recompute();
+        assert_eq!(st.visible, vec![0, 2]);
+
+        // 3) 叠加「最近 7 天安装」+「体积 > 1GB」
+        st.filters = QuickFilters {
+            recent_7d: true,
+            gt_1gb: true,
+            broken: false,
+        };
+        st.recompute();
+        assert_eq!(st.visible, vec![0]);
+
+        // 4) 切换到系统组件页 + 叠加「最近 7 天」「> 1GB」「失效条目」
+        st.active_category = AppCategory::SystemComponents;
+        st.filters.broken = true;
+        st.recompute();
+        assert_eq!(st.visible, vec![3]);
+
+        // 5) 切换到失效条目页 + 搜索词叠加
+        st.active_category = AppCategory::Broken;
+        st.query = "game".into();
+        st.recompute();
+        assert_eq!(st.visible, vec![4]);
+    }
+
+    #[test]
+    fn detail_ui_exposes_all_fields_and_broken_eligibility() {
+        let app = InstalledApp {
+            key_name: "DemoKey".into(),
+            scope: Some(Scope::MachineX86),
+            registry_path: Scope::MachineX86.registry_path("DemoKey"),
+            name: "Demo Broken App".into(),
+            publisher: "Demo Publisher".into(),
+            version: "3.1.4".into(),
+            install_date: "2026-05-20".into(),
+            install_date_inferred: true,
+            install_location: r"C:\NonExistent_FastUninstaller_Detail_Test".into(),
+            size_kb: 4096,
+            uninstall_string: r"C:\NonExistent_FastUninstaller_Detail_Test\uninst.exe".into(),
+            quiet_uninstall_string: r"C:\NonExistent_FastUninstaller_Detail_Test\uninst.exe /S"
+                .into(),
+            modify_path: r"C:\NonExistent_FastUninstaller_Detail_Test\modify.exe".into(),
+            install_source: r"D:\Installers\".into(),
+            url_info_about: "https://example.com/about".into(),
+            help_link: "https://example.com/help".into(),
+            comments: "Test comment".into(),
+            flags: AppFlags::BROKEN_UNINSTALLER,
+            ..Default::default()
+        };
+
+        let detail = build_detail_ui(7, &app, None);
+        assert!(detail.has_selection);
+        assert_eq!(detail.app_id, 7);
+        assert_eq!(detail.key_name, "DemoKey");
+        assert_eq!(detail.scope_text, "系统 (32位)");
+        assert_eq!(detail.category_text, "失效条目");
+        assert!(detail.date_inferred);
+        assert!(!detail.install_location_exists);
+        assert!(detail.can_open_homepage);
+        assert!(detail.is_broken);
+        assert!(detail.broken_eligible);
+        assert_eq!(detail.broken_ineligible_reason, "");
+        assert_eq!(detail.modify_path, app.modify_path);
+        assert_eq!(detail.install_source, app.install_source);
+        assert_eq!(detail.url_info_about, app.url_info_about);
+        assert_eq!(detail.help_link, app.help_link);
+        assert_eq!(detail.comments, app.comments);
     }
 
     #[test]
