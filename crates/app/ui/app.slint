@@ -2,9 +2,19 @@ import { LineEdit, Button, CheckBox, ListView, VerticalBox, HorizontalBox, Palet
 import { AppRowUi, AppTable } from "./custom_table.slint";
 import { AppDetailUi, DetailsDrawer } from "./details_drawer.slint";
 import { CleanupFailedRowUi, LeftoverDialog, LeftoverRowUi } from "./leftover_dialog.slint";
+import { BatchLeftoverGroupUi, BatchQueueDialog, BatchQueueItemUi } from "./batch_queue_dialog.slint";
 import { UndoDrawer, UndoItemRowUi, UndoTxRowUi } from "./undo_drawer.slint";
 
-export { AppRowUi, AppDetailUi, CleanupFailedRowUi, LeftoverRowUi, UndoItemRowUi, UndoTxRowUi }
+export {
+    AppRowUi,
+    AppDetailUi,
+    BatchLeftoverGroupUi,
+    BatchQueueItemUi,
+    CleanupFailedRowUi,
+    LeftoverRowUi,
+    UndoItemRowUi,
+    UndoTxRowUi,
+}
 
 export struct LockerRowUi {
     pid: int,
@@ -327,6 +337,39 @@ export component AppWindow inherits Window {
     in property <int> undo-selected-checked-count: 0;
     in-out property <bool> undo-overwrite-conflicts: false;
 
+    // ---- 批量串行卸载队列 ----
+    in-out property <bool> batch-dialog-visible: false;
+    in-out property <int> batch-active-phase: 0;
+    in property <string> batch-button-text: "批量卸载";
+    in property <bool> batch-button-enabled: false;
+    in property <bool> batch-queue-started: false;
+    in property <bool> batch-queue-running: false;
+    in property <bool> batch-queue-finished: false;
+    in property <bool> batch-scanning-leftovers: false;
+    in property <bool> batch-cleanup-running: false;
+    in property <bool> batch-cleanup-finished: false;
+    in property <bool> batch-can-skip-current: false;
+    in property <bool> batch-cancel-requested: false;
+    in property <string> batch-queue-summary-text: "";
+    in property <string> batch-interactive-prompt: "";
+    in property <string> batch-msi-wait-message: "";
+    in property <string> batch-leftover-summary-text: "";
+    in property <string> batch-transaction-notice-text: "确认清理后，系统将为每款软件分别开启一条独立隔离区事务（便于后续在撤销中心单独还原）。";
+    in property <string> batch-status-message: "";
+    in property <[BatchQueueItemUi]> batch-queue-items;
+    in property <[BatchLeftoverGroupUi]> batch-leftover-groups;
+    in-out property <string> batch-active-leftover-group-id: "";
+    in property <string> batch-active-leftover-group-title: "";
+    in-out property <bool> batch-active-show-low: false;
+    in property <[LeftoverRowUi]> batch-active-high-rows;
+    in property <[LeftoverRowUi]> batch-active-personal-rows;
+    in property <[LeftoverRowUi]> batch-active-medium-rows;
+    in property <[LeftoverRowUi]> batch-active-low-rows;
+    in property <[LeftoverRowUi]> batch-active-blocked-rows;
+    in property <int> batch-total-selected-leftovers: 0;
+    in property <string> batch-total-selected-size-text: "0 B";
+    in property <int> batch-selected-apps-for-cleanup: 0;
+
     // ---- UI -> Rust ----
     callback search-changed(string);
     callback sort-column(int, bool);
@@ -380,6 +423,18 @@ export component AppWindow inherits Window {
     callback undo-resume-pending-requested(string);
     callback undo-rollback-pending-requested(string);
     callback undo-overwrite-conflicts-changed(bool);
+    callback batch-open-requested();
+    callback batch-start-queue-requested();
+    callback batch-set-item-mode(string, bool);
+    callback batch-skip-current-requested();
+    callback batch-cancel-remaining-requested();
+    callback batch-select-leftover-group(string);
+    callback batch-toggle-leftover-item(string, string, bool);
+    callback batch-toggle-leftover-group(string, int, bool);
+    callback batch-confirm-cleanup-requested();
+    callback batch-open-undo-center-requested();
+    callback batch-close-requested();
+    callback batch-phase-changed(int);
 
     VerticalBox {
         spacing: 8px;
@@ -408,8 +463,12 @@ export component AppWindow inherits Window {
             }
 
             Button {
-                text: "批量卸载";
-                enabled: false;
+                text: root.batch-button-text;
+                enabled: !root.busy && root.batch-button-enabled;
+                clicked => {
+                    root.ctx-menu-visible = false;
+                    root.batch-open-requested();
+                }
             }
 
             Button {
@@ -1413,6 +1472,77 @@ export component AppWindow inherits Window {
         }
         overwrite-conflicts-changed(val) => {
             root.undo-overwrite-conflicts-changed(val);
+        }
+    }
+
+    // 批量串行静默卸载队列与分软件残留合并确认弹窗
+    BatchQueueDialog {
+        visible-modal: root.batch-dialog-visible;
+        active-phase <=> root.batch-active-phase;
+        queue-started: root.batch-queue-started;
+        queue-running: root.batch-queue-running;
+        queue-finished: root.batch-queue-finished;
+        scanning-leftovers: root.batch-scanning-leftovers;
+        cleanup-running: root.batch-cleanup-running;
+        cleanup-finished: root.batch-cleanup-finished;
+        can-skip-current: root.batch-can-skip-current;
+        cancel-requested: root.batch-cancel-requested;
+        queue-summary-text: root.batch-queue-summary-text;
+        interactive-prompt: root.batch-interactive-prompt;
+        msi-wait-message: root.batch-msi-wait-message;
+        leftover-summary-text: root.batch-leftover-summary-text;
+        transaction-notice-text: root.batch-transaction-notice-text;
+        status-message: root.batch-status-message;
+        queue-items: root.batch-queue-items;
+        leftover-groups: root.batch-leftover-groups;
+        active-leftover-group-id <=> root.batch-active-leftover-group-id;
+        active-leftover-group-title: root.batch-active-leftover-group-title;
+        active-show-low <=> root.batch-active-show-low;
+        active-high-rows: root.batch-active-high-rows;
+        active-personal-rows: root.batch-active-personal-rows;
+        active-medium-rows: root.batch-active-medium-rows;
+        active-low-rows: root.batch-active-low-rows;
+        active-blocked-rows: root.batch-active-blocked-rows;
+        total-selected-leftovers: root.batch-total-selected-leftovers;
+        total-selected-size-text: root.batch-total-selected-size-text;
+        selected-apps-for-cleanup: root.batch-selected-apps-for-cleanup;
+
+        start-queue-requested => {
+            root.batch-start-queue-requested();
+        }
+        set-item-mode(item-id, silent) => {
+            root.batch-set-item-mode(item-id, silent);
+        }
+        skip-current-requested => {
+            root.batch-skip-current-requested();
+        }
+        cancel-remaining-requested => {
+            root.batch-cancel-remaining-requested();
+        }
+        select-leftover-group(item-id) => {
+            root.batch-select-leftover-group(item-id);
+        }
+        toggle-leftover-item(group-id, leftover-id, checked) => {
+            root.batch-toggle-leftover-item(group-id, leftover-id, checked);
+        }
+        toggle-leftover-group(group-id, safety-idx, checked) => {
+            root.batch-toggle-leftover-group(group-id, safety-idx, checked);
+        }
+        open-location(loc) => {
+            root.leftover-open-location(loc);
+        }
+        confirm-batch-cleanup-requested => {
+            root.batch-confirm-cleanup-requested();
+        }
+        open-undo-center-requested => {
+            root.batch-open-undo-center-requested();
+        }
+        close-requested => {
+            root.batch-dialog-visible = false;
+            root.batch-close-requested();
+        }
+        phase-changed(phase) => {
+            root.batch-phase-changed(phase);
         }
     }
 }

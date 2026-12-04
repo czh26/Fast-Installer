@@ -683,6 +683,7 @@ export component BatchQueueDialog inherits Rectangle {
     callback confirm-batch-cleanup-requested();
     callback open-undo-center-requested();
     callback close-requested();
+    callback phase-changed(int);
 
     private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
 
@@ -741,6 +742,7 @@ export component BatchQueueDialog inherits Rectangle {
                             primary: root.active-phase == 0;
                             clicked => {
                                 root.active-phase = 0;
+                                root.phase-changed(0);
                             }
                         }
 
@@ -749,6 +751,7 @@ export component BatchQueueDialog inherits Rectangle {
                             primary: root.active-phase == 1;
                             clicked => {
                                 root.active-phase = 1;
+                                root.phase-changed(1);
                             }
                         }
                     }

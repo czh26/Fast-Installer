@@ -1,6 +1,7 @@
 // release 下不弹出控制台窗口；debug 下保留控制台方便看日志
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod batch_ui;
 mod enrich_worker;
 mod undo_ui;
 mod worker;
@@ -22,7 +23,9 @@ use slint::{Image, Model, ModelRc, SharedString, VecModel};
 use uninstaller_core::ipc::{ElevatedClient, IpcError};
 use uninstaller_core::model::format_size_kb;
 use uninstaller_core::safety::{EvaluatedItem, SafetyContext, evaluate_leftovers};
-use uninstaller_core::uninstall::expand_env;
+use uninstaller_core::uninstall::{
+    BatchItemStatus, BatchLockerPolicy, BatchQueueConfig, expand_env,
+};
 use uninstaller_core::{
     AppCategory, AppFlags, BrokenEntryError, CleanupExecutionResult, CleanupOptions, CommandSpec,
     DeleteMode, FailedCleanupItem, HALF_YEAR_UNUSED_DAYS, InstalledApp, LeftoverKind,
@@ -174,6 +177,8 @@ struct State {
     uninstall_cancel: Option<Arc<AtomicBool>>,
     /// 撤销中心状态控制器。
     undo_controller: Arc<Mutex<undo_ui::UndoCenterController>>,
+    /// 批量卸载队列控制器（每次打开「批量卸载」弹窗创建）。
+    batch_controller: Arc<Mutex<Option<batch_ui::BatchQueueController>>>,
 }
 
 impl Default for State {
@@ -208,6 +213,7 @@ impl Default for State {
             active_cleanup_result: None,
             uninstall_cancel: None,
             undo_controller: Arc::new(Mutex::new(undo_ui::UndoCenterController::new())),
+            batch_controller: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -515,6 +521,23 @@ fn build_detail_ui(
         app.signature_status,
         SignatureStatus::Unsigned | SignatureStatus::Invalid
     );
+    let inst = batch_ui::detect_app_installer_info(app);
+    let installer_kind_text = format!(
+        "[{}] {} · {}",
+        inst.short_label,
+        inst.label,
+        if inst.supports_silent {
+            "支持静默"
+        } else {
+            "仅交互"
+        }
+    );
+    let installer_kind_note = if inst.silent_command_preview.is_empty() {
+        inst.note.clone()
+    } else {
+        format!("{}（静默命令：{}）", inst.note, inst.silent_command_preview)
+    };
+    let _ = inst.kind;
 
     AppDetailUi {
         app_id: app_id as i32,
@@ -531,6 +554,8 @@ fn build_detail_ui(
         scope_text: SharedString::from(app.scope.map(|s| s.to_string()).unwrap_or_default()),
         category_text: SharedString::from(category_label(app.category())),
         source_text: SharedString::from(format_source_detail_text(app)),
+        installer_kind_text: SharedString::from(installer_kind_text),
+        installer_kind_note: SharedString::from(installer_kind_note),
         package_id: SharedString::from(app.package_id.as_str()),
         signature_status: SharedString::from(app.signature_status.label()),
         signature_signer: SharedString::from(app.signature_signer.as_str()),
@@ -995,7 +1020,10 @@ fn refresh_view(ui: &AppWindow, state: &State) {
     ui.set_count_broken(state.counts.broken as i32);
     ui.set_current_row(state.selected_visible_row());
     ui.set_detail(state.current_detail_ui());
-    ui.set_checked_count(state.checked_count() as i32);
+    let checked_cnt = state.checked_count();
+    ui.set_checked_count(checked_cnt as i32);
+    ui.set_batch_button_text(batch_ui::batch_button_label(checked_cnt).into());
+    ui.set_batch_button_enabled(batch_ui::batch_button_enabled(false, checked_cnt));
     ui.set_status_text(state.status().into());
 }
 
@@ -2262,6 +2290,311 @@ where
     );
 }
 
+fn batch_leftover_rows_to_model(rows: &[batch_ui::BatchLeftoverRowView]) -> ModelRc<LeftoverRowUi> {
+    let ui_rows: Vec<LeftoverRowUi> = rows
+        .iter()
+        .map(|r| LeftoverRowUi {
+            id: SharedString::from(r.id.as_str()),
+            kind_label: SharedString::from(r.kind_label.as_str()),
+            location: SharedString::from(r.location.as_str()),
+            size_text: SharedString::from(r.size_text.as_str()),
+            evidence_summary: SharedString::from(r.evidence_summary.as_str()),
+            evidence_full: SharedString::from(r.evidence_full.as_str()),
+            group: r.group,
+            checked: r.checked,
+            blocked: r.blocked,
+            reason: SharedString::from(r.reason.as_str()),
+        })
+        .collect();
+    ModelRc::new(VecModel::from(ui_rows))
+}
+
+fn apply_batch_snapshot(ui: &AppWindow, snap: &batch_ui::BatchQueueDialogSnapshot) {
+    let queue_rows: Vec<BatchQueueItemUi> = snap
+        .queue_items
+        .iter()
+        .map(|it| BatchQueueItemUi {
+            item_id: SharedString::from(it.item_id.as_str()),
+            app_name: SharedString::from(it.app_name.as_str()),
+            version: SharedString::from(it.version.as_str()),
+            installer_kind_label: SharedString::from(it.installer_kind_label.as_str()),
+            installer_kind_full: SharedString::from(it.installer_kind_full.as_str()),
+            can_silent: it.can_silent,
+            is_silent: it.is_silent,
+            mode_label: SharedString::from(it.mode_label.as_str()),
+            mode_locked_reason: SharedString::from(it.mode_locked_reason.as_str()),
+            status_code: it.status_code,
+            status_label: SharedString::from(it.status_label.as_str()),
+            status_detail: SharedString::from(it.status_detail.as_str()),
+            exit_code_text: SharedString::from(it.exit_code_text.as_str()),
+            can_toggle_mode: it.can_toggle_mode,
+        })
+        .collect();
+
+    let group_rows: Vec<BatchLeftoverGroupUi> = snap
+        .leftover_groups
+        .iter()
+        .map(|g| BatchLeftoverGroupUi {
+            item_id: SharedString::from(g.item_id.as_str()),
+            app_name: SharedString::from(g.app_name.as_str()),
+            installer_kind_label: SharedString::from(g.installer_kind_label.as_str()),
+            uninstall_status_label: SharedString::from(g.uninstall_status_label.as_str()),
+            high_count: g.high_count,
+            personal_count: g.personal_count,
+            medium_count: g.medium_count,
+            low_count: g.low_count,
+            blocked_count: g.blocked_count,
+            total_count: g.total_count,
+            selected_count: g.selected_count,
+            selected_size_text: SharedString::from(g.selected_size_text.as_str()),
+            skipped_note: SharedString::from(g.skipped_note.as_str()),
+            tx_status_text: SharedString::from(g.tx_status_text.as_str()),
+        })
+        .collect();
+
+    ui.set_batch_active_phase(snap.active_phase);
+    ui.set_batch_queue_started(snap.queue_started);
+    ui.set_batch_queue_running(snap.queue_running);
+    ui.set_batch_queue_finished(snap.queue_finished);
+    ui.set_batch_scanning_leftovers(snap.scanning_leftovers);
+    ui.set_batch_cleanup_running(snap.cleanup_running);
+    ui.set_batch_cleanup_finished(snap.cleanup_finished);
+    ui.set_batch_can_skip_current(snap.can_skip_current);
+    ui.set_batch_cancel_requested(snap.cancel_requested);
+    ui.set_batch_queue_summary_text(SharedString::from(snap.queue_summary_text.as_str()));
+    ui.set_batch_interactive_prompt(SharedString::from(snap.interactive_prompt.as_str()));
+    ui.set_batch_msi_wait_message(SharedString::from(snap.msi_wait_message.as_str()));
+    ui.set_batch_leftover_summary_text(SharedString::from(snap.leftover_summary_text.as_str()));
+    ui.set_batch_transaction_notice_text(SharedString::from(snap.transaction_notice_text.as_str()));
+    ui.set_batch_status_message(SharedString::from(snap.status_message.as_str()));
+    ui.set_batch_queue_items(ModelRc::new(VecModel::from(queue_rows)));
+    ui.set_batch_leftover_groups(ModelRc::new(VecModel::from(group_rows)));
+    ui.set_batch_active_leftover_group_id(SharedString::from(
+        snap.active_leftover_group_id.as_str(),
+    ));
+    ui.set_batch_active_leftover_group_title(SharedString::from(
+        snap.active_leftover_group_title.as_str(),
+    ));
+    ui.set_batch_active_high_rows(batch_leftover_rows_to_model(&snap.active_high_rows));
+    ui.set_batch_active_personal_rows(batch_leftover_rows_to_model(&snap.active_personal_rows));
+    ui.set_batch_active_medium_rows(batch_leftover_rows_to_model(&snap.active_medium_rows));
+    ui.set_batch_active_low_rows(batch_leftover_rows_to_model(&snap.active_low_rows));
+    ui.set_batch_active_blocked_rows(batch_leftover_rows_to_model(&snap.active_blocked_rows));
+    ui.set_batch_total_selected_leftovers(snap.total_selected_leftovers);
+    ui.set_batch_total_selected_size_text(SharedString::from(
+        snap.total_selected_size_text.as_str(),
+    ));
+    ui.set_batch_selected_apps_for_cleanup(snap.selected_apps_for_cleanup);
+}
+
+fn update_batch_in_memory<F>(ui: &AppWindow, op: F)
+where
+    F: FnOnce(&mut batch_ui::BatchQueueController) -> Option<batch_ui::BatchQueueDialogSnapshot>,
+{
+    let batch_holder = with_state(|st| st.batch_controller.clone());
+    let snap = {
+        let mut guard = batch_holder.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_mut().and_then(op)
+    };
+    if let Some(snap) = snap {
+        apply_batch_snapshot(ui, &snap);
+    }
+}
+
+fn open_batch_queue_dialog(ui: &AppWindow) {
+    let (selected_apps, all_apps, batch_holder) = with_state(|st| {
+        let mut ordered_ids: Vec<usize> = st
+            .visible
+            .iter()
+            .copied()
+            .filter(|id| st.checked.contains(id))
+            .collect();
+        let mut rest: Vec<usize> = st
+            .checked
+            .iter()
+            .copied()
+            .filter(|id| !ordered_ids.contains(id))
+            .collect();
+        rest.sort_unstable();
+        ordered_ids.extend(rest);
+
+        let selected: Vec<InstalledApp> = ordered_ids
+            .into_iter()
+            .filter_map(|id| st.apps.get(id).cloned())
+            .collect();
+        (selected, st.apps.clone(), st.batch_controller.clone())
+    });
+
+    if selected_apps.is_empty() {
+        ui.set_status_text("请先勾选至少一款需要批量卸载的软件".into());
+        return;
+    }
+
+    let controller = batch_ui::BatchQueueController::from_apps(selected_apps, all_apps);
+    let snap = controller.snapshot();
+    {
+        let mut guard = batch_holder.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(controller);
+    }
+    ui.set_batch_active_show_low(false);
+    apply_batch_snapshot(ui, &snap);
+    ui.set_batch_dialog_visible(true);
+}
+
+fn start_batch_queue(ui: &AppWindow) {
+    let (batch_holder, client) =
+        with_state(|st| (st.batch_controller.clone(), st.elevated_client.clone()));
+    let launch = {
+        let mut guard = batch_holder.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_mut().map(|ctrl| {
+            let snap = ctrl.mark_queue_started();
+            let cfg = BatchQueueConfig {
+                locker_policy: BatchLockerPolicy::CloseNonCriticalGracefully,
+                all_installed_apps: ctrl.all_installed_apps().to_vec(),
+                ..Default::default()
+            };
+            (snap, ctrl.control(), cfg)
+        })
+    };
+
+    let Some((snap, control, cfg)) = launch else {
+        return;
+    };
+    apply_batch_snapshot(ui, &snap);
+
+    let weak_ev = ui.as_weak();
+    let weak_done = ui.as_weak();
+    let holder_ev = batch_holder.clone();
+    let holder_done = batch_holder;
+
+    batch_ui::spawn_batch_queue_task(
+        control,
+        cfg,
+        Some(client),
+        move |event| {
+            let holder = holder_ev.clone();
+            let _ = weak_ev.upgrade_in_event_loop(move |ui| {
+                let mut guard = holder.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ctrl) = guard.as_mut() {
+                    let snap = ctrl.apply_queue_event(event);
+                    apply_batch_snapshot(&ui, &snap);
+                }
+            });
+        },
+        move |report| {
+            for item in &report.items {
+                let outcome = match item.status {
+                    BatchItemStatus::Succeeded => LogOutcome::Success,
+                    BatchItemStatus::RebootRequired | BatchItemStatus::Skipped => {
+                        LogOutcome::Warning
+                    }
+                    BatchItemStatus::Failed => LogOutcome::Failed,
+                    BatchItemStatus::Pending | BatchItemStatus::Running => continue,
+                };
+                global_logger().log_best_effort(&LogEntry {
+                    app_name: item.app.display_name(),
+                    step: LogStep::Uninstaller,
+                    outcome,
+                    tx_id: None,
+                    detail: &format!("批量队列[{}]：{}", item.mode.label(), item.status_detail),
+                });
+            }
+
+            let any_uninstalled = report
+                .items
+                .iter()
+                .any(|it| it.status.is_uninstall_success());
+            let _ = holder_done;
+            let _ = weak_done.upgrade_in_event_loop(move |ui| {
+                if any_uninstalled {
+                    ui.set_status_text(ui.get_batch_status_message());
+                }
+            });
+        },
+    );
+}
+
+fn start_batch_cleanup(ui: &AppWindow) {
+    let (batch_holder, client) =
+        with_state(|st| (st.batch_controller.clone(), st.elevated_client.clone()));
+    let launch = {
+        let mut guard = batch_holder.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_mut().and_then(|ctrl| {
+            let selections = ctrl.build_cleanup_selections();
+            if selections.is_empty() {
+                return None;
+            }
+            let groups = ctrl.leftover_groups().to_vec();
+            let snap = ctrl.mark_cleanup_started();
+            Some((snap, groups, selections))
+        })
+    };
+
+    let Some((snap, groups, selections)) = launch else {
+        ui.set_batch_status_message("请至少勾选一项可清理残留后再提交".into());
+        return;
+    };
+    apply_batch_snapshot(ui, &snap);
+
+    let weak = ui.as_weak();
+    let holder_done = batch_holder;
+    batch_ui::spawn_batch_cleanup_task(
+        groups,
+        selections,
+        CleanupOptions::default(),
+        Some(client),
+        move |outcomes| {
+            for out in &outcomes {
+                match &out.result {
+                    Ok(rep) => {
+                        global_logger().log_best_effort(&LogEntry {
+                            app_name: &out.app_name,
+                            step: LogStep::QuarantineCleanup,
+                            outcome: if rep.failed_count > 0 {
+                                LogOutcome::Warning
+                            } else {
+                                LogOutcome::Success
+                            },
+                            tx_id: Some(&rep.manifest.tx_id),
+                            detail: &format!(
+                                "批量残留清理：成功 {} 项，失败 {} 项，释放 {}",
+                                rep.succeeded_count,
+                                rep.failed_count,
+                                format_bytes_human(rep.manifest.total_bytes_freed)
+                            ),
+                        });
+                    }
+                    Err(err) => {
+                        global_logger().log_best_effort(&LogEntry {
+                            app_name: &out.app_name,
+                            step: LogStep::QuarantineCleanup,
+                            outcome: LogOutcome::Failed,
+                            tx_id: None,
+                            detail: &format!("批量残留清理失败：{err}"),
+                        });
+                    }
+                }
+            }
+
+            let holder = holder_done;
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                let snap = {
+                    let mut guard = holder.lock().unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .as_mut()
+                        .map(|ctrl| ctrl.apply_cleanup_outcomes(outcomes))
+                };
+                if let Some(snap) = snap {
+                    apply_batch_snapshot(&ui, &snap);
+                    ui.set_status_text(snap.status_message.into());
+                }
+                spawn_undo_refresh(&ui, true);
+                start_scan(&ui);
+            });
+        },
+    );
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     if let Some(worker_res) = worker::maybe_run_from_args(std::env::args().skip(1)) {
         if let Err(err) = worker_res {
@@ -2335,7 +2668,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui = weak.unwrap();
         with_state(|st| {
             if st.set_checked(app_id, checked) {
-                ui.set_checked_count(st.checked_count() as i32);
+                let cnt = st.checked_count();
+                ui.set_checked_count(cnt as i32);
+                ui.set_batch_button_text(batch_ui::batch_button_label(cnt).into());
+                ui.set_batch_button_enabled(batch_ui::batch_button_enabled(ui.get_busy(), cnt));
             }
         });
     });
@@ -3044,6 +3380,103 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_undo_overwrite_conflicts_changed(move |overwrite| {
         let ui = weak.unwrap();
         update_undo_in_memory(&ui, move |ctrl| ctrl.set_overwrite_conflicts(overwrite));
+    });
+
+    // 批量串行静默卸载队列（BatchQueueDialog）
+    let weak = ui.as_weak();
+    ui.on_batch_open_requested(move || {
+        let ui = weak.unwrap();
+        open_batch_queue_dialog(&ui);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_batch_start_queue_requested(move || {
+        let ui = weak.unwrap();
+        start_batch_queue(&ui);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_batch_set_item_mode(move |item_id, silent| {
+        let ui = weak.unwrap();
+        update_batch_in_memory(&ui, move |ctrl| {
+            match ctrl.set_item_silent_mode(item_id.as_str(), silent) {
+                Ok(snap) => Some(snap),
+                Err(_) => Some(ctrl.snapshot()),
+            }
+        });
+    });
+
+    let weak = ui.as_weak();
+    ui.on_batch_skip_current_requested(move || {
+        let ui = weak.unwrap();
+        update_batch_in_memory(&ui, |ctrl| Some(ctrl.skip_current()));
+    });
+
+    let weak = ui.as_weak();
+    ui.on_batch_cancel_remaining_requested(move || {
+        let ui = weak.unwrap();
+        update_batch_in_memory(&ui, |ctrl| Some(ctrl.cancel_remaining()));
+    });
+
+    let weak = ui.as_weak();
+    ui.on_batch_select_leftover_group(move |item_id| {
+        let ui = weak.unwrap();
+        update_batch_in_memory(&ui, move |ctrl| {
+            Some(ctrl.select_leftover_group(item_id.as_str()))
+        });
+    });
+
+    let weak = ui.as_weak();
+    ui.on_batch_toggle_leftover_item(move |group_id, leftover_id, checked| {
+        let ui = weak.unwrap();
+        update_batch_in_memory(&ui, move |ctrl| {
+            Some(ctrl.toggle_leftover_item(group_id.as_str(), leftover_id.as_str(), checked))
+        });
+    });
+
+    let weak = ui.as_weak();
+    ui.on_batch_toggle_leftover_group(move |group_id, safety_idx, checked| {
+        let ui = weak.unwrap();
+        update_batch_in_memory(&ui, move |ctrl| {
+            Some(ctrl.toggle_leftover_group(group_id.as_str(), safety_idx, checked))
+        });
+    });
+
+    let weak = ui.as_weak();
+    ui.on_batch_confirm_cleanup_requested(move || {
+        let ui = weak.unwrap();
+        start_batch_cleanup(&ui);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_batch_open_undo_center_requested(move || {
+        let ui = weak.unwrap();
+        ui.set_batch_dialog_visible(false);
+        ui.set_undo_drawer_visible(true);
+        spawn_undo_refresh(&ui, false);
+    });
+
+    let weak = ui.as_weak();
+    ui.on_batch_close_requested(move || {
+        let ui = weak.unwrap();
+        let should_rescan = with_state(|st| {
+            let guard = st
+                .batch_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .is_some_and(|ctrl| ctrl.snapshot().queue_finished)
+        });
+        if should_rescan {
+            start_scan(&ui);
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_batch_phase_changed(move |phase| {
+        let ui = weak.unwrap();
+        update_batch_in_memory(&ui, move |ctrl| Some(ctrl.set_active_phase(phase)));
     });
 
     // 刷新

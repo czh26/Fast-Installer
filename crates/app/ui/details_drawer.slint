@@ -15,6 +15,8 @@ export struct AppDetailUi {
     scope-text: string,
     category-text: string,
     source-text: string,
+    installer-kind-text: string,
+    installer-kind-note: string,
     package-id: string,
     signature-status: string,
     signature-signer: string,
@@ -492,6 +494,13 @@ export component DetailsDrawer inherits Rectangle {
                     DetailFieldRow {
                         label: "来源与徽章 (Source)";
                         value: root.detail.source-text;
+                        copy-clicked(t) => { root.copy-text(t); }
+                    }
+
+                    DetailFieldRow {
+                        label: "安装器指纹 (Installer)";
+                        value: root.detail.installer-kind-text;
+                        note: root.detail.installer-kind-note;
                         copy-clicked(t) => { root.copy-text(t); }
                     }
 
