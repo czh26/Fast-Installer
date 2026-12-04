@@ -18,10 +18,10 @@
 | P1 | P1-6 串联完整卸载主流程 | `task/p1-6` | `982f625` | 已合并 (`main`) | 通过 (142 测) | `workflow.rs`+`logger.rs`(10MB×5轮转)+交互式`LeftoverDialog`+结果弹窗+`NebulaEditor` 端到端闭环与逐字节还原 |
 | P2 | P2-1 安装器指纹识别与批量队列 | `task/p2-1` | `4abe4be` | 已合并 (`2364a35`+) | 通过 (157 测) | `pelite` PE识别(MSI=109/NSIS=21/Inno=8/Burn=5/Unknown=171)、NSIS `_?=`、`Global\_MSIExecute`/1618重试+`BatchQueueDialog` |
 | P2 | P2-2 系统级对象残留清理 | `task/p2-2` | `385e636` | 已合并 (`a93008a`+) | 通过 (178测,1忽略) | 服务/驱动BSOD红字预警、计划任务XML、防火墙、`PATH`原类型移除、COM并行(758ms)/Assoc/MSI Packed GUID/`SharedDLLs` |
-| P2 | P2-3 强制清理入口与拖放定位 | — | — | 待开始 | — | — |
-| P2 | P2-5 CLI、导出与便携模式 | — | — | 待开始 | — | — |
-| P3 | P3-1 Install & Trace 安装追踪 | — | — | 待开始 | — | — |
-| P3 | P3-2 右键「解除文件占用」独立工具 | — | — | 待开始 | — | — |
+| P2 | P2-3 强制清理入口与拖放定位 | `task/p2-3` | `d1dc17c` | 已合并 (`2b73283`+`a7a3dd6`) | 通过 | PE `VersionInfo` 虚拟锚点、`ForceCleanDialog`、`WM_DROPFILES`、`--locate` 最长前缀定位 |
+| P2 | P2-5 CLI、导出与便携模式 | `task/p2-5` | `e509009` | 已合并 (`7c1c93a`+`6878816`) | 通过 (195 测,1 忽略) | `clap` 子命令与规范退出码 `0..5`、`csv/json/html` 离线导出、`portable.flag` 与 `SettingsDrawer` |
+| P3 | P3-1 Install & Trace 安装追踪 | `task/p3-1` | `bc7b985` | 已合并 (`22ed293`+`6bed74f`) | 通过 (234 测,1 忽略) | NTFS USN + `ReadDirectoryChangesW` + 注册表快照、JobObject/MSI 监控、`TraceDialog`、`[已追踪]` 筛选 |
+| P3 | P3-2 右键「解除文件占用」独立工具 | `task/p3-2` | `c9a0205` | 已合并 (`c9d2fc1`) | 通过 (264 测,1 忽略) | RM + 三级句柄过滤 + DLL/Section、`csrss` 防护、250ms 多选管道、`unlock <paths...>` 独立极速窗口 |
 | P3 | P3-3 启动项与右键菜单管理 | — | — | 待开始 | — | — |
 | P3 | P3-4A Tier 2 MFT 全盘索引 | — | — | 待开始 | — | — |
 | P3 | P3-4B 猎人模式 | — | — | 待开始 | — | — |
