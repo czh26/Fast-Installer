@@ -14,7 +14,7 @@
 use std::path::Path;
 
 use crate::ipc::protocol::RegistryHive;
-use crate::model::{Evidence, InstalledApp, LeftoverItem, LeftoverLocation};
+use crate::model::{Evidence, InstalledApp, LeftoverItem, LeftoverKind, LeftoverLocation};
 
 use super::path_guard::{NormalizedPath, normalize_path, ordinal_eq};
 
@@ -569,6 +569,15 @@ impl CoreWhitelist {
 
     /// 检查注册表路径是否命中保护白名单。
     pub fn check_registry(&self, hive: RegistryHive, key_path: &str) -> Option<WhitelistMatch> {
+        self.check_registry_with_skip(hive, key_path, None)
+    }
+
+    fn check_registry_with_skip(
+        &self,
+        hive: RegistryHive,
+        key_path: &str,
+        skip_prefix_ci: Option<&str>,
+    ) -> Option<WhitelistMatch> {
         let clean = key_path.trim().trim_matches('\\');
         if clean.is_empty() {
             return None;
@@ -591,6 +600,9 @@ impl CoreWhitelist {
 
             for (rule_hive, prefix_key, desc) in &self.protected_registry_prefixes {
                 if rule_hive.is_some_and(|h| h != hive) {
+                    continue;
+                }
+                if skip_prefix_ci.is_some_and(|skip| ordinal_eq(prefix_key, skip)) {
                     continue;
                 }
                 if registry_key_starts_with(candidate, prefix_key) {
@@ -691,12 +703,134 @@ impl CoreWhitelist {
                 value_name,
                 ..
             } => {
-                if let Some(hit) = self.check_registry(*hive, key_path) {
+                let skip_prefix =
+                    scoped_p2_container_prefix(item.kind, *hive, key_path, value_name.as_deref());
+                if let Some(hit) = self.check_registry_with_skip(*hive, key_path, skip_prefix) {
                     return Some(hit);
                 }
-                if let Some(val) = value_name
-                    && let Some(hit) = self.check_name_keyword(val)
+                if let Some(val) = value_name {
+                    if !val.is_empty()
+                        && let Some(hit) = self.check_name_keyword(val)
+                    {
+                        return Some(hit);
+                    }
+                    // 若值名本身是文件路径（如 SharedDLLs / MUICache / AppCompatFlags / Installer\Folders），检查路径白名单
+                    let val_path_candidate = val
+                        .strip_suffix(".FriendlyAppName")
+                        .or_else(|| val.strip_suffix(".ApplicationCompany"))
+                        .unwrap_or(val);
+                    if looks_like_absolute_win_path(val_path_candidate)
+                        && let Ok(norm) = normalize_path(Path::new(val_path_candidate))
+                        && let Some(hit) = self.check_path(&norm)
+                    {
+                        return Some(hit);
+                    }
+                }
+            }
+            LeftoverLocation::Service {
+                name,
+                display_name,
+                binary_path,
+                ..
+            } => {
+                if is_critical_windows_service(name) {
+                    return Some(WhitelistMatch {
+                        kind: WhitelistRuleKind::Keyword,
+                        rule: name.clone(),
+                        reason: format!("命中 Windows 核心服务白名单：{name}"),
+                    });
+                }
+                if let Some(hit) = self.check_name_keyword(name) {
+                    return Some(hit);
+                }
+                if let Some(hit) = self.check_name_keyword(display_name) {
+                    return Some(hit);
+                }
+                let expanded = expand_env_vars_simple(binary_path);
+                if looks_like_absolute_win_path(&expanded)
+                    && let Ok(norm) = normalize_path(Path::new(&expanded))
+                    && let Some(hit) = self.check_path(&norm)
                 {
+                    return Some(hit);
+                }
+            }
+            LeftoverLocation::ScheduledTask {
+                task_path,
+                action_summary,
+            } => {
+                let lower_task = task_path.trim().to_ascii_lowercase();
+                if lower_task.starts_with(r"\microsoft\windows\")
+                    || lower_task.starts_with(r"microsoft\windows\")
+                {
+                    return Some(WhitelistMatch {
+                        kind: WhitelistRuleKind::PathPrefix,
+                        rule: r"\Microsoft\Windows\".to_owned(),
+                        reason: format!("命中 Windows 系统计划任务保护白名单：{task_path}"),
+                    });
+                }
+                if let Some(task_leaf) = task_path.rsplit('\\').next()
+                    && let Some(hit) = self.check_name_keyword(task_leaf)
+                {
+                    return Some(hit);
+                }
+                let expanded = expand_env_vars_simple(action_summary);
+                let trimmed = expanded.trim().trim_matches('"');
+                if looks_like_absolute_win_path(trimmed)
+                    && let Ok(norm) = normalize_path(Path::new(trimmed))
+                    && let Some(hit) = self.check_path(&norm)
+                {
+                    return Some(hit);
+                }
+            }
+            LeftoverLocation::FirewallRule {
+                name,
+                application_name,
+                ..
+            } => {
+                if let Some(hit) = self.check_name_keyword(name) {
+                    return Some(hit);
+                }
+                let app_clean = application_name.trim().trim_matches('"');
+                if app_clean.eq_ignore_ascii_case("system") {
+                    return Some(WhitelistMatch {
+                        kind: WhitelistRuleKind::Keyword,
+                        rule: "System".to_owned(),
+                        reason: format!("命中 Windows System 内核防火墙规则保护：{name}"),
+                    });
+                }
+                let expanded = expand_env_vars_simple(app_clean);
+                if looks_like_absolute_win_path(&expanded)
+                    && let Ok(norm) = normalize_path(Path::new(&expanded))
+                    && let Some(hit) = self.check_path(&norm)
+                {
+                    return Some(hit);
+                }
+            }
+            LeftoverLocation::EnvPathSegment { segment, .. } => {
+                let cleaned = segment.trim().trim_matches('"').trim();
+                if is_protected_system_path_segment(cleaned) {
+                    return Some(WhitelistMatch {
+                        kind: WhitelistRuleKind::PathPrefix,
+                        rule: "Windows System PATH".to_owned(),
+                        reason: format!("命中系统关键 PATH 路径段保护：{segment}"),
+                    });
+                }
+                let expanded = expand_env_vars_simple(cleaned);
+                if looks_like_absolute_win_path(&expanded)
+                    && let Ok(norm) = normalize_path(Path::new(&expanded))
+                    && let Some(hit) = self.check_path(&norm)
+                {
+                    return Some(hit);
+                }
+            }
+            LeftoverLocation::SharedDllRef { value_name, .. } => {
+                if looks_like_absolute_win_path(value_name)
+                    && let Ok(norm) = normalize_path(Path::new(value_name))
+                    && let Some(hit) = self.check_path(&norm)
+                {
+                    return Some(hit);
+                }
+                if let Some(hit) = self.check_name_keyword(value_name) {
                     return Some(hit);
                 }
             }
@@ -844,13 +978,202 @@ fn is_word_char(b: u8) -> bool {
     b.is_ascii_alphanumeric()
 }
 
+fn is_packed_hex32(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_msi_packed_guid_leaf(unwrapped_lower: &str) -> bool {
+    if let Some(rest) = unwrapped_lower
+        .strip_prefix(r"software\classes\installer\products\")
+        .or_else(|| unwrapped_lower.strip_prefix(r"software\classes\installer\features\"))
+        .or_else(|| unwrapped_lower.strip_prefix(r"software\classes\installer\upgradecodes\"))
+    {
+        return !rest.contains('\\') && is_packed_hex32(rest);
+    }
+    if let Some(rest) = unwrapped_lower
+        .strip_prefix(r"software\microsoft\windows\currentversion\installer\userdata\")
+    {
+        let parts: Vec<&str> = rest.split('\\').collect();
+        return parts.len() == 3
+            && !parts[0].is_empty()
+            && parts[1] == "products"
+            && is_packed_hex32(parts[2]);
+    }
+    false
+}
+
+fn scoped_p2_container_prefix(
+    kind: LeftoverKind,
+    hive: RegistryHive,
+    key_path: &str,
+    value_name: Option<&str>,
+) -> Option<&'static str> {
+    let clean = key_path.trim().trim_matches('\\');
+    let unwrapped_lower = unwrap_wow6432_node(clean).to_ascii_lowercase();
+
+    match kind {
+        LeftoverKind::MsiResidue => {
+            if value_name.is_some()
+                && unwrapped_lower == r"software\microsoft\windows\currentversion\installer\folders"
+            {
+                return Some(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Installer");
+            }
+            if hive == RegistryHive::Hklm && is_msi_packed_guid_leaf(&unwrapped_lower) {
+                if unwrapped_lower.starts_with(r"software\classes\installer\") {
+                    return Some(r"SOFTWARE\Classes\Installer");
+                }
+                if unwrapped_lower
+                    .starts_with(r"software\microsoft\windows\currentversion\installer\")
+                {
+                    return Some(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Installer");
+                }
+            }
+            None
+        }
+        LeftoverKind::RegValue => {
+            if value_name.is_some()
+                && unwrapped_lower == r"software\microsoft\windows\currentversion\shareddlls"
+            {
+                return Some(r"SOFTWARE\Microsoft\Windows\CurrentVersion\SharedDLLs");
+            }
+            None
+        }
+        LeftoverKind::MuiAndCompat => {
+            if value_name.is_some()
+                && (unwrapped_lower
+                    == r"software\microsoft\windows nt\currentversion\appcompatflags\compatibility assistant\store"
+                    || unwrapped_lower
+                        == r"software\microsoft\windows nt\currentversion\appcompatflags\layers")
+            {
+                return Some(r"SOFTWARE\Microsoft\Windows NT");
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn is_critical_windows_service(name: &str) -> bool {
+    const CRITICAL: &[&str] = &[
+        "wuauserv",
+        "bits",
+        "eventlog",
+        "rpcss",
+        "rpceptmapper",
+        "dcomlaunch",
+        "lsm",
+        "plugplay",
+        "power",
+        "dhcp",
+        "dnscache",
+        "lanmanserver",
+        "lanmanworkstation",
+        "netlogon",
+        "samss",
+        "schedule",
+        "winmgmt",
+        "wscsvc",
+        "windefend",
+        "mpssvc",
+        "bfe",
+        "trustedinstaller",
+        "cryptsvc",
+        "w32time",
+        "audiosrv",
+        "audioendpointbuilder",
+        "sppsvc",
+        "themes",
+        "tcpip",
+        "afd",
+        "ntfs",
+        "disk",
+        "volmgr",
+        "partmgr",
+        "mountmgr",
+        "pci",
+        "acpi",
+        "i8042prt",
+        "kbdclass",
+        "mouclass",
+        "nvlddmkm",
+        "amdkmdag",
+        "igdkmd64",
+        "rt640x64",
+        "e1d68x64",
+        "msisadrv",
+        "vmbus",
+        "storvsc",
+    ];
+    let lower = name.trim().to_ascii_lowercase();
+    CRITICAL.iter().any(|c| *c == lower)
+}
+
+fn is_protected_system_path_segment(cleaned: &str) -> bool {
+    if cleaned.is_empty() {
+        return true;
+    }
+    let lower = cleaned
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    if lower.len() <= 3 && lower.ends_with(':') {
+        return true;
+    }
+    if lower == "%systemroot%"
+        || lower.starts_with(r"%systemroot%\")
+        || lower == "%windir%"
+        || lower.starts_with(r"%windir%\")
+        || lower == "%programfiles%"
+        || lower == "%programfiles(x86)%"
+        || lower == "%commonprogramfiles%"
+        || lower == "%commonprogramfiles(x86)%"
+    {
+        return true;
+    }
+    false
+}
+
+fn looks_like_absolute_win_path(s: &str) -> bool {
+    let b = s.trim().as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+        || s.trim().starts_with(r"\\")
+}
+
+fn expand_env_vars_simple(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var_name = &after[..end];
+            if !var_name.is_empty()
+                && let Some(val) = std::env::var_os(var_name)
+            {
+                out.push_str(&val.to_string_lossy());
+            } else {
+                out.push('%');
+                out.push_str(var_name);
+                out.push('%');
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push('%');
+            out.push_str(after);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
     use super::*;
     use crate::ipc::protocol::RegistryView;
-    use crate::model::LeftoverKind;
 
     #[test]
     fn builtin_whitelist_protects_core_paths_registry_and_keywords() {
@@ -976,5 +1299,126 @@ mod tests {
         );
         assert!(wl.check_publisher("EnterpriseSec Co., Ltd.").is_some());
         assert!(wl.check_name_keyword("CorpGuardSvc").is_some());
+    }
+
+    #[test]
+    fn whitelist_allows_scoped_p2_items_and_blocks_core_system_objects() {
+        let wl = CoreWhitelist::default();
+
+        // 1) 系统关键服务、系统计划任务、System32 PATH 段必须被白名单拦截
+        let core_svc = LeftoverItem {
+            id: "svc-wuauserv".into(),
+            kind: LeftoverKind::Service,
+            location: LeftoverLocation::Service {
+                name: "wuauserv".into(),
+                display_name: "Windows Update".into(),
+                service_type: 0x20,
+                is_driver: false,
+                binary_path: r"C:\Windows\System32\svchost.exe".into(),
+            },
+            size_bytes: 0,
+            evidence: Vec::new(),
+            confidence: Default::default(),
+            data_nature: Default::default(),
+        };
+        assert!(wl.check_item(&core_svc, None).is_some());
+
+        let sys_path_seg = LeftoverItem {
+            id: "env-sys32".into(),
+            kind: LeftoverKind::EnvPathSegment,
+            location: LeftoverLocation::EnvPathSegment {
+                hive: RegistryHive::Hklm,
+                key_path: r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment".into(),
+                value_name: "Path".into(),
+                segment: r"%SystemRoot%\System32".into(),
+            },
+            size_bytes: 0,
+            evidence: Vec::new(),
+            confidence: Default::default(),
+            data_nature: Default::default(),
+        };
+        assert!(wl.check_item(&sys_path_seg, None).is_some());
+
+        let win_task = LeftoverItem {
+            id: "task-win".into(),
+            kind: LeftoverKind::ScheduledTask,
+            location: LeftoverLocation::ScheduledTask {
+                task_path: r"\Microsoft\Windows\Defrag\ScheduledDefrag".into(),
+                action_summary: r"C:\Windows\System32\defrag.exe".into(),
+            },
+            size_bytes: 0,
+            evidence: Vec::new(),
+            confidence: Default::default(),
+            data_nature: Default::default(),
+        };
+        assert!(wl.check_item(&win_task, None).is_some());
+
+        // 2) 精准级 P2-2 对象（第三方服务、MSI 32-hex 叶子、SharedDLL 减一、Compat Store 单值）允许通过
+        let app_svc = LeftoverItem {
+            id: "svc-demo".into(),
+            kind: LeftoverKind::Service,
+            location: LeftoverLocation::Service {
+                name: "DemoAppUpdater".into(),
+                display_name: "DemoApp Update Service".into(),
+                service_type: 0x10,
+                is_driver: false,
+                binary_path: r"C:\Program Files\DemoApp\updater.exe".into(),
+            },
+            size_bytes: 0,
+            evidence: Vec::new(),
+            confidence: Default::default(),
+            data_nature: Default::default(),
+        };
+        assert!(wl.check_item(&app_svc, None).is_none());
+
+        let msi_leaf = LeftoverItem {
+            id: "msi-leaf".into(),
+            kind: LeftoverKind::MsiResidue,
+            location: LeftoverLocation::Registry {
+                hive: RegistryHive::Hklm,
+                view: RegistryView::Native64,
+                key_path: r"SOFTWARE\Classes\Installer\Products\7856341290ABDEF0123456789ABCDEF0"
+                    .into(),
+                value_name: None,
+            },
+            size_bytes: 0,
+            evidence: Vec::new(),
+            confidence: Default::default(),
+            data_nature: Default::default(),
+        };
+        assert!(wl.check_item(&msi_leaf, None).is_none());
+
+        let shared_dec = LeftoverItem {
+            id: "sdll-dec".into(),
+            kind: LeftoverKind::SharedDllDecrement,
+            location: LeftoverLocation::SharedDllRef {
+                hive: RegistryHive::Hklm,
+                view: RegistryView::Native64,
+                key_path: r"SOFTWARE\Microsoft\Windows\CurrentVersion\SharedDLLs".into(),
+                value_name: r"C:\Program Files\DemoApp\shared.dll".into(),
+                current_count: 3,
+            },
+            size_bytes: 0,
+            evidence: Vec::new(),
+            confidence: Default::default(),
+            data_nature: Default::default(),
+        };
+        assert!(wl.check_item(&shared_dec, None).is_none());
+
+        let compat_val = LeftoverItem {
+            id: "compat-val".into(),
+            kind: LeftoverKind::MuiAndCompat,
+            location: LeftoverLocation::Registry {
+                hive: RegistryHive::Hkcu,
+                view: RegistryView::Native64,
+                key_path: r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store".into(),
+                value_name: Some(r"C:\Program Files\DemoApp\app.exe".into()),
+            },
+            size_bytes: 0,
+            evidence: Vec::new(),
+            confidence: Default::default(),
+            data_nature: Default::default(),
+        };
+        assert!(wl.check_item(&compat_val, None).is_none());
     }
 }

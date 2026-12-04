@@ -32,6 +32,7 @@ pub use reg_hive::{
     RegBackupArtifact, RegKeySnapshot, RegRestoreOutcome, RegTreeSnapshot, RegValueSnapshot,
     backup_registry_key, backup_registry_value, delete_registry_key_direct,
     delete_registry_value_direct, format_reg_v5_text, restore_registry_key, restore_registry_value,
+    worker_exec_backup_service_registry, worker_exec_restore_service_registry,
 };
 pub use restore_point::{
     RestorePointHandle, RestorePointOutcome, create_restore_point_async, create_restore_point_sync,
@@ -815,4 +816,319 @@ pub fn worker_exec_quarantine_file_op(
             message: err.to_string(),
         }),
     }
+}
+
+/// 供提权 Worker 处理 [`Request::DeleteService`](crate::ipc::Request::DeleteService)。
+pub fn worker_exec_delete_service(
+    service_name: &str,
+    stop_timeout_ms: u64,
+    dry_run: bool,
+) -> Result<crate::ipc::Response, crate::ipc::IpcError> {
+    let (clean_name, _) = crate::ipc::validate_and_normalize_service_name(service_name)?;
+    if dry_run {
+        let exists = crate::leftovers::services::check_service_exists(&clean_name).unwrap_or(false);
+        return Ok(crate::ipc::Response::ServiceOpResult {
+            succeeded: true,
+            marked_for_reboot: false,
+            message: format!("[演练模式] 将停止并删除服务 \"{clean_name}\"（当前存在={exists}）"),
+        });
+    }
+    match crate::leftovers::services::stop_and_delete_service_local(&clean_name, stop_timeout_ms) {
+        Ok(marked_for_reboot) => Ok(crate::ipc::Response::ServiceOpResult {
+            succeeded: true,
+            marked_for_reboot,
+            message: if marked_for_reboot {
+                format!("服务 \"{clean_name}\" 已停止并标记删除（需重启系统后彻底释放）")
+            } else {
+                format!("服务 \"{clean_name}\" 已停止并删除")
+            },
+        }),
+        Err(err) => Ok(crate::ipc::Response::ServiceOpResult {
+            succeeded: false,
+            marked_for_reboot: false,
+            message: err.to_string(),
+        }),
+    }
+}
+
+/// 供提权 Worker 处理 [`Request::BackupAndDeleteTask`](crate::ipc::Request::BackupAndDeleteTask)。
+pub fn worker_exec_backup_and_delete_task(
+    task_path: &str,
+    dry_run: bool,
+) -> Result<crate::ipc::Response, crate::ipc::IpcError> {
+    let (_folder, _name) = crate::leftovers::tasks::split_task_path(task_path)
+        .map_err(|e| crate::ipc::IpcError::InvalidArgument(e.to_string()))?;
+    if task_path
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with(r"\microsoft\windows\")
+    {
+        return Err(crate::ipc::IpcError::ProtectedTarget(format!(
+            "禁止删除受保护 Windows 系统计划任务：{task_path}"
+        )));
+    }
+    if dry_run {
+        let exists = crate::leftovers::tasks::check_task_exists_local(task_path).unwrap_or(false);
+        return Ok(crate::ipc::Response::TaskOpResult {
+            succeeded: true,
+            task_xml: None,
+            message: format!("[演练模式] 将备份并删除计划任务 {task_path}（当前存在={exists}）"),
+        });
+    }
+    match crate::leftovers::tasks::backup_and_delete_task_local(task_path, true) {
+        Ok(xml) => Ok(crate::ipc::Response::TaskOpResult {
+            succeeded: true,
+            task_xml: xml,
+            message: format!("已备份并删除计划任务：{task_path}"),
+        }),
+        Err(err) => Ok(crate::ipc::Response::TaskOpResult {
+            succeeded: false,
+            task_xml: None,
+            message: err.to_string(),
+        }),
+    }
+}
+
+/// 供提权 Worker 处理 [`Request::RestoreTask`](crate::ipc::Request::RestoreTask)。
+pub fn worker_exec_restore_task(
+    task_path: &str,
+    xml: &str,
+    overwrite: bool,
+    dry_run: bool,
+) -> Result<crate::ipc::Response, crate::ipc::IpcError> {
+    let _ = crate::leftovers::tasks::split_task_path(task_path)
+        .map_err(|e| crate::ipc::IpcError::InvalidArgument(e.to_string()))?;
+    let exists = crate::leftovers::tasks::check_task_exists_local(task_path).unwrap_or(false);
+    if dry_run {
+        return Ok(crate::ipc::Response::TaskOpResult {
+            succeeded: true,
+            task_xml: None,
+            message: format!("[演练模式] 将重新注册计划任务 {task_path}（当前存在={exists}）"),
+        });
+    }
+    if exists && !overwrite {
+        return Ok(crate::ipc::Response::TaskOpResult {
+            succeeded: false,
+            task_xml: None,
+            message: format!("计划任务已存在且未授权覆盖：{task_path}"),
+        });
+    }
+    match crate::leftovers::tasks::restore_task_local(task_path, xml, overwrite) {
+        Ok(()) => Ok(crate::ipc::Response::TaskOpResult {
+            succeeded: true,
+            task_xml: None,
+            message: format!("已恢复计划任务：{task_path}"),
+        }),
+        Err(err) => Ok(crate::ipc::Response::TaskOpResult {
+            succeeded: false,
+            task_xml: None,
+            message: err.to_string(),
+        }),
+    }
+}
+
+/// 供提权 Worker 处理 [`Request::BackupAndDeleteFirewallRule`](crate::ipc::Request::BackupAndDeleteFirewallRule)。
+pub fn worker_exec_backup_and_delete_firewall_rule(
+    rule_name: &str,
+    application_name: &str,
+    direction: &str,
+    dry_run: bool,
+) -> Result<crate::ipc::Response, crate::ipc::IpcError> {
+    if rule_name.trim().is_empty() {
+        return Err(crate::ipc::IpcError::InvalidArgument(
+            "防火墙规则名称不能为空".to_owned(),
+        ));
+    }
+    if application_name.trim().eq_ignore_ascii_case("system") {
+        return Err(crate::ipc::IpcError::ProtectedTarget(format!(
+            "禁止删除 System 防火墙规则：{rule_name}"
+        )));
+    }
+    if dry_run {
+        let exists = crate::leftovers::firewall::check_firewall_rule_exists_local(rule_name)
+            .unwrap_or(false);
+        return Ok(crate::ipc::Response::FirewallOpResult {
+            succeeded: true,
+            snapshot_json: None,
+            message: format!(
+                "[演练模式] 将备份并删除防火墙规则 \"{rule_name}\"（当前存在={exists}）"
+            ),
+        });
+    }
+    match crate::leftovers::firewall::backup_and_delete_firewall_rule_local(
+        rule_name,
+        application_name,
+        direction,
+        true,
+    ) {
+        Ok(opt_snap) => {
+            let snapshot_json = opt_snap.and_then(|s| serde_json::to_string(&s).ok());
+            Ok(crate::ipc::Response::FirewallOpResult {
+                succeeded: true,
+                snapshot_json,
+                message: format!("已备份并删除防火墙规则：{rule_name}"),
+            })
+        }
+        Err(err) => Ok(crate::ipc::Response::FirewallOpResult {
+            succeeded: false,
+            snapshot_json: None,
+            message: err.to_string(),
+        }),
+    }
+}
+
+/// 供提权 Worker 处理 [`Request::RestoreFirewallRule`](crate::ipc::Request::RestoreFirewallRule)。
+pub fn worker_exec_restore_firewall_rule(
+    snapshot_json: &str,
+    overwrite: bool,
+    dry_run: bool,
+) -> Result<crate::ipc::Response, crate::ipc::IpcError> {
+    let snap: crate::leftovers::firewall::FirewallRuleSnapshot =
+        serde_json::from_str(snapshot_json)
+            .map_err(|e| crate::ipc::IpcError::Deserialize(e.to_string()))?;
+    if dry_run {
+        let exists = crate::leftovers::firewall::check_firewall_rule_exists_local(&snap.name)
+            .unwrap_or(false);
+        return Ok(crate::ipc::Response::FirewallOpResult {
+            succeeded: true,
+            snapshot_json: None,
+            message: format!(
+                "[演练模式] 将还原防火墙规则 \"{}\"（当前存在={exists}）",
+                snap.name
+            ),
+        });
+    }
+    match crate::leftovers::firewall::restore_firewall_rule_local(&snap, overwrite) {
+        Ok(()) => Ok(crate::ipc::Response::FirewallOpResult {
+            succeeded: true,
+            snapshot_json: None,
+            message: format!("已还原防火墙规则：{}", snap.name),
+        }),
+        Err(err) => Ok(crate::ipc::Response::FirewallOpResult {
+            succeeded: false,
+            snapshot_json: None,
+            message: err.to_string(),
+        }),
+    }
+}
+
+/// 供提权 Worker 处理 [`Request::ModifyEnvPath`](crate::ipc::Request::ModifyEnvPath)。
+#[allow(clippy::too_many_arguments)]
+pub fn worker_exec_modify_env_path(
+    user_ctx: &crate::ipc::UserContext,
+    hive: crate::ipc::RegistryHive,
+    key_path: &str,
+    value_name: &str,
+    remove_segment: Option<&str>,
+    insert_segment: Option<(&str, usize)>,
+    restore_raw: Option<(u32, &[u8])>,
+    broadcast: bool,
+    dry_run: bool,
+) -> Result<crate::ipc::Response, crate::ipc::IpcError> {
+    let norm_key = crate::ipc::validate_env_path_reg_target(hive, key_path, value_name)?;
+    if hive == crate::ipc::RegistryHive::Hkcu {
+        crate::ipc::pipe::validate_sid_str(&user_ctx.user_sid)?;
+    }
+
+    if dry_run {
+        return Ok(crate::ipc::Response::EnvPathOpResult {
+            succeeded: true,
+            backup_reg_type: 0,
+            backup_raw_bytes: Vec::new(),
+            backup_value_name: value_name.to_owned(),
+            removed_index: None,
+            message: format!("[演练模式] 将更新环境变量 {hive:?}\\{norm_key}\\{value_name}"),
+        });
+    }
+
+    if let Some(seg) = remove_segment {
+        match crate::leftovers::env_path::remove_env_path_segment_local(
+            user_ctx, hive, &norm_key, value_name, seg, broadcast,
+        ) {
+            Ok(Some(snap)) => Ok(crate::ipc::Response::EnvPathOpResult {
+                succeeded: true,
+                backup_reg_type: snap.original_reg_type,
+                backup_raw_bytes: snap.original_raw_bytes,
+                backup_value_name: snap.value_name,
+                removed_index: Some(snap.removed_index),
+                message: format!("已从 PATH 移除分段：{}", snap.removed_segment),
+            }),
+            Ok(None) => Ok(crate::ipc::Response::EnvPathOpResult {
+                succeeded: true,
+                backup_reg_type: 0,
+                backup_raw_bytes: Vec::new(),
+                backup_value_name: value_name.to_owned(),
+                removed_index: None,
+                message: "目标 PATH 分段或注册表值已不存在".to_owned(),
+            }),
+            Err(err) => Ok(crate::ipc::Response::EnvPathOpResult {
+                succeeded: false,
+                backup_reg_type: 0,
+                backup_raw_bytes: Vec::new(),
+                backup_value_name: value_name.to_owned(),
+                removed_index: None,
+                message: err.to_string(),
+            }),
+        }
+    } else if let Some((seg, idx)) = insert_segment {
+        let (orig_ty, orig_bytes) = restore_raw
+            .map(|(ty, bytes)| (ty, bytes.to_vec()))
+            .unwrap_or((2u32, Vec::new()));
+        let snap = crate::leftovers::env_path::EnvPathBackupSnapshot {
+            hive,
+            key_path: norm_key,
+            value_name: value_name.to_owned(),
+            original_reg_type: orig_ty,
+            original_raw_bytes: orig_bytes,
+            removed_segment: seg.to_owned(),
+            removed_index: idx,
+        };
+        match crate::leftovers::env_path::restore_env_path_segment_local(user_ctx, &snap, broadcast)
+        {
+            Ok(()) => Ok(crate::ipc::Response::EnvPathOpResult {
+                succeeded: true,
+                backup_reg_type: snap.original_reg_type,
+                backup_raw_bytes: snap.original_raw_bytes,
+                backup_value_name: snap.value_name,
+                removed_index: Some(idx),
+                message: format!("已无损还原 PATH 分段：{seg}"),
+            }),
+            Err(err) => Ok(crate::ipc::Response::EnvPathOpResult {
+                succeeded: false,
+                backup_reg_type: 0,
+                backup_raw_bytes: Vec::new(),
+                backup_value_name: value_name.to_owned(),
+                removed_index: None,
+                message: err.to_string(),
+            }),
+        }
+    } else {
+        Err(crate::ipc::IpcError::InvalidArgument(
+            "ModifyEnvPath 必须指定 remove_segment 或 insert_segment".to_owned(),
+        ))
+    }
+}
+
+/// 供提权 Worker（仅 Debug 模式）创建或清理 `FastUninstallerTest_*` 管理员手工测试对象。
+#[cfg(debug_assertions)]
+pub fn worker_exec_debug_setup_test_objects(
+    install_dir: &str,
+    cleanup_only: bool,
+) -> Result<crate::ipc::Response, crate::ipc::IpcError> {
+    let dir = Path::new(install_dir);
+    let rep = if cleanup_only {
+        crate::leftovers::debug_fixtures::cleanup_debug_test_objects_local(Some(dir))
+    } else {
+        crate::leftovers::debug_fixtures::create_debug_test_objects_local(dir)
+    }
+    .map_err(|e| crate::ipc::IpcError::Win32 {
+        context: "DebugSetupTestObjects",
+        code: 0,
+        message: e.to_string(),
+    })?;
+    Ok(crate::ipc::Response::DebugTestObjectsResult {
+        created: rep.created,
+        cleaned: rep.cleaned,
+        message: rep.message,
+    })
 }

@@ -13,9 +13,15 @@ use uninstaller_core::ipc::{
     IpcError, PROTOCOL_VERSION, Request, RequestEnvelope, Response, ResponseEnvelope, UserContext,
     enable_worker_privileges, execute_delete_registry_key, spawn_parent_watchdog,
 };
+#[cfg(debug_assertions)]
+use uninstaller_core::quarantine::worker_exec_debug_setup_test_objects;
 use uninstaller_core::quarantine::{
-    worker_exec_backup_reg_hive, worker_exec_quarantine_file_op, worker_exec_reg_delete_value,
-    worker_exec_reg_write, worker_exec_restore_reg_hive, worker_exec_schedule_delete_on_reboot,
+    worker_exec_backup_and_delete_firewall_rule, worker_exec_backup_and_delete_task,
+    worker_exec_backup_reg_hive, worker_exec_backup_service_registry, worker_exec_delete_service,
+    worker_exec_modify_env_path, worker_exec_quarantine_file_op, worker_exec_reg_delete_value,
+    worker_exec_reg_write, worker_exec_restore_firewall_rule, worker_exec_restore_reg_hive,
+    worker_exec_restore_service_registry, worker_exec_restore_task,
+    worker_exec_schedule_delete_on_reboot,
 };
 use uninstaller_core::uninstall::runner::{
     CommandSpec, IPC_ERR_CODE_MSI_BUSY, RunOptions, UninstallError, is_msi_command,
@@ -41,10 +47,48 @@ where
     S: AsRef<str>,
 {
     let raw_args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    #[cfg(debug_assertions)]
+    if let Some(debug_res) = maybe_handle_debug_test_objects_cli(&raw_args) {
+        return Some(debug_res);
+    }
     let parsed = parse_worker_args(&raw_args)?;
     Some(match parsed {
         Ok(worker_args) => run_elevated_worker(worker_args).map_err(|e| e.to_string()),
         Err(err) => Err(err),
+    })
+}
+
+#[cfg(debug_assertions)]
+fn maybe_handle_debug_test_objects_cli(args: &[String]) -> Option<Result<(), String>> {
+    let want_create = args.iter().any(|a| a == "--debug-create-test-objects");
+    let want_cleanup = args.iter().any(|a| a == "--debug-cleanup-test-objects");
+    if !want_create && !want_cleanup {
+        return None;
+    }
+
+    let custom_dir = args
+        .windows(2)
+        .find(|w| w[0] == "--dir")
+        .map(|w| std::path::PathBuf::from(&w[1]));
+    let dir = custom_dir.unwrap_or_else(uninstaller_core::leftovers::default_debug_fixture_dir);
+
+    let res = if want_cleanup {
+        uninstaller_core::leftovers::cleanup_debug_test_objects(Some(&dir), None)
+    } else {
+        uninstaller_core::leftovers::create_debug_test_objects(&dir, None)
+    };
+    Some(match res {
+        Ok(report) => {
+            println!("{}", report.message);
+            if !report.created.is_empty() {
+                println!("created: {:?}", report.created);
+            }
+            if !report.cleaned.is_empty() {
+                println!("cleaned: {:?}", report.cleaned);
+            }
+            Ok(())
+        }
+        Err(err) => Err(format!("Debug 测试对象命令失败：{err}")),
     })
 }
 
@@ -371,6 +415,102 @@ fn dispatch_request(user_ctx: UserContext, payload: Request) -> Response {
             dest_path.as_deref(),
             mode,
             dry_run,
+        )),
+        Request::BackupServiceRegistry {
+            service_name,
+            output_hive_path,
+            reg_text_path,
+            tree_snapshot_path,
+            dry_run,
+        } => map_worker_res(worker_exec_backup_service_registry(
+            &user_ctx,
+            &service_name,
+            &output_hive_path,
+            &reg_text_path,
+            &tree_snapshot_path,
+            dry_run,
+        )),
+        Request::DeleteService {
+            service_name,
+            stop_timeout_ms,
+            dry_run,
+        } => map_worker_res(worker_exec_delete_service(
+            &service_name,
+            stop_timeout_ms,
+            dry_run,
+        )),
+        Request::RestoreServiceRegistry {
+            service_name,
+            hive_path,
+            entries,
+            overwrite,
+            dry_run,
+        } => map_worker_res(worker_exec_restore_service_registry(
+            &user_ctx,
+            &service_name,
+            hive_path.as_deref(),
+            &entries,
+            overwrite,
+            dry_run,
+        )),
+        Request::BackupAndDeleteTask { task_path, dry_run } => {
+            map_worker_res(worker_exec_backup_and_delete_task(&task_path, dry_run))
+        }
+        Request::RestoreTask {
+            task_path,
+            xml,
+            overwrite,
+            dry_run,
+        } => map_worker_res(worker_exec_restore_task(
+            &task_path, &xml, overwrite, dry_run,
+        )),
+        Request::BackupAndDeleteFirewallRule {
+            rule_name,
+            application_name,
+            direction,
+            dry_run,
+        } => map_worker_res(worker_exec_backup_and_delete_firewall_rule(
+            &rule_name,
+            &application_name,
+            &direction,
+            dry_run,
+        )),
+        Request::RestoreFirewallRule {
+            snapshot_json,
+            overwrite,
+            dry_run,
+        } => map_worker_res(worker_exec_restore_firewall_rule(
+            &snapshot_json,
+            overwrite,
+            dry_run,
+        )),
+        Request::ModifyEnvPath {
+            hive,
+            key_path,
+            value_name,
+            remove_segment,
+            insert_segment,
+            restore_raw,
+            broadcast,
+            dry_run,
+        } => map_worker_res(worker_exec_modify_env_path(
+            &user_ctx,
+            hive,
+            &key_path,
+            &value_name,
+            remove_segment.as_deref(),
+            insert_segment.as_ref().map(|(s, idx)| (s.as_str(), *idx)),
+            restore_raw.as_ref().map(|(ty, b)| (*ty, b.as_slice())),
+            broadcast,
+            dry_run,
+        )),
+        #[cfg(debug_assertions)]
+        Request::DebugSetupTestObjects {
+            install_dir,
+            cleanup_only,
+        } => map_worker_res(worker_exec_debug_setup_test_objects(
+            &install_dir,
+            cleanup_only,
         )),
         Request::Handshake { .. } => Response::Error {
             code: 4002,

@@ -307,6 +307,26 @@ pub enum LeftoverKind {
     RegValue,
     /// 快捷方式文件（`.lnk` 或 `.url`）。
     Shortcut,
+    /// Windows 系统服务或内核/文件系统驱动服务。
+    Service,
+    /// Windows 任务计划程序任务。
+    ScheduledTask,
+    /// Windows Defender 防火墙规则。
+    FirewallRule,
+    /// 环境变量 `PATH` 中的单个目录段。
+    EnvPathSegment,
+    /// `SharedDLLs` 注册表引用计数减一（`> 1` 时仅减一不删值）。
+    SharedDllDecrement,
+    /// 文件关联与打开方式（`.ext` 引用、`ProgID`、`OpenWithProgids`、`RegisteredApplications`）。
+    FileAssoc,
+    /// Explorer 右键菜单项（静态 `shell` 或 `shellex\ContextMenuHandlers`）。
+    ContextMenu,
+    /// COM 注册对象（`CLSID` / `TypeLib` / `Interface`）。
+    ComObject,
+    /// Windows Installer (MSI) 元数据残留。
+    MsiResidue,
+    /// 系统缓存/兼容性痕迹（`MUICache` / `AppCompatFlags`）。
+    MuiAndCompat,
 }
 
 impl LeftoverKind {
@@ -318,7 +338,32 @@ impl LeftoverKind {
             LeftoverKind::RegKey => "注册表键",
             LeftoverKind::RegValue => "注册表值",
             LeftoverKind::Shortcut => "快捷方式",
+            LeftoverKind::Service => "系统服务",
+            LeftoverKind::ScheduledTask => "计划任务",
+            LeftoverKind::FirewallRule => "防火墙规则",
+            LeftoverKind::EnvPathSegment => "环境变量PATH",
+            LeftoverKind::SharedDllDecrement => "共享DLL计数",
+            LeftoverKind::FileAssoc => "文件关联",
+            LeftoverKind::ContextMenu => "右键菜单",
+            LeftoverKind::ComObject => "COM 组件",
+            LeftoverKind::MsiResidue => "MSI 残留",
+            LeftoverKind::MuiAndCompat => "MUI/兼容痕迹",
         }
+    }
+
+    /// 判断该类型是否以注册表键或值作为载体（用于体积显示省略等判断）。
+    pub fn is_registry_backed(self) -> bool {
+        matches!(
+            self,
+            LeftoverKind::RegKey
+                | LeftoverKind::RegValue
+                | LeftoverKind::SharedDllDecrement
+                | LeftoverKind::FileAssoc
+                | LeftoverKind::ContextMenu
+                | LeftoverKind::ComObject
+                | LeftoverKind::MsiResidue
+                | LeftoverKind::MuiAndCompat
+        )
     }
 }
 
@@ -328,7 +373,7 @@ impl fmt::Display for LeftoverKind {
     }
 }
 
-/// 候选残留项目所在位置（文件系统路径或注册表键/值）。
+/// 候选残留项目所在位置（文件系统路径、注册表键/值或系统级对象）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LeftoverLocation {
     /// 文件系统绝对路径。
@@ -344,6 +389,61 @@ pub enum LeftoverLocation {
         /// 若为注册表值项则包含值名（空字符串表示默认 `(Default)` 值）；若为整个键则为 `None`。
         value_name: Option<String>,
     },
+    /// Windows 系统服务或驱动服务。
+    Service {
+        /// 服务内部名（对应 `HKLM\SYSTEM\CurrentControlSet\Services\<name>`）。
+        name: String,
+        /// 服务显示名。
+        display_name: String,
+        /// Win32 `dwServiceType`（`1` = 内核驱动，`2` = 文件系统驱动）。
+        service_type: u32,
+        /// 是否为内核/文件系统驱动服务（`Type == 1 || Type == 2`）。
+        is_driver: bool,
+        /// 解析后的可执行文件、`.sys` 驱动或 `svchost` `ServiceDll` 路径。
+        binary_path: String,
+    },
+    /// Windows 计划任务。
+    ScheduledTask {
+        /// 任务在任务计划程序中的完整路径（如 `\Vendor\Updater`）。
+        task_path: String,
+        /// 命中的 `Exec` 动作摘要（目标可执行文件路径）。
+        action_summary: String,
+    },
+    /// Windows Defender 防火墙规则。
+    FirewallRule {
+        /// 防火墙规则名称（`INetFwRule::Name`）。
+        name: String,
+        /// 方向（`入站` / `出站`）。
+        direction: String,
+        /// 规则动作（`允许` / `阻止`）。
+        action: String,
+        /// 关联的应用程序路径（`INetFwRule::ApplicationName`）。
+        application_name: String,
+    },
+    /// 环境变量 `PATH` 中的单个目录段。
+    EnvPathSegment {
+        /// 所属注册表根键（`HKCU` 或 `HKLM`）。
+        hive: RegistryHive,
+        /// 环境变量注册表父键相对根键的路径。
+        key_path: String,
+        /// 注册表值名称（通常为 `Path`）。
+        value_name: String,
+        /// 原始未展开的分段文本。
+        segment: String,
+    },
+    /// `SharedDLLs` 注册表引用计数条目（`> 1` 时仅安全减一，不删除值）。
+    SharedDllRef {
+        /// 根键。
+        hive: RegistryHive,
+        /// 注册表视图。
+        view: RegistryView,
+        /// `SharedDLLs` 键相对根键的路径。
+        key_path: String,
+        /// 值名（完整 DLL/文件绝对路径）。
+        value_name: String,
+        /// 扫描时观测到的引用计数（`DWORD`）。
+        current_count: u32,
+    },
 }
 
 impl LeftoverLocation {
@@ -356,49 +456,127 @@ impl LeftoverLocation {
                 view,
                 key_path,
                 value_name,
+            } => format_registry_display_path(*hive, *view, key_path, value_name.as_deref()),
+            LeftoverLocation::Service {
+                name,
+                display_name,
+                is_driver,
+                binary_path,
+                ..
             } => {
-                let clean_key = key_path.trim_matches('\\');
-                let base = match (hive, view) {
-                    (RegistryHive::Hklm, RegistryView::Wow6432) => {
-                        if let Some(rest) = strip_prefix_ascii_ci(clean_key, "SOFTWARE\\") {
-                            let rest_lower = rest.to_ascii_lowercase();
-                            if rest_lower == "wow6432node"
-                                || rest_lower.starts_with("wow6432node\\")
-                            {
-                                format!(r"HKLM\{clean_key}")
-                            } else {
-                                format!(r"HKLM\SOFTWARE\WOW6432Node\{rest}")
-                            }
-                        } else if clean_key.eq_ignore_ascii_case("SOFTWARE") {
-                            r"HKLM\SOFTWARE\WOW6432Node".to_owned()
-                        } else if clean_key.is_empty() {
-                            "HKLM (32位视图)".to_owned()
-                        } else {
-                            format!(r"HKLM\{clean_key} (32位视图)")
-                        }
-                    }
-                    (RegistryHive::Hklm, _) => {
-                        if clean_key.is_empty() {
-                            "HKLM".to_owned()
-                        } else {
-                            format!(r"HKLM\{clean_key}")
-                        }
-                    }
-                    (RegistryHive::Hkcu, _) => {
-                        if clean_key.is_empty() {
-                            "HKCU".to_owned()
-                        } else {
-                            format!(r"HKCU\{clean_key}")
-                        }
-                    }
+                let prefix = if *is_driver {
+                    "服务[内核驱动]"
+                } else {
+                    "服务"
                 };
-                match value_name {
-                    Some(name) if name.is_empty() => format!("{base} -> (默认)"),
-                    Some(name) => format!("{base} -> {name}"),
-                    None => base,
+                let title = if display_name.trim().is_empty() || display_name == name {
+                    name.clone()
+                } else {
+                    format!("{name} [{display_name}]")
+                };
+                if binary_path.trim().is_empty() {
+                    format!("{prefix}: {title}")
+                } else {
+                    format!("{prefix}: {title} -> {binary_path}")
+                }
+            }
+            LeftoverLocation::ScheduledTask {
+                task_path,
+                action_summary,
+            } => {
+                if action_summary.trim().is_empty() {
+                    format!("计划任务: {task_path}")
+                } else {
+                    format!("计划任务: {task_path} -> {action_summary}")
+                }
+            }
+            LeftoverLocation::FirewallRule {
+                name,
+                direction,
+                action,
+                application_name,
+            } => {
+                if application_name.trim().is_empty() {
+                    format!("防火墙规则 ({direction}/{action}): {name}")
+                } else {
+                    format!("防火墙规则 ({direction}/{action}): {name} -> {application_name}")
+                }
+            }
+            LeftoverLocation::EnvPathSegment {
+                hive,
+                key_path,
+                value_name,
+                segment,
+            } => {
+                let root = match hive {
+                    RegistryHive::Hklm => "HKLM",
+                    RegistryHive::Hkcu => "HKCU",
+                };
+                let clean_key = key_path.trim_matches('\\');
+                format!(r"{root}\{clean_key} [{value_name}] -> {segment}")
+            }
+            LeftoverLocation::SharedDllRef {
+                hive,
+                view,
+                key_path,
+                value_name,
+                current_count,
+            } => {
+                let base =
+                    format_registry_display_path(*hive, *view, key_path, Some(value_name.as_str()));
+                if *current_count > 1 {
+                    format!("{base} (引用计数 {current_count} -> {})", current_count - 1)
+                } else {
+                    format!("{base} (引用计数 {current_count} -> 移除)")
                 }
             }
         }
+    }
+}
+
+fn format_registry_display_path(
+    hive: RegistryHive,
+    view: RegistryView,
+    key_path: &str,
+    value_name: Option<&str>,
+) -> String {
+    let clean_key = key_path.trim_matches('\\');
+    let base = match (hive, view) {
+        (RegistryHive::Hklm, RegistryView::Wow6432) => {
+            if let Some(rest) = strip_prefix_ascii_ci(clean_key, "SOFTWARE\\") {
+                let rest_lower = rest.to_ascii_lowercase();
+                if rest_lower == "wow6432node" || rest_lower.starts_with("wow6432node\\") {
+                    format!(r"HKLM\{clean_key}")
+                } else {
+                    format!(r"HKLM\SOFTWARE\WOW6432Node\{rest}")
+                }
+            } else if clean_key.eq_ignore_ascii_case("SOFTWARE") {
+                r"HKLM\SOFTWARE\WOW6432Node".to_owned()
+            } else if clean_key.is_empty() {
+                "HKLM (32位视图)".to_owned()
+            } else {
+                format!(r"HKLM\{clean_key} (32位视图)")
+            }
+        }
+        (RegistryHive::Hklm, _) => {
+            if clean_key.is_empty() {
+                "HKLM".to_owned()
+            } else {
+                format!(r"HKLM\{clean_key}")
+            }
+        }
+        (RegistryHive::Hkcu, _) => {
+            if clean_key.is_empty() {
+                "HKCU".to_owned()
+            } else {
+                format!(r"HKCU\{clean_key}")
+            }
+        }
+    };
+    match value_name {
+        Some("") => format!("{base} -> (默认)"),
+        Some(name) => format!("{base} -> {name}"),
+        None => base,
     }
 }
 
@@ -459,6 +637,89 @@ pub enum Evidence {
         /// 命中的可执行文件名（如 `firefox.exe`）。
         exe_name: String,
     },
+    /// Windows 服务的可执行文件或驱动路径指向目标安装目录。
+    ServiceBinaryInInstallDir {
+        /// 服务名。
+        service_name: String,
+        /// 解析出的主程序或驱动文件路径。
+        binary_path: String,
+        /// 是否为内核/文件系统驱动服务。
+        is_driver: bool,
+    },
+    /// `svchost -k` 共享服务的 `Parameters\ServiceDll` 指向目标安装目录。
+    ServiceDllInInstallDir {
+        /// 服务名。
+        service_name: String,
+        /// `ServiceDll` 完整路径。
+        dll_path: String,
+    },
+    /// 计划任务 `Exec` 动作（Path / Arguments / WorkingDirectory）指向目标安装目录。
+    ScheduledTaskExecInInstallDir {
+        /// 任务完整路径。
+        task_path: String,
+        /// 命中的执行路径或命令。
+        exec_path: String,
+    },
+    /// 防火墙规则的 `ApplicationName` 指向目标安装目录。
+    FirewallRuleInInstallDir {
+        /// 规则名称。
+        rule_name: String,
+        /// 规则关联程序路径。
+        app_path: String,
+    },
+    /// `PATH` 环境变量分段指向目标安装目录或已失效的程序目录。
+    EnvPathPointsToInstallDir {
+        /// 原始未展开的分段文本。
+        segment: String,
+        /// 展开后在磁盘上是否已不存在。
+        missing_on_disk: bool,
+    },
+    /// 文件关联（`ProgID` / `OpenWithProgids` / `RegisteredApplications`）指向目标安装目录。
+    FileAssocTargetsInstallDir {
+        /// 关联的 `ProgID` 或应用注册名。
+        prog_id: String,
+        /// 命中的命令行或图标等明细。
+        detail: String,
+    },
+    /// Explorer 右键菜单项（`shell` 或 `ContextMenuHandlers`）指向目标安装目录。
+    ContextMenuTargetsInstallDir {
+        /// 菜单项或处理器名。
+        handler_name: String,
+        /// 指向的程序或 COM DLL 路径。
+        target: String,
+    },
+    /// COM 对象（`InprocServer32` / `LocalServer32` / `TypeLib` / `Interface`）归属目标安装目录。
+    ComServerInInstallDir {
+        /// COM 节点类型（如 `InprocServer32` / `LocalServer32` / `TypeLib` / `ProxyStubClsid32`）。
+        server_type: String,
+        /// 模块路径或关联 CLSID/TypeLib。
+        server_path: String,
+        /// 模块文件在磁盘上是否已不存在。
+        missing_on_disk: bool,
+    },
+    /// Windows Installer (MSI) 产品元数据在卸载后仍残留。
+    MsiProductResidue {
+        /// 标准 `{GUID}`。
+        product_guid: String,
+        /// 32 字符压缩 Packed GUID。
+        packed_guid: String,
+    },
+    /// `SharedDLLs` 注册表共享计数项。
+    SharedDllReference {
+        /// DLL 路径。
+        dll_path: String,
+        /// 当前引用计数值。
+        ref_count: u32,
+        /// 文件在磁盘上是否已不存在。
+        missing_on_disk: bool,
+    },
+    /// `MUICache` 或 `AppCompatFlags` 缓存记录了安装目录内的可执行文件。
+    MuiOrCompatReferencesInstallDir {
+        /// 痕迹来源（如 `MUICache` / `AppCompatFlags`）。
+        source: String,
+        /// 命中的可执行文件路径。
+        exe_path: String,
+    },
 }
 
 impl Evidence {
@@ -489,6 +750,86 @@ impl Evidence {
             Evidence::UninstallKeySelf => "软件自身的 Uninstall 注册表键仍存在".to_owned(),
             Evidence::ExecutableNameMatch { exe_name } => {
                 format!("关联主程序可执行文件 \"{exe_name}\"")
+            }
+            Evidence::ServiceBinaryInInstallDir {
+                service_name,
+                binary_path,
+                is_driver,
+            } => {
+                if *is_driver {
+                    format!(
+                        "【高风险】内核/文件系统驱动服务 \"{service_name}\" 指向安装目录（{binary_path}）"
+                    )
+                } else {
+                    format!("系统服务 \"{service_name}\" 指向安装目录（{binary_path}）")
+                }
+            }
+            Evidence::ServiceDllInInstallDir {
+                service_name,
+                dll_path,
+            } => {
+                format!("svchost 服务 \"{service_name}\" 的 ServiceDll 指向安装目录（{dll_path}）")
+            }
+            Evidence::ScheduledTaskExecInInstallDir {
+                task_path,
+                exec_path,
+            } => format!("计划任务 \"{task_path}\" 执行目标指向安装目录（{exec_path}）"),
+            Evidence::FirewallRuleInInstallDir {
+                rule_name,
+                app_path,
+            } => format!("防火墙规则 \"{rule_name}\" 关联程序指向安装目录（{app_path}）"),
+            Evidence::EnvPathPointsToInstallDir {
+                segment,
+                missing_on_disk,
+            } => {
+                if *missing_on_disk {
+                    format!("环境变量 PATH 段 \"{segment}\" 指向已不存在的程序目录")
+                } else {
+                    format!("环境变量 PATH 段 \"{segment}\" 指向程序安装目录")
+                }
+            }
+            Evidence::FileAssocTargetsInstallDir { prog_id, detail } => {
+                format!("文件关联 \"{prog_id}\" 指向安装目录（{detail}）")
+            }
+            Evidence::ContextMenuTargetsInstallDir {
+                handler_name,
+                target,
+            } => format!("右键菜单项 \"{handler_name}\" 指向安装目录（{target}）"),
+            Evidence::ComServerInInstallDir {
+                server_type,
+                server_path,
+                missing_on_disk,
+            } => {
+                let miss = if *missing_on_disk {
+                    "，文件已缺失"
+                } else {
+                    ""
+                };
+                format!("COM {server_type} 指向安装目录（{server_path}{miss}）")
+            }
+            Evidence::MsiProductResidue {
+                product_guid,
+                packed_guid,
+            } => {
+                format!("MSI 产品 {product_guid}（Packed: {packed_guid}）卸载后仍残留注册表元数据")
+            }
+            Evidence::SharedDllReference {
+                dll_path,
+                ref_count,
+                missing_on_disk,
+            } => {
+                if *ref_count > 1 {
+                    format!(
+                        "SharedDLLs \"{dll_path}\" 当前引用计数={ref_count}，将安全减一（不删除）"
+                    )
+                } else if *missing_on_disk {
+                    format!("SharedDLLs \"{dll_path}\" 引用计数={ref_count} 且文件已不存在")
+                } else {
+                    format!("SharedDLLs \"{dll_path}\" 引用计数={ref_count} 且位于独占目录")
+                }
+            }
+            Evidence::MuiOrCompatReferencesInstallDir { source, exe_path } => {
+                format!("{source} 缓存记录了程序可执行文件 \"{exe_path}\"")
             }
         }
     }
@@ -531,11 +872,11 @@ pub enum DataNature {
 pub struct LeftoverItem {
     /// 稳定唯一标识（基于类型与规范化位置生成）。
     pub id: String,
-    /// 资源类型（文件、目录、注册表键、注册表值、快捷方式）。
+    /// 资源类型（文件、目录、注册表键、注册表值、快捷方式及各类系统级对象）。
     pub kind: LeftoverKind,
     /// 资源所在位置。
     pub location: LeftoverLocation,
-    /// 占用字节数（注册表项默认为 `0`）。
+    /// 占用字节数（注册表项与系统级对象默认为 `0`）。
     pub size_bytes: u64,
     /// 触发该候选项的证据链。
     pub evidence: Vec<Evidence>,
@@ -543,6 +884,28 @@ pub struct LeftoverItem {
     pub confidence: Confidence,
     /// 数据性质（P1-3 扫描阶段默认填 [`DataNature::Unknown`]）。
     pub data_nature: DataNature,
+}
+
+impl LeftoverItem {
+    /// 判断该条目是否为高风险内核或文件系统驱动服务。
+    pub fn is_driver_service(&self) -> bool {
+        matches!(
+            &self.location,
+            LeftoverLocation::Service {
+                is_driver: true,
+                ..
+            }
+        )
+    }
+
+    /// 返回面向界面展示的细化类型标签（内核驱动服务额外区分显示为「内核驱动服务」）。
+    pub fn effective_kind_label(&self) -> &'static str {
+        if self.is_driver_service() {
+            "内核驱动服务"
+        } else {
+            self.kind.label()
+        }
+    }
 }
 
 #[cfg(test)]

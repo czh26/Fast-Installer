@@ -49,9 +49,15 @@ pub use enrich::{
     verify_file_signature,
 };
 
+#[cfg(debug_assertions)]
 pub use leftovers::{
-    LeftoverError, MatchTerms, RegistryRootOverride, ScanContext, ScanReport, ShortcutSearchDir,
-    match_terms, scan_leftovers,
+    DebugTestObjectsReport, cleanup_debug_test_objects, create_debug_test_objects,
+    default_debug_fixture_dir,
+};
+pub use leftovers::{
+    EnvPathTarget, ExtendedRegistryOverride, LeftoverError, MatchTerms, ParsedServiceImage,
+    RegistryRootOverride, ScanContext, ScanReport, ShortcutSearchDir, match_terms,
+    packed_guid_to_standard, parse_service_image_path, scan_leftovers, standard_guid_to_packed,
 };
 pub use model::{
     AppCategory, AppFlags, Confidence, DataNature, Evidence, InstalledApp, LeftoverItem,

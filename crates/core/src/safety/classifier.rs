@@ -493,6 +493,78 @@ pub fn evaluate_item(item: &LeftoverItem, ctx: &SafetyContext) -> Verdict {
                 &mut reasons,
             );
         }
+        LeftoverLocation::Service {
+            name,
+            binary_path,
+            service_type,
+            is_driver,
+            ..
+        } => {
+            if name.trim().is_empty() || binary_path.trim().is_empty() {
+                allowed = false;
+                reasons.push("服务名称或可执行路径为空".to_owned());
+            }
+            if *is_driver || *service_type == 1 || *service_type == 2 {
+                reasons.push(format!(
+                    "⚠️ 高风险警告：内核/文件系统驱动服务（Type={}）若在系统尚依赖该驱动时卸载或误删，可能导致系统无法启动或蓝屏（BSOD），已强制降级为低置信度并取消默认勾选，请人工核验后谨慎操作。",
+                    service_type
+                ));
+            }
+        }
+        LeftoverLocation::ScheduledTask { task_path, .. } => {
+            let trimmed = task_path.trim();
+            if trimmed.is_empty() || !trimmed.starts_with('\\') {
+                allowed = false;
+                reasons.push(format!("计划任务路径非法：{task_path}"));
+            }
+        }
+        LeftoverLocation::FirewallRule {
+            name,
+            application_name,
+            ..
+        } => {
+            if name.trim().is_empty() || application_name.trim().is_empty() {
+                allowed = false;
+                reasons.push("防火墙规则名称或关联程序路径为空".to_owned());
+            }
+        }
+        LeftoverLocation::EnvPathSegment {
+            key_path,
+            value_name,
+            segment,
+            ..
+        } => {
+            if key_path.trim().is_empty()
+                || value_name.trim().is_empty()
+                || segment.trim().is_empty()
+            {
+                allowed = false;
+                reasons.push("环境变量 PATH 分段定位信息不完整".to_owned());
+            }
+        }
+        LeftoverLocation::SharedDllRef {
+            hive,
+            view,
+            key_path,
+            value_name,
+            ..
+        } => {
+            if value_name.trim().is_empty() {
+                allowed = false;
+                reasons.push("SharedDLLs 值为空，禁止操作".to_owned());
+            } else {
+                evaluate_registry_safety(
+                    *hive,
+                    *view,
+                    key_path,
+                    Some(value_name.as_str()),
+                    item,
+                    ctx,
+                    &mut allowed,
+                    &mut reasons,
+                );
+            }
+        }
     }
 
     // 3) 数据性质判定（程序残留 vs 个人数据）
@@ -501,12 +573,26 @@ pub fn evaluate_item(item: &LeftoverItem, ctx: &SafetyContext) -> Verdict {
         reasons.push(pr);
     }
 
-    // 4) 证据置信度判定
-    let confidence = classify_confidence(item, ctx, valid_install_dir.as_ref());
+    // 4) 证据置信度判定（硬约束：内核/文件系统驱动服务 Type == 1 || 2 强制降级为 Low 且不可默认勾选）
+    let is_driver_service = matches!(
+        &item.location,
+        LeftoverLocation::Service {
+            service_type,
+            is_driver,
+            ..
+        } if *is_driver || *service_type == 1 || *service_type == 2
+    );
+    let confidence = if is_driver_service {
+        Confidence::Low
+    } else {
+        classify_confidence(item, ctx, valid_install_dir.as_ref())
+    };
 
-    // 5) 默认勾选仅限：安全允许 && 高置信度 && 非个人数据（纯程序残留）
-    let default_checked =
-        allowed && confidence == Confidence::High && nature == DataNature::ProgramResidue;
+    // 5) 默认勾选仅限：安全允许 && 非驱动服务 && 高置信度 && 非个人数据（纯程序残留）
+    let default_checked = allowed
+        && !is_driver_service
+        && confidence == Confidence::High
+        && nature == DataNature::ProgramResidue;
 
     if reasons.is_empty() {
         reasons.push(build_default_reason(allowed, confidence, nature, item));
@@ -787,28 +873,65 @@ fn is_protected_system_or_classes_key(
                 | "software\\registeredapplications"
                 | "software\\classes"
                 | "software\\microsoft"
+                | "software\\microsoft\\installer"
                 | "software\\microsoft\\windows"
                 | "software\\microsoft\\windows nt"
                 | "software\\microsoft\\windows nt\\currentversion"
+                | "software\\microsoft\\windows nt\\currentversion\\appcompatflags"
+                | "software\\microsoft\\windows nt\\currentversion\\appcompatflags\\compatibility assistant"
+                | "software\\microsoft\\windows nt\\currentversion\\appcompatflags\\compatibility assistant\\store"
+                | "software\\microsoft\\windows nt\\currentversion\\appcompatflags\\layers"
                 | "software\\microsoft\\windows\\currentversion"
                 | "software\\microsoft\\windows\\currentversion\\uninstall"
                 | "software\\microsoft\\windows\\currentversion\\run"
                 | "software\\microsoft\\windows\\currentversion\\runonce"
                 | "software\\microsoft\\windows\\currentversion\\app paths"
+                | "software\\microsoft\\windows\\currentversion\\shareddlls"
+                | "software\\microsoft\\windows\\currentversion\\installer"
+                | "software\\microsoft\\windows\\currentversion\\installer\\folders"
+                | "software\\microsoft\\windows\\currentversion\\installer\\userdata"
                 | "software\\microsoft\\windows\\currentversion\\explorer"
                 | "software\\microsoft\\windows\\currentversion\\explorer\\fileexts"
                 | "software\\microsoft\\windows\\currentversion\\explorer\\startupapproved"
                 | "software\\microsoft\\windows\\currentversion\\explorer\\startupapproved\\run"
+                | "software\\microsoft\\windows\\shellnoroam"
+                | "software\\microsoft\\windows\\shellnoroam\\muicache"
+                | "software\\classes\\local settings\\software\\microsoft\\windows\\shell\\muicache"
         ) {
             return true;
+        }
+
+        // 严禁删除 `Explorer\FileExts\.ext` 或其 `OpenWithProgids`/`OpenWithList` 容器键
+        if let Some(fe_rel) = candidate
+            .strip_prefix("software\\microsoft\\windows\\currentversion\\explorer\\fileexts\\")
+            && fe_rel.starts_with('.')
+        {
+            let parts_count = fe_rel.split('\\').count();
+            if parts_count == 1
+                || (parts_count == 2
+                    && (fe_rel.ends_with("\\openwithprogids")
+                        || fe_rel.ends_with("\\openwithlist")))
+            {
+                return true;
+            }
         }
 
         // `Classes` 根下通用外壳项本身（支持 `Software\Classes\...` 与直接 `Classes\...`）
         let classes_rel = candidate
             .strip_prefix("software\\classes\\")
             .or_else(|| candidate.strip_prefix("classes\\"));
-        if let Some(rel) = classes_rel
-            && matches!(
+        if let Some(rel) = classes_rel {
+            // 铁律：严禁删除任何 `.ext` 扩展名主键或其 `OpenWithProgids` / `OpenWithList` 容器键本身！
+            if rel.starts_with('.') {
+                let parts_count = rel.split('\\').count();
+                if parts_count == 1
+                    || (parts_count == 2
+                        && (rel.ends_with("\\openwithprogids") || rel.ends_with("\\openwithlist")))
+                {
+                    return true;
+                }
+            }
+            if matches!(
                 rel,
                 "*" | "*\\shell"
                     | "*\\shellex"
@@ -817,6 +940,8 @@ fn is_protected_system_or_classes_key(
                     | "directory\\shell"
                     | "directory\\background"
                     | "directory\\background\\shell"
+                    | "directory\\background\\shellex"
+                    | "directory\\background\\shellex\\contextmenuhandlers"
                     | "directory\\shellex"
                     | "directory\\shellex\\contextmenuhandlers"
                     | "folder"
@@ -840,6 +965,7 @@ fn is_protected_system_or_classes_key(
                     | "appid"
                     | "installer"
                     | "installer\\products"
+                    | "installer\\features"
                     | "installer\\folders"
                     | "installer\\upgradecodes"
                     | "applications"
@@ -847,16 +973,10 @@ fn is_protected_system_or_classes_key(
                     | "unknown"
                     | "lnkfile"
                     | "urlfile"
-                    | ".exe"
-                    | ".dll"
-                    | ".lnk"
-                    | ".txt"
-                    | ".bat"
-                    | ".cmd"
-                    | ".ps1"
-            )
-        {
-            return true;
+                    | "local settings\\software\\microsoft\\windows\\shell\\muicache"
+            ) {
+                return true;
+            }
         }
     }
 
@@ -904,7 +1024,15 @@ fn check_registry_sibling_subtree(
         .evidence
         .iter()
         .any(|e| matches!(e, Evidence::UninstallKeySelf));
-    if has_uninstall_self {
+    if has_uninstall_self
+        || matches!(
+            item.kind,
+            LeftoverKind::FileAssoc
+                | LeftoverKind::ContextMenu
+                | LeftoverKind::ComObject
+                | LeftoverKind::MsiResidue
+        )
+    {
         return;
     }
 
@@ -1337,7 +1465,18 @@ fn classify_confidence(
                 }
             }
             Evidence::ShortcutTargetsInstallDir { .. }
-            | Evidence::ValueReferencesInstallDir { .. } => {
+            | Evidence::ValueReferencesInstallDir { .. }
+            | Evidence::ServiceBinaryInInstallDir { .. }
+            | Evidence::ServiceDllInInstallDir { .. }
+            | Evidence::ScheduledTaskExecInInstallDir { .. }
+            | Evidence::FirewallRuleInInstallDir { .. }
+            | Evidence::EnvPathPointsToInstallDir { .. }
+            | Evidence::FileAssocTargetsInstallDir { .. }
+            | Evidence::ContextMenuTargetsInstallDir { .. }
+            | Evidence::ComServerInInstallDir { .. }
+            | Evidence::MsiProductResidue { .. }
+            | Evidence::MuiOrCompatReferencesInstallDir { .. }
+            | Evidence::SharedDllReference { .. } => {
                 if install_valid || !has_non_empty_install {
                     return Confidence::High;
                 }
@@ -1402,7 +1541,12 @@ fn is_exclusive_exe_match(item: &LeftoverItem, ctx: &SafetyContext) -> bool {
             }
             true
         }
-        LeftoverLocation::Registry { .. } => true,
+        LeftoverLocation::Registry { .. }
+        | LeftoverLocation::Service { .. }
+        | LeftoverLocation::ScheduledTask { .. }
+        | LeftoverLocation::FirewallRule { .. }
+        | LeftoverLocation::EnvPathSegment { .. }
+        | LeftoverLocation::SharedDllRef { .. } => true,
     }
 }
 
@@ -1438,6 +1582,16 @@ fn extract_candidate_leaf(location: &LeftoverLocation) -> Option<String> {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
         }
+        LeftoverLocation::Service { name, .. } => Some(name.trim().to_owned()),
+        LeftoverLocation::ScheduledTask { task_path, .. } => task_path
+            .trim()
+            .rsplit('\\')
+            .next()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        LeftoverLocation::FirewallRule { name, .. } => Some(name.trim().to_owned()),
+        LeftoverLocation::EnvPathSegment { segment, .. } => Some(segment.trim().to_owned()),
+        LeftoverLocation::SharedDllRef { value_name, .. } => Some(value_name.trim().to_owned()),
     }
 }
 
@@ -2761,5 +2915,146 @@ mod tests {
             "{:?}",
             verdict.reasons
         );
+    }
+
+    #[test]
+    fn kernel_and_filesystem_driver_services_are_forced_low_confidence_unchecked_with_bsod_warning()
+    {
+        let sandbox = TempSandbox::new("driver_svc");
+        let app_dir = sandbox.path.join("DriverTool");
+        fs::create_dir_all(&app_dir).unwrap();
+
+        let app = InstalledApp {
+            key_name: "DriverTool".into(),
+            scope: Some(Scope::MachineX64),
+            name: "DriverTool".into(),
+            install_location: app_dir.display().to_string(),
+            ..Default::default()
+        };
+        let ctx = SafetyContext::for_test(app, Vec::new(), KnownFoldersBlacklist::empty_for_test());
+
+        for svc_type in [1u32, 2u32] {
+            let drv_item = LeftoverItem {
+                id: format!("drv_{svc_type}"),
+                kind: LeftoverKind::Service,
+                location: LeftoverLocation::Service {
+                    name: format!("DemoDrv_{svc_type}"),
+                    display_name: "Demo Kernel Filter".into(),
+                    service_type: svc_type,
+                    is_driver: true,
+                    binary_path: app_dir.join("demo.sys").display().to_string(),
+                },
+                size_bytes: 0,
+                evidence: vec![Evidence::ServiceBinaryInInstallDir {
+                    service_name: format!("DemoDrv_{svc_type}"),
+                    binary_path: app_dir.join("demo.sys").display().to_string(),
+                    is_driver: true,
+                }],
+                confidence: Confidence::High,
+                data_nature: DataNature::ProgramResidue,
+            };
+
+            let verdict = evaluate_item(&drv_item, &ctx);
+            assert!(verdict.allowed, "驱动项应允许人工手动勾选评估");
+            assert_eq!(
+                verdict.confidence,
+                Confidence::Low,
+                "内核/文件系统驱动服务必须强制降级为 Low"
+            );
+            assert!(
+                !verdict.default_checked,
+                "内核/文件系统驱动服务必须强制取消默认勾选"
+            );
+            assert!(
+                verdict
+                    .reasons
+                    .iter()
+                    .any(|r| r.contains("蓝屏") || r.contains("BSOD")),
+                "驱动服务必须在 reasons 中附带蓝屏警告：{:?}",
+                verdict.reasons
+            );
+        }
+
+        // 普通应用 Win32 服务应保持高置信度并默认勾选
+        let win32_svc = LeftoverItem {
+            id: "svc_win32".into(),
+            kind: LeftoverKind::Service,
+            location: LeftoverLocation::Service {
+                name: "DemoAppHelper".into(),
+                display_name: "DemoApp Helper".into(),
+                service_type: 0x10,
+                is_driver: false,
+                binary_path: app_dir.join("helper.exe").display().to_string(),
+            },
+            size_bytes: 0,
+            evidence: vec![Evidence::ServiceBinaryInInstallDir {
+                service_name: "DemoAppHelper".into(),
+                binary_path: app_dir.join("helper.exe").display().to_string(),
+                is_driver: false,
+            }],
+            confidence: Default::default(),
+            data_nature: Default::default(),
+        };
+        let v_win32 = evaluate_item(&win32_svc, &ctx);
+        assert!(v_win32.allowed);
+        assert_eq!(v_win32.confidence, Confidence::High);
+        assert!(v_win32.default_checked);
+    }
+
+    #[test]
+    fn ext_whole_key_and_container_keys_are_blocked_but_scoped_values_allowed() {
+        let sandbox = TempSandbox::new("assoc_guard");
+        let app_dir = sandbox.path.join("AssocApp");
+        fs::create_dir_all(&app_dir).unwrap();
+        let app = InstalledApp {
+            key_name: "AssocApp".into(),
+            scope: Some(Scope::MachineX64),
+            name: "AssocApp".into(),
+            install_location: app_dir.display().to_string(),
+            ..Default::default()
+        };
+        let ctx = SafetyContext::for_test(app, Vec::new(), KnownFoldersBlacklist::empty_for_test());
+
+        // 严禁删除任何 `.ext` 整键（即 value_name = None），即使不是 .txt/.exe
+        let delete_ext_key = LeftoverItem {
+            id: "ext_whole".into(),
+            kind: LeftoverKind::FileAssoc,
+            location: LeftoverLocation::Registry {
+                hive: RegistryHive::Hklm,
+                view: RegistryView::Native64,
+                key_path: r"SOFTWARE\Classes\.customdemo".into(),
+                value_name: None,
+            },
+            size_bytes: 0,
+            evidence: vec![Evidence::FileAssocTargetsInstallDir {
+                prog_id: "AssocApp.doc".into(),
+                detail: ".customdemo".into(),
+            }],
+            confidence: Default::default(),
+            data_nature: Default::default(),
+        };
+        assert!(!evaluate_item(&delete_ext_key, &ctx).allowed);
+
+        // 允许删除 `.ext` 默认关联值（value_name = Some("")）或 OpenWithProgids 值
+        let delete_ext_val = LeftoverItem {
+            id: "ext_val".into(),
+            kind: LeftoverKind::FileAssoc,
+            location: LeftoverLocation::Registry {
+                hive: RegistryHive::Hklm,
+                view: RegistryView::Native64,
+                key_path: r"SOFTWARE\Classes\.customdemo\OpenWithProgids".into(),
+                value_name: Some("AssocApp.doc".into()),
+            },
+            size_bytes: 0,
+            evidence: vec![Evidence::FileAssocTargetsInstallDir {
+                prog_id: "AssocApp.doc".into(),
+                detail: r".customdemo\OpenWithProgids".into(),
+            }],
+            confidence: Default::default(),
+            data_nature: Default::default(),
+        };
+        let v_val = evaluate_item(&delete_ext_val, &ctx);
+        assert!(v_val.allowed, "{:?}", v_val.reasons);
+        assert_eq!(v_val.confidence, Confidence::High);
     }
 }

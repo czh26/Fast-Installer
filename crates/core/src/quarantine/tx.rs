@@ -243,8 +243,14 @@ impl QuarantinedItem {
             return false;
         }
         match &self.location {
-            LeftoverLocation::Path(_) => self.quarantine_path.as_ref().is_some_and(|p| p.exists()),
-            LeftoverLocation::Registry { .. } => self
+            LeftoverLocation::Path(_)
+            | LeftoverLocation::Service { .. }
+            | LeftoverLocation::ScheduledTask { .. }
+            | LeftoverLocation::FirewallRule { .. }
+            | LeftoverLocation::EnvPathSegment { .. } => {
+                self.quarantine_path.as_ref().is_some_and(|p| p.exists())
+            }
+            LeftoverLocation::Registry { .. } | LeftoverLocation::SharedDllRef { .. } => self
                 .reg_backup
                 .as_ref()
                 .is_some_and(|r| r.snapshot_file.is_file()),
