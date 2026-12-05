@@ -68,6 +68,34 @@ crates/
 
 > 如需复用项目工作区 `target` 目录，可显式指定 `$env:CARGO_TARGET_DIR = "c:\Users\25357\Desktop\uninstall\target"`。
 
+### 自动瘦身构建（推荐）
+
+由于本项目保留完整 `debug = 2` 调试符号且包含 Slint / `windows` 0.101 与多套集成测试，长期使用原生 `cargo` 命令会在 `target/debug` 中堆积大量历史哈希与冗余增量缓存。推荐使用包装脚本 `scripts/build.ps1`（底层直接调用原生 `cargo`，编译/测试成功后自动执行 `scripts/prune-target.ps1` 基于 Cargo 1.100 指纹依赖图执行 Mark-and-Sweep 清理，**保留完整 `.pdb` 调试符号与最新第三方依赖热缓存**）：
+
+```powershell
+# 开发编译与运行（完成后自动清理 target/debug 历史旧哈希与多余增量）
+.\scripts\build.ps1 dev
+.\scripts\build.ps1 dev -p uninstaller
+.\scripts\build.ps1 run
+
+# 静态检查与全工作区测试（测试通过后自动清理测试 .exe/.pdb 与测试增量缓存）
+.\scripts\build.ps1 clippy
+.\scripts\build.ps1 test
+# 密集调试某个测试时，可加 -KeepTests 保留最新 1 份测试二进制
+.\scripts\build.ps1 test -KeepTests -p uninstaller --test unlock_ui_test
+
+# 编译 Release 与 Win11 外壳扩展 DLL（可加 -DropReleaseIntermediate 仅保留最终 exe/dll）
+.\scripts\build.ps1 release
+.\scripts\build.ps1 release-shell
+.\scripts\build.ps1 release-all -DropReleaseIntermediate
+
+# 仅预览或立即清理整个 target/ 中所有 profile 的历史垃圾
+.\scripts\build.ps1 prune -DryRun
+.\scripts\build.ps1 prune
+```
+
+### 原生 Cargo 命令
+
 ```powershell
 # 1. 代码格式与静态检查
 cargo fmt --all -- --check
