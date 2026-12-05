@@ -1,4 +1,155 @@
-import { Button, HorizontalBox, Palette, VerticalBox } from "std-widgets.slint";
+import { Icons, Theme, VectorIcon } from "./theme.slint";
+
+/// 猎人模式专用操作按钮（与 SafeGuard Hub 卡片及详情抽屉视觉体系保持一致）。
+/// variant: 0 = 中性描边, 1 = 青绿次主色, 2 = 珊瑚红实心主按钮, 3 = 珊瑚红柔底警示, 4 = 琥珀实心清理
+component HunterActionButton inherits Rectangle {
+    in property <string> label;
+    in property <string> icon-path: "";
+    in property <int> variant: 0;
+    in property <bool> enabled-btn: true;
+    callback clicked();
+
+    height: 34px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 8px;
+    border-width: (root.variant == 2 || root.variant == 4) ? 0px : 1px;
+    border-color: !root.enabled-btn
+        ? Theme.border-subtle
+        : (root.variant == 1
+            ? Theme.teal-soft-border
+            : (root.variant == 3
+                ? Theme.rose-soft-border
+                : (touch.has-hover ? Theme.teal-soft-border : Theme.input-border)));
+    background: !root.enabled-btn
+        ? Theme.surface-subtle
+        : (root.variant == 2
+            ? (touch.pressed ? Theme.rose-hover : (touch.has-hover ? Theme.rose-hover : Theme.rose))
+            : (root.variant == 4
+                ? (touch.pressed ? #B45309 : (touch.has-hover ? #B45309 : Theme.amber))
+                : (root.variant == 1
+                    ? (touch.has-hover ? Theme.teal-badge-bg : Theme.teal-soft-bg)
+                    : (root.variant == 3
+                        ? (touch.has-hover ? Theme.rose-soft-border : Theme.rose-soft-bg)
+                        : (touch.has-hover ? Theme.surface-hover : Theme.surface)))));
+
+    touch := TouchArea {
+        enabled: root.enabled-btn;
+        mouse-cursor: root.enabled-btn ? pointer : default;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: (root.variant == 2 || root.variant == 4) ? 14px : 11px;
+        padding-right: (root.variant == 2 || root.variant == 4) ? 14px : 11px;
+        spacing: 6px;
+
+        if root.icon-path != "" : VectorIcon {
+            y: (parent.height - self.height) / 2;
+            icon-size: 13.5px;
+            path-data: root.icon-path;
+            stroke-color: !root.enabled-btn
+                ? Theme.text-faint
+                : ((root.variant == 2 || root.variant == 4)
+                    ? #FFFFFF
+                    : (root.variant == 1
+                        ? Theme.teal
+                        : (root.variant == 3 ? Theme.rose : Theme.text-secondary)));
+        }
+
+        Text {
+            text: root.label;
+            font-size: 12px;
+            font-weight: 600;
+            color: !root.enabled-btn
+                ? Theme.text-faint
+                : ((root.variant == 2 || root.variant == 4)
+                    ? #FFFFFF
+                    : (root.variant == 1
+                        ? Theme.teal-soft-text
+                        : (root.variant == 3 ? Theme.rose-soft-text : Theme.text-primary)));
+            vertical-alignment: center;
+        }
+    }
+}
+
+/// 详情键值对行（带可选底部细分隔线，信息清晰利落）。
+component HunterInfoRow inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <color> value-color: Theme.text-primary;
+    in property <int> value-weight: 500;
+    in property <length> value-size: 12px;
+    in property <bool> is-path: false;
+    in property <string> pill-text: "";
+    in property <bool> show-divider: true;
+
+    vertical-stretch: 0;
+    background: transparent;
+
+    VerticalLayout {
+        spacing: 0px;
+
+        HorizontalLayout {
+            padding-top: 8px;
+            padding-bottom: 8px;
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 12px;
+            alignment: stretch;
+
+            Text {
+                width: 72px;
+                horizontal-stretch: 0;
+                text: root.label;
+                font-size: 11.5px;
+                font-weight: 500;
+                color: Theme.text-muted;
+                vertical-alignment: top;
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                text: root.value;
+                font-size: root.value-size;
+                font-weight: root.value-weight;
+                color: root.value-color;
+                wrap: root.is-path ? char-wrap : word-wrap;
+                vertical-alignment: top;
+            }
+
+            if root.pill-text != "" : Rectangle {
+                horizontal-stretch: 0;
+                vertical-stretch: 0;
+                height: 20px;
+                border-radius: 5px;
+                border-width: 1px;
+                border-color: Theme.border;
+                background: Theme.surface;
+
+                HorizontalLayout {
+                    padding-left: 7px;
+                    padding-right: 7px;
+
+                    Text {
+                        text: root.pill-text;
+                        font-size: 10.5px;
+                        font-weight: 600;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        if root.show-divider : Rectangle {
+            height: 1px;
+            background: Theme.border-subtle;
+        }
+    }
+}
 
 // 猎人模式拾取结果弹窗（与 crates/app/src/hunter.rs 中 HunterDialogSnapshot 1:1 对齐）
 // result-kind 约定：
@@ -39,331 +190,472 @@ export component HunterDialog inherits Rectangle {
     callback force-kill-process-requested();
     callback close-requested();
 
-    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    private property <bool> has-details: !root.is-picking
+        && (root.matched-app-name != ""
+            || root.matched-source-label != ""
+            || root.pid > 0
+            || root.window-title != ""
+            || root.exe-path != ""
+            || root.target-dir != "");
+    private property <bool> show-standalone-pid: root.pid > 0 && root.matched-app-name == "";
+    private property <color> accent-bg: root.is-picking
+        ? Theme.blue-soft-bg
+        : (root.result-kind == 1
+            ? Theme.teal-soft-bg
+            : (root.result-kind == 4
+                ? Theme.rose-soft-bg
+                : (root.result-kind == 2 || root.result-kind == 3
+                    ? Theme.amber-soft-bg
+                    : Theme.blue-soft-bg)));
+    private property <color> accent-border: root.is-picking
+        ? Theme.blue-soft-border
+        : (root.result-kind == 1
+            ? Theme.teal-soft-border
+            : (root.result-kind == 4
+                ? Theme.rose-soft-border
+                : (root.result-kind == 2 || root.result-kind == 3
+                    ? Theme.amber-soft-border
+                    : Theme.blue-soft-border)));
+    private property <color> accent-fg: root.is-picking
+        ? Theme.blue
+        : (root.result-kind == 1
+            ? Theme.teal
+            : (root.result-kind == 4
+                ? Theme.rose
+                : (root.result-kind == 2 || root.result-kind == 3
+                    ? Theme.amber
+                    : Theme.blue)));
+    private property <color> badge-text-color: root.result-kind == 1
+        ? Theme.teal-soft-text
+        : (root.result-kind == 4
+            ? Theme.rose-soft-text
+            : (root.result-kind == 2 || root.result-kind == 3
+                ? Theme.amber-soft-text
+                : Theme.blue-soft-text));
 
     if root.dialog-open : Rectangle {
         width: 100%;
         height: 100%;
-        background: #00000070;
+        background: Theme.dark ? #02080FCC : #0F172A66;
 
-        // 拦截下层点击穿透
-        TouchArea { }
+        // 拦截下层点击穿透；空闲态轻点遮罩可关闭
+        TouchArea {
+            clicked => {
+                if (!root.is-picking && !root.is-ending-process) {
+                    root.close-requested();
+                }
+            }
+        }
 
+        // 弹窗主体卡片（高度严格跟随内容自然高度，绝不纵向拉伸按钮或徽章）
         Rectangle {
-            width: min(640px, root.width - 48px);
+            width: min(652px, root.width - 48px);
+            height: min(card-layout.preferred-height, root.height - 48px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            border-radius: 10px;
+            border-radius: 14px;
             border-width: 1px;
-            border-color: Palette.border;
-            background: root.dark ? #1B1D24 : #FFFFFF;
-            drop-shadow-blur: 24px;
-            drop-shadow-color: #00000040;
+            border-color: Theme.border;
+            background: Theme.surface;
+            drop-shadow-blur: 32px;
+            drop-shadow-offset-y: 10px;
+            drop-shadow-color: Theme.dark ? #00000080 : #0F172A38;
+            clip: true;
 
-            VerticalLayout {
-                padding: 18px;
-                spacing: 12px;
+            // 阻止点击卡片内部时穿透触发遮罩关闭
+            TouchArea { }
 
-                // 顶部标题与状态徽章
-                HorizontalLayout {
-                    spacing: 10px;
+            card-layout := VerticalLayout {
+                padding: 0px;
+                spacing: 0px;
 
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        spacing: 4px;
+                // 1. 头部：状态徽标 + 目标主标题 + 状态胶囊 + 图标关闭按钮
+                Rectangle {
+                    vertical-stretch: 0;
+                    background: Theme.surface;
 
-                        HorizontalLayout {
-                            spacing: 8px;
+                    HorizontalLayout {
+                        padding-left: 20px;
+                        padding-right: 16px;
+                        padding-top: 18px;
+                        padding-bottom: 16px;
+                        spacing: 12px;
 
-                            Text {
-                                text: root.title-text;
-                                font-size: 16px;
-                                font-weight: 700;
-                                color: Palette.foreground;
-                                vertical-alignment: center;
-                                overflow: elide;
+                        // 语义准星/保护图标箱
+                        Rectangle {
+                            width: 40px;
+                            height: 40px;
+                            horizontal-stretch: 0;
+                            vertical-stretch: 0;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: root.accent-border;
+                            background: root.accent-bg;
+
+                            VectorIcon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                icon-size: 19px;
+                                stroke-w: 1.6px;
+                                path-data: root.result-kind == 4 ? Icons.shield : Icons.hunter;
+                                stroke-color: root.accent-fg;
+                            }
+                        }
+
+                        // 标题、自适应宽度状态胶囊与副标题说明
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            vertical-stretch: 0;
+                            spacing: 5px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                vertical-stretch: 0;
+
+                                Text {
+                                    horizontal-stretch: 0;
+                                    text: root.title-text;
+                                    font-size: 16px;
+                                    font-weight: 700;
+                                    color: Theme.text-heading;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                if root.badge-text != "" : Rectangle {
+                                    horizontal-stretch: 0;
+                                    vertical-stretch: 0;
+                                    height: 22px;
+                                    border-radius: 11px;
+                                    border-width: 1px;
+                                    border-color: root.accent-border;
+                                    background: root.accent-bg;
+
+                                    HorizontalLayout {
+                                        padding-left: 9px;
+                                        padding-right: 9px;
+                                        spacing: 5px;
+
+                                        Rectangle {
+                                            y: (parent.height - self.height) / 2;
+                                            width: 6px;
+                                            height: 6px;
+                                            border-radius: 3px;
+                                            background: root.accent-fg;
+                                        }
+
+                                        Text {
+                                            text: root.badge-text;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            color: root.badge-text-color;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                }
                             }
 
-                            if root.badge-text != "" : Rectangle {
-                                height: 22px;
-                                border-radius: 11px;
-                                background: root.result-kind == 1
-                                    ? (root.dark ? #14532D : #DCFCE7)
-                                    : (root.result-kind == 4
-                                        ? (root.dark ? #7F1D1D : #FEE2E2)
-                                        : (root.dark ? #78350F : #FEF3C7));
+                            if root.status-message != "" : Text {
+                                text: root.status-message;
+                                font-size: 12.5px;
+                                color: root.result-kind == 4
+                                    ? Theme.rose-soft-text
+                                    : (root.result-kind == 3
+                                        ? Theme.amber-soft-text
+                                        : Theme.text-secondary);
+                                wrap: word-wrap;
+                            }
+                        }
 
-                                HorizontalLayout {
-                                    padding-left: 10px;
-                                    padding-right: 10px;
+                        // 精致右上角关闭图标按钮
+                        Rectangle {
+                            width: 30px;
+                            height: 30px;
+                            horizontal-stretch: 0;
+                            vertical-stretch: 0;
+                            border-radius: 8px;
+                            background: (!root.is-picking && !root.is-ending-process && close-touch.has-hover)
+                                ? Theme.surface-hover
+                                : transparent;
 
-                                    Text {
-                                        text: root.badge-text;
-                                        font-size: 11px;
-                                        font-weight: 700;
-                                        color: root.result-kind == 1
-                                            ? (root.dark ? #86EFAC : #15803D)
-                                            : (root.result-kind == 4
-                                                ? (root.dark ? #FCA5A5 : #B91C1C)
-                                                : (root.dark ? #FDE68A : #92400E));
-                                        vertical-alignment: center;
+                            close-touch := TouchArea {
+                                enabled: !root.is-picking && !root.is-ending-process;
+                                mouse-cursor: self.enabled ? pointer : default;
+                                clicked => {
+                                    root.close-requested();
+                                }
+                            }
+
+                            VectorIcon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                icon-size: 14px;
+                                stroke-w: 1.6px;
+                                path-data: Icons.close;
+                                stroke-color: (!root.is-picking && !root.is-ending-process)
+                                    ? (close-touch.has-hover ? Theme.text-heading : Theme.text-muted)
+                                    : Theme.text-faint;
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.border-subtle;
+                }
+
+                // 2. 主体内容区（拾取引导条 + 结构化目标信息检视卡 + 强杀/反馈提示）
+                VerticalLayout {
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    padding-top: 16px;
+                    padding-bottom: 16px;
+                    spacing: 12px;
+                    vertical-stretch: 0;
+
+                    // 2a. 拾取中引导条
+                    if root.is-picking : Rectangle {
+                        vertical-stretch: 0;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: Theme.blue-soft-border;
+                        background: Theme.blue-soft-bg;
+
+                        HorizontalLayout {
+                            padding: 13px;
+                            spacing: 10px;
+
+                            VectorIcon {
+                                y: 2px;
+                                icon-size: 16px;
+                                path-data: Icons.hunter;
+                                stroke-color: Theme.blue;
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "准星拾取进行中：请将十字准星移动到任意软件主窗口或弹窗上并点击或松开左键，按 Esc 或右键可随时取消。";
+                                font-size: 12.5px;
+                                color: Theme.blue-soft-text;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // 2b. 窗口与进程信息检视卡片
+                    if root.has-details : Rectangle {
+                        vertical-stretch: 0;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        background: Theme.surface-subtle;
+                        clip: true;
+
+                        VerticalLayout {
+                            padding: 0px;
+                            spacing: 0px;
+
+                            if root.matched-app-name != "" : HunterInfoRow {
+                                label: "关联软件";
+                                value: root.matched-app-name;
+                                value-color: Theme.text-heading;
+                                value-weight: 700;
+                                value-size: 13px;
+                                pill-text: root.pid > 0 ? ("PID " + root.pid) : "";
+                                show-divider: root.matched-source-label != ""
+                                    || root.window-title != ""
+                                    || root.exe-path != ""
+                                    || root.target-dir != "";
+                            }
+
+                            if root.matched-source-label != "" : HunterInfoRow {
+                                label: "匹配来源";
+                                value: root.matched-source-label;
+                                value-color: Theme.teal-soft-text;
+                                value-weight: 500;
+                                is-path: true;
+                                show-divider: root.show-standalone-pid
+                                    || root.window-title != ""
+                                    || root.exe-path != ""
+                                    || root.target-dir != "";
+                            }
+
+                            if root.show-standalone-pid : HunterInfoRow {
+                                label: "进程 PID";
+                                value: root.pid;
+                                value-color: Theme.text-primary;
+                                value-weight: 600;
+                                show-divider: root.window-title != ""
+                                    || root.exe-path != ""
+                                    || root.target-dir != "";
+                            }
+
+                            if root.window-title != "" : HunterInfoRow {
+                                label: "窗口标题";
+                                value: root.window-title;
+                                value-color: Theme.text-primary;
+                                show-divider: root.exe-path != "" || root.target-dir != "";
+                            }
+
+                            if root.exe-path != "" : HunterInfoRow {
+                                label: "可执行文件";
+                                value: root.exe-path;
+                                value-color: Theme.text-primary;
+                                value-size: 11.5px;
+                                is-path: true;
+                                show-divider: root.target-dir != "";
+                            }
+
+                            if root.target-dir != "" : HunterInfoRow {
+                                label: "所在目录";
+                                value: root.target-dir;
+                                value-color: Theme.text-secondary;
+                                value-size: 11.5px;
+                                is-path: true;
+                                show-divider: false;
+                            }
+                        }
+                    }
+
+                    // 2c. 结束进程二次强杀确认 / 执行反馈提示条
+                    if root.needs-force-kill-confirm || root.action-feedback != "" : Rectangle {
+                        vertical-stretch: 0;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: root.needs-force-kill-confirm
+                            ? Theme.rose-soft-border
+                            : Theme.border;
+                        background: root.needs-force-kill-confirm
+                            ? Theme.rose-soft-bg
+                            : Theme.surface-subtle;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                VectorIcon {
+                                    y: 2px;
+                                    icon-size: 15px;
+                                    path-data: root.needs-force-kill-confirm ? Icons.alert : Icons.shield;
+                                    stroke-color: root.needs-force-kill-confirm ? Theme.rose : Theme.teal;
+                                }
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.action-feedback;
+                                    font-size: 12px;
+                                    color: root.needs-force-kill-confirm
+                                        ? Theme.rose-soft-text
+                                        : Theme.text-secondary;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            if root.needs-force-kill-confirm && root.can-end-process : HorizontalLayout {
+                                alignment: end;
+                                spacing: 8px;
+
+                                HunterActionButton {
+                                    label: "确认强制终止进程";
+                                    icon-path: Icons.alert;
+                                    variant: 2;
+                                    enabled-btn: !root.is-ending-process;
+                                    clicked => {
+                                        root.force-kill-process-requested();
                                     }
                                 }
                             }
                         }
-
-                        if root.status-message != "" : Text {
-                            text: root.status-message;
-                            font-size: 12.5px;
-                            color: root.result-kind == 4
-                                ? (root.dark ? #FCA5A5 : #B91C1C)
-                                : (root.result-kind == 3
-                                    ? (root.dark ? #FDE68A : #92400E)
-                                    : (root.dark ? #D1D5DB : #374151));
-                            wrap: word-wrap;
-                        }
-                    }
-
-                    Button {
-                        text: "关闭";
-                        enabled: !root.is-picking && !root.is-ending-process;
-                        clicked => {
-                            root.close-requested();
-                        }
                     }
                 }
 
-                // 拾取中提示条
-                if root.is-picking : Rectangle {
-                    border-radius: 6px;
-                    border-width: 1px;
-                    border-color: root.dark ? #3B82F680 : #2563EB60;
-                    background: root.dark ? #1E3A8A40 : #EFF6FF;
+                Rectangle {
+                    height: 1px;
+                    background: Theme.border-subtle;
+                }
+
+                // 3. 底部动作栏（浅色底座衬托，主次操作层次分明）
+                Rectangle {
+                    vertical-stretch: 0;
+                    background: Theme.surface-subtle;
 
                     HorizontalLayout {
-                        padding: 12px;
-                        Text {
-                            text: "准星拾取模式进行中：请将十字准星移动到任意软件主窗口或弹窗上并点击/松开左键，按 Esc 或右键取消。";
-                            font-size: 12px;
-                            color: root.dark ? #BFDBFE : #1D4ED8;
-                            wrap: word-wrap;
-                        }
-                    }
-                }
-
-                // 窗口与进程详情卡片
-                if !root.is-picking && (root.pid > 0 || root.exe-path != "" || root.window-title != "") : Rectangle {
-                    border-radius: 8px;
-                    border-width: 1px;
-                    border-color: Palette.border;
-                    background: root.dark ? #232630 : #F9FAFB;
-
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 6px;
-
-                        if root.matched-app-name != "" : HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                width: 84px;
-                                text: "关联软件";
-                                font-size: 12px;
-                                font-weight: 600;
-                                color: root.dark ? #9CA3AF : #6B7280;
-                            }
-                            Text {
-                                horizontal-stretch: 1;
-                                text: root.matched-app-name;
-                                font-size: 12.5px;
-                                font-weight: 700;
-                                color: Palette.foreground;
-                                wrap: word-wrap;
-                            }
-                        }
-
-                        if root.matched-source-label != "" : HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                width: 84px;
-                                text: "匹配来源";
-                                font-size: 12px;
-                                font-weight: 600;
-                                color: root.dark ? #9CA3AF : #6B7280;
-                            }
-                            Text {
-                                horizontal-stretch: 1;
-                                text: root.matched-source-label;
-                                font-size: 12px;
-                                color: root.dark ? #93C5FD : #1D4ED8;
-                                wrap: word-wrap;
-                            }
-                        }
-
-                        if root.pid > 0 : HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                width: 84px;
-                                text: "进程 PID";
-                                font-size: 12px;
-                                font-weight: 600;
-                                color: root.dark ? #9CA3AF : #6B7280;
-                            }
-                            Text {
-                                horizontal-stretch: 1;
-                                text: root.pid;
-                                font-size: 12px;
-                                color: Palette.foreground;
-                            }
-                        }
-
-                        if root.window-title != "" : HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                width: 84px;
-                                text: "窗口标题";
-                                font-size: 12px;
-                                font-weight: 600;
-                                color: root.dark ? #9CA3AF : #6B7280;
-                            }
-                            Text {
-                                horizontal-stretch: 1;
-                                text: root.window-title;
-                                font-size: 12px;
-                                color: Palette.foreground;
-                                wrap: word-wrap;
-                            }
-                        }
-
-                        if root.exe-path != "" : HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                width: 84px;
-                                text: "可执行文件";
-                                font-size: 12px;
-                                font-weight: 600;
-                                color: root.dark ? #9CA3AF : #6B7280;
-                            }
-                            Text {
-                                horizontal-stretch: 1;
-                                text: root.exe-path;
-                                font-size: 11.5px;
-                                color: Palette.foreground;
-                                wrap: word-wrap;
-                            }
-                        }
-
-                        if root.target-dir != "" : HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                width: 84px;
-                                text: "所在目录";
-                                font-size: 12px;
-                                font-weight: 600;
-                                color: root.dark ? #9CA3AF : #6B7280;
-                            }
-                            Text {
-                                horizontal-stretch: 1;
-                                text: root.target-dir;
-                                font-size: 11.5px;
-                                color: root.dark ? #D1D5DB : #4B5563;
-                                wrap: word-wrap;
-                            }
-                        }
-                    }
-                }
-
-                // 结束进程二次强杀确认 / 执行反馈提示
-                if root.needs-force-kill-confirm || root.action-feedback != "" : Rectangle {
-                    border-radius: 6px;
-                    border-width: 1px;
-                    border-color: root.needs-force-kill-confirm
-                        ? (root.dark ? #EF4444 : #DC2626)
-                        : Palette.border;
-                    background: root.needs-force-kill-confirm
-                        ? (root.dark ? #450A0A : #FEF2F2)
-                        : (root.dark ? #1E293B : #F1F5F9);
-
-                    VerticalLayout {
-                        padding: 10px;
+                        padding-left: 20px;
+                        padding-right: 20px;
+                        padding-top: 12px;
+                        padding-bottom: 12px;
                         spacing: 8px;
 
-                        Text {
-                            text: root.action-feedback;
-                            font-size: 12px;
-                            color: root.needs-force-kill-confirm
-                                ? (root.dark ? #FCA5A5 : #991B1B)
-                                : Palette.foreground;
-                            wrap: word-wrap;
-                        }
-
-                        if root.needs-force-kill-confirm && root.can-end-process : HorizontalLayout {
-                            spacing: 8px;
-                            Button {
-                                text: "确认强制结束进程 (TerminateProcess)";
-                                enabled: !root.is-ending-process;
-                                clicked => {
-                                    root.force-kill-process-requested();
-                                }
+                        HunterActionButton {
+                            label: "重新拾取";
+                            icon-path: Icons.hunter;
+                            variant: 0;
+                            enabled-btn: !root.is-picking && !root.is-ending-process;
+                            clicked => {
+                                root.repick-requested();
                             }
                         }
-                    }
-                }
 
-                // 底部操作按钮区
-                HorizontalLayout {
-                    spacing: 8px;
-
-                    Button {
-                        text: "重新拾取窗口";
-                        enabled: !root.is-picking && !root.is-ending-process;
-                        clicked => {
-                            root.repick-requested();
+                        Rectangle {
+                            horizontal-stretch: 1;
                         }
-                    }
 
-                    Rectangle {
-                        horizontal-stretch: 1;
-                    }
-
-                    if root.can-open-dir : Button {
-                        text: "打开目录";
-                        enabled: !root.is-picking && !root.is-ending-process;
-                        clicked => {
-                            root.open-dir-requested();
+                        if root.can-open-dir : HunterActionButton {
+                            label: "打开目录";
+                            icon-path: Icons.folder;
+                            variant: 0;
+                            enabled-btn: !root.is-picking && !root.is-ending-process;
+                            clicked => {
+                                root.open-dir-requested();
+                            }
                         }
-                    }
 
-                    if root.can-end-process : Button {
-                        text: root.is-ending-process ? "正在结束…" : "结束进程";
-                        enabled: !root.is-picking && !root.is-ending-process;
-                        clicked => {
-                            root.end-process-requested();
+                        if root.can-end-process : HunterActionButton {
+                            label: root.is-ending-process ? "正在结束…" : "结束进程";
+                            icon-path: Icons.startup;
+                            variant: 3;
+                            enabled-btn: !root.is-picking && !root.is-ending-process;
+                            clicked => {
+                                root.end-process-requested();
+                            }
                         }
-                    }
 
-                    if root.can-locate-and-uninstall : Button {
-                        text: "定位详情";
-                        enabled: !root.is-picking && !root.is-ending-process;
-                        clicked => {
-                            root.locate-app-requested();
+                        if root.can-locate-and-uninstall : HunterActionButton {
+                            label: "定位详情";
+                            icon-path: Icons.panel;
+                            variant: 1;
+                            enabled-btn: !root.is-picking && !root.is-ending-process;
+                            clicked => {
+                                root.locate-app-requested();
+                            }
                         }
-                    }
 
-                    if root.can-locate-and-uninstall : Button {
-                        text: "卸载软件";
-                        primary: true;
-                        enabled: !root.is-picking && !root.is-ending-process;
-                        clicked => {
-                            root.uninstall-app-requested();
+                        if root.can-locate-and-uninstall : HunterActionButton {
+                            label: "卸载软件";
+                            icon-path: Icons.trash;
+                            variant: 2;
+                            enabled-btn: !root.is-picking && !root.is-ending-process;
+                            clicked => {
+                                root.uninstall-app-requested();
+                            }
                         }
-                    }
 
-                    if root.can-force-clean : Button {
-                        text: "强制清理此程序所在目录";
-                        primary: true;
-                        enabled: !root.is-picking && !root.is-ending-process;
-                        clicked => {
-                            root.force-clean-requested();
+                        if root.can-force-clean : HunterActionButton {
+                            label: "强制清理此目录";
+                            icon-path: Icons.force-clean;
+                            variant: 4;
+                            enabled-btn: !root.is-picking && !root.is-ending-process;
+                            clicked => {
+                                root.force-clean-requested();
+                            }
                         }
                     }
                 }

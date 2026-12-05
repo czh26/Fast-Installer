@@ -36,7 +36,8 @@ use windows::Win32::UI::Shell::{
     SetWindowSubclass,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumThreadWindows, GetWindowTextW, IsWindow, IsWindowVisible, WM_DROPFILES, WM_NCDESTROY,
+    EnumThreadWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowTextW, IsWindow,
+    IsWindowVisible, WM_DROPFILES, WM_NCDESTROY, WS_EX_TOOLWINDOW,
 };
 use windows::core::BOOL;
 
@@ -367,15 +368,28 @@ impl Drop for HdropGuard {
     }
 }
 
+/// 判断枚举到的 Win32 窗口类名是否属于事件循环/输入法/渲染驱动等非应用主窗口辅助类。
+fn is_ignored_helper_window_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Winit Thread Event Target"
+            | "ConsoleWindowClass"
+            | "IME"
+            | "MSCTFIME UI"
+            | "tooltips_class32"
+            | "NVOpenGLPbuffer"
+    )
+}
+
 /// 借助 `EnumThreadWindows` 枚举当前 UI 线程，寻找主窗口 `HWND`。
 ///
-/// 优先返回可见且拥有非空标题的顶层窗口；若窗口尚未设置标题，退而返回第一个可见窗口，
-/// 最后退而返回任意枚举到的窗口句柄。
+/// 会显式过滤 winit 事件目标窗口、IME、OpenGL 离屏占位窗口与控制台窗口等内部辅助类，
+/// 优先返回可见且拥有非空标题的顶层应用窗口，其次返回排除辅助类后的首个可见非工具窗口。
 pub fn find_main_window_on_current_thread() -> Option<HWND> {
     struct SearchState {
         titled_visible: Option<isize>,
         any_visible: Option<isize>,
-        any_window: Option<isize>,
+        titled_hidden: Option<isize>,
     }
 
     /// # Safety
@@ -387,22 +401,35 @@ pub fn find_main_window_on_current_thread() -> Option<HWND> {
         // SAFETY: `lparam` 由本函数栈上的 `&mut SearchState` 传入，在整个同步 `EnumThreadWindows` 调用期间有效。
         let state = unsafe { &mut *(lparam.0 as *mut SearchState) };
         let raw = hwnd.0 as isize;
-        if state.any_window.is_none() {
-            state.any_window = Some(raw);
+
+        let mut cls_buf = [0u16; 128];
+        // SAFETY: 传入有效 `hwnd` 与已分配的可写 UTF-16 缓冲区读取窗口类名。
+        let cls_len = unsafe { GetClassNameW(hwnd, &mut cls_buf) };
+        if cls_len > 0 {
+            let cls_name = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+            if is_ignored_helper_window_class(cls_name.trim()) {
+                return BOOL(1);
+            }
         }
+
+        let mut title_buf = [0u16; 128];
+        // SAFETY: 传入有效 `hwnd` 与已分配的可写 UTF-16 缓冲区。
+        let title_len = unsafe { GetWindowTextW(hwnd, &mut title_buf) };
+
         // SAFETY: `hwnd` 为 `EnumThreadWindows` 传入的当前线程有效窗口句柄。
         let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
         if visible {
-            if state.any_visible.is_none() {
-                state.any_visible = Some(raw);
-            }
-            let mut title_buf = [0u16; 128];
-            // SAFETY: 传入有效 `hwnd` 与已分配的可写 UTF-16 缓冲区。
-            let title_len = unsafe { GetWindowTextW(hwnd, &mut title_buf) };
             if title_len > 0 {
                 state.titled_visible = Some(raw);
                 return BOOL(0);
             }
+            // SAFETY: 读取扩展样式过滤无标题工具浮窗。
+            let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+            if (ex_style & WS_EX_TOOLWINDOW.0) == 0 && state.any_visible.is_none() {
+                state.any_visible = Some(raw);
+            }
+        } else if title_len > 0 && state.titled_hidden.is_none() {
+            state.titled_hidden = Some(raw);
         }
         BOOL(1)
     }
@@ -410,7 +437,7 @@ pub fn find_main_window_on_current_thread() -> Option<HWND> {
     let mut state = SearchState {
         titled_visible: None,
         any_visible: None,
-        any_window: None,
+        titled_hidden: None,
     };
     // SAFETY: `GetCurrentThreadId` 无前置条件；`EnumThreadWindows` 同步调用 `enum_proc`，
     // 传入的 `SearchState` 指针生命周期完全覆盖枚举执行过程。
@@ -422,7 +449,7 @@ pub fn find_main_window_on_current_thread() -> Option<HWND> {
     state
         .titled_visible
         .or(state.any_visible)
-        .or(state.any_window)
+        .or(state.titled_hidden)
         .map(|raw| HWND(raw as *mut c_void))
 }
 
@@ -486,6 +513,7 @@ where
 }
 
 /// 在当前线程寻找主窗口并自动挂载 `WM_DROPFILES` 拖放支持（供 `main.rs` 集成调用）。
+#[allow(dead_code)]
 pub fn install_drop_files_on_current_thread<F>(on_drop: F) -> Result<DropTargetRegistration, String>
 where
     F: FnMut(Vec<PathBuf>) + 'static,
@@ -617,5 +645,15 @@ mod tests {
         );
         assert_eq!(parse_locate_arg(["app.exe", "--locate", "  "]), None);
         assert_eq!(parse_locate_arg(["app.exe"]), None);
+    }
+
+    #[test]
+    fn helper_window_classes_are_filtered_out() {
+        assert!(is_ignored_helper_window_class("Winit Thread Event Target"));
+        assert!(is_ignored_helper_window_class("IME"));
+        assert!(is_ignored_helper_window_class("MSCTFIME UI"));
+        assert!(is_ignored_helper_window_class("NVOpenGLPbuffer"));
+        assert!(is_ignored_helper_window_class("ConsoleWindowClass"));
+        assert!(!is_ignored_helper_window_class("Window Class"));
     }
 }

@@ -1,4 +1,5 @@
-import { Button, Palette, ScrollView } from "std-widgets.slint";
+import { Palette, ScrollView } from "std-widgets.slint";
+import { Icons, Theme, VectorIcon } from "./theme.slint";
 
 export struct AppDetailUi {
     app-id: int,
@@ -21,6 +22,7 @@ export struct AppDetailUi {
     signature-status: string,
     signature-signer: string,
     signature-alert: bool,
+    is-traced: bool,
     last-used-date: string,
     registry-path: string,
     install-location: string,
@@ -43,22 +45,10 @@ component MiniCopyButton inherits Rectangle {
     in property <bool> enabled-copy: true;
     callback clicked();
 
-    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
-
-    width: 40px;
+    width: 24px;
     height: 22px;
-    border-radius: 4px;
-    border-width: 1px;
-    border-color: root.enabled-copy
-        ? (touch.has-hover ? Palette.accent-background : (root.dark ? #FFFFFF22 : #0000001C))
-        : (root.dark ? #FFFFFF0E : #0000000D);
-    background: root.enabled-copy
-        ? (touch.pressed
-            ? (root.dark ? #FFFFFF1F : #00000018)
-            : (touch.has-hover
-                ? (root.dark ? #FFFFFF12 : #0000000B)
-                : (root.dark ? #FFFFFF08 : #00000005)))
-        : transparent;
+    border-radius: 5px;
+    background: root.enabled-copy && touch.has-hover ? Theme.teal-soft-bg : transparent;
 
     touch := TouchArea {
         enabled: root.enabled-copy;
@@ -68,14 +58,138 @@ component MiniCopyButton inherits Rectangle {
         }
     }
 
+    Tooltip {
+        text: @markdown("复制到剪贴板");
+    }
+
+    VectorIcon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        icon-size: 13px;
+        path-data: Icons.copy;
+        stroke-color: !root.enabled-copy
+            ? Theme.text-faint
+            : (touch.has-hover ? Theme.teal : Theme.text-muted);
+    }
+}
+
+component InspectorTabButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 36px;
+    horizontal-stretch: 1;
+    background: transparent;
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
     Text {
-        text: "复制";
-        font-size: 11px;
-        color: root.enabled-copy
-            ? (touch.has-hover ? Palette.accent-background : (root.dark ? #D4D4D8 : #374151))
-            : (root.dark ? #52525B : #9CA3AF);
+        text: root.label;
+        font-size: 12px;
+        font-weight: root.active ? 700 : 500;
+        color: root.active
+            ? Theme.teal
+            : (touch.has-hover ? Theme.text-primary : Theme.text-muted);
         horizontal-alignment: center;
         vertical-alignment: center;
+    }
+
+    if root.active : Rectangle {
+        y: parent.height - 2px;
+        width: parent.width;
+        height: 2px;
+        border-radius: 1px;
+        background: Theme.teal;
+    }
+}
+
+component QuickTileButton inherits Rectangle {
+    in property <string> label;
+    in property <string> icon-path;
+    in property <bool> enabled-btn: true;
+    callback clicked();
+
+    height: 32px;
+    horizontal-stretch: 1;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: root.enabled-btn
+        ? (touch.has-hover ? Theme.teal-soft-border : Theme.border)
+        : Theme.border-subtle;
+    background: root.enabled-btn
+        ? (touch.has-hover ? Theme.teal-soft-bg : Theme.surface-subtle)
+        : Theme.surface-subtle;
+
+    touch := TouchArea {
+        enabled: root.enabled-btn;
+        mouse-cursor: root.enabled-btn ? pointer : default;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        alignment: center;
+        spacing: 5px;
+        padding-left: 8px;
+        padding-right: 8px;
+
+        VectorIcon {
+            y: (parent.height - self.height) / 2;
+            icon-size: 13px;
+            path-data: root.icon-path;
+            stroke-color: !root.enabled-btn
+                ? Theme.text-faint
+                : (touch.has-hover ? Theme.teal : Theme.text-muted);
+        }
+
+        Text {
+            text: root.label;
+            font-size: 11.5px;
+            font-weight: 500;
+            color: !root.enabled-btn
+                ? Theme.text-faint
+                : (touch.has-hover ? Theme.teal-soft-text : Theme.text-secondary);
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+component FactBox inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    background: Theme.surface-subtle;
+    horizontal-stretch: 1;
+
+    VerticalLayout {
+        padding: 9px;
+        spacing: 3px;
+
+        Text {
+            text: root.label;
+            font-size: 10.5px;
+            color: Theme.text-muted;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.value != "" ? root.value : "—";
+            font-size: 12.5px;
+            font-weight: 600;
+            color: root.value != "" ? Theme.text-heading : Theme.text-faint;
+            overflow: elide;
+        }
     }
 }
 
@@ -86,16 +200,15 @@ component DetailFieldRow inherits Rectangle {
     in property <bool> monospace: false;
     callback copy-clicked(string);
 
-    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
     private property <bool> has-value: root.value != "";
 
-    border-radius: 5px;
-    background: root.dark ? #FFFFFF06 : #00000004;
+    border-radius: 8px;
+    background: Theme.surface-subtle;
     border-width: 1px;
-    border-color: root.dark ? #FFFFFF0D : #0000000B;
+    border-color: Theme.border;
 
     VerticalLayout {
-        padding: 8px;
+        padding: 9px;
         spacing: 4px;
 
         HorizontalLayout {
@@ -104,9 +217,9 @@ component DetailFieldRow inherits Rectangle {
             Text {
                 horizontal-stretch: 1;
                 text: root.label;
-                font-size: 11px;
+                font-size: 10.5px;
                 font-weight: 600;
-                color: root.dark ? #9CA3AF : #6B7280;
+                color: Theme.text-muted;
                 vertical-alignment: center;
                 overflow: elide;
             }
@@ -120,18 +233,15 @@ component DetailFieldRow inherits Rectangle {
 
         Text {
             text: root.has-value ? root.value : "—";
-            font-size: root.monospace ? 11.5px : 12px;
-            color: root.has-value
-                ? Palette.foreground
-                : (root.dark ? #6B7280 : #9CA3AF);
+            font-size: root.monospace ? 11px : 12px;
+            color: root.has-value ? Theme.text-primary : Theme.text-faint;
             wrap: word-wrap;
         }
 
         if root.note != "" : Text {
             text: root.note;
             font-size: 10.5px;
-            font-italic: true;
-            color: root.dark ? #9CA3AF : #6B7280;
+            color: Theme.teal-soft-text;
             wrap: word-wrap;
         }
     }
@@ -140,6 +250,7 @@ component DetailFieldRow inherits Rectangle {
 export component DetailsDrawer inherits Rectangle {
     in property <AppDetailUi> detail;
     in property <bool> busy: false;
+    in-out property <int> active-tab: 0; // 0=概览与操作, 1=路径与注册表, 2=完整字段
 
     callback close-requested();
     callback copy-text(string);
@@ -151,457 +262,614 @@ export component DetailsDrawer inherits Rectangle {
     callback preview-leftovers-requested(int);
     callback remove-broken-requested(int);
 
-    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
-
-    border-radius: 6px;
+    border-radius: Theme.radius-lg;
     border-width: 1px;
-    border-color: root.dark ? #FFFFFF18 : #00000018;
-    background: root.dark ? #1E1F24 : #FAFAFC;
+    border-color: Theme.border;
+    background: Theme.surface;
     clip: true;
 
     VerticalLayout {
         padding: 0px;
         spacing: 0px;
 
-        // 抽屉标题栏
-        Rectangle {
-            height: 36px;
-            background: root.dark ? #24252B : #F4F5F7;
-
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 8px;
-                spacing: 8px;
-
-                Text {
-                    horizontal-stretch: 1;
-                    text: "软件详情";
-                    font-size: 12.5px;
-                    font-weight: 700;
-                    color: Palette.foreground;
-                    vertical-alignment: center;
-                }
-
-                Rectangle {
-                    width: 24px;
-                    height: 24px;
-                    y: (parent.height - self.height) / 2;
-                    border-radius: 4px;
-                    background: close-touch.has-hover
-                        ? (root.dark ? #FFFFFF18 : #00000010)
-                        : transparent;
-
-                    close-touch := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => {
-                            root.close-requested();
-                        }
-                    }
-
-                    Tooltip {
-                        text: @markdown("收起详情面板");
-                    }
-
-                    Text {
-                        text: "✕";
-                        font-size: 12px;
-                        color: root.dark ? #B8B8C2 : #555760;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
-            }
-
-            Rectangle {
-                y: parent.height - 1px;
-                width: parent.width;
-                height: 1px;
-                background: root.dark ? #FFFFFF1A : #0000001A;
-            }
-        }
-
+        // 空选择状态
         if !root.detail.has-selection : Rectangle {
             vertical-stretch: 1;
 
             VerticalLayout {
                 alignment: center;
-                padding: 20px;
-                spacing: 6px;
+                padding: 24px;
+                spacing: 10px;
+
+                Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    width: 48px;
+                    height: 48px;
+                    border-radius: 12px;
+                    background: Theme.teal-soft-bg;
+                    border-width: 1px;
+                    border-color: Theme.teal-soft-border;
+
+                    VectorIcon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        icon-size: 22px;
+                        path-data: Icons.shield;
+                        stroke-color: Theme.teal;
+                    }
+                }
 
                 Text {
-                    text: "未选择软件";
-                    font-size: 13.5px;
-                    font-weight: 600;
-                    color: root.dark ? #A1A1AA : #52525B;
+                    text: "选择一个软件查看安全详情";
+                    font-size: 14px;
+                    font-weight: 700;
+                    color: Theme.text-heading;
                     horizontal-alignment: center;
                 }
 
                 Text {
-                    text: "单击或双击左侧列表中的任意条目，即可查看完整注册表元数据、复制字段并一键定位目录或注册表。";
+                    text: "单击左侧列表中的任意条目，即可查看签名状态、安装器指纹、目录路径，并一键预览残留或安全卸载。";
                     font-size: 12px;
-                    color: root.dark ? #71717A : #6B7280;
+                    color: Theme.text-muted;
                     wrap: word-wrap;
                     horizontal-alignment: center;
                 }
             }
         }
 
-        if root.detail.has-selection : ScrollView {
+        // 已选软件：头部摘要 + 安全护航条 + 三标签分页检查器
+        if root.detail.has-selection : VerticalLayout {
             vertical-stretch: 1;
+            spacing: 0px;
 
-            VerticalLayout {
-                padding: 12px;
-                spacing: 10px;
-                alignment: start;
+            // 1. 头部摘要与安全护航条
+            Rectangle {
+                background: Theme.surface;
 
-                // 头部摘要卡片（图标 + 名称 + 分类/失效标记）
-                Rectangle {
-                    border-radius: 6px;
-                    border-width: 1px;
-                    border-color: root.detail.is-broken
-                        ? #EF444466
-                        : (root.dark ? #FFFFFF16 : #00000012);
-                    background: root.detail.is-broken
-                        ? (root.dark ? #EF444416 : #FEF2F2)
-                        : (root.dark ? #26272E : #FFFFFF);
+                VerticalLayout {
+                    padding: 15px;
+                    spacing: 11px;
 
-                    VerticalLayout {
-                        padding: 10px;
-                        spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 11px;
 
-                        HorizontalLayout {
-                            spacing: 10px;
+                        Rectangle {
+                            width: 42px;
+                            height: 42px;
+                            border-radius: 9px;
+                            background: root.detail.has-icon
+                                ? transparent
+                                : (root.detail.is-broken ? Theme.rose-soft-bg : Theme.surface-subtle);
+                            border-width: root.detail.has-icon ? 0px : 1px;
+                            border-color: root.detail.is-broken ? Theme.rose-soft-border : Theme.border;
 
-                            Rectangle {
-                                width: 32px;
-                                height: 32px;
-                                border-radius: 6px;
-                                background: root.detail.has-icon
-                                    ? transparent
-                                    : (root.dark ? #32343D : #E8EAF0);
-                                border-width: root.detail.has-icon ? 0px : 1px;
-                                border-color: root.dark ? #FFFFFF1A : #00000014;
+                            if root.detail.has-icon : Image {
+                                width: 42px;
+                                height: 42px;
+                                source: root.detail.icon;
+                                image-fit: contain;
+                            }
 
-                                if root.detail.has-icon : Image {
-                                    width: 32px;
-                                    height: 32px;
-                                    source: root.detail.icon;
-                                    image-fit: contain;
+                            if !root.detail.has-icon : VectorIcon {
+                                x: 11px;
+                                y: 11px;
+                                icon-size: 20px;
+                                path-data: root.detail.is-broken ? Icons.alert : Icons.apps;
+                                stroke-color: root.detail.is-broken ? Theme.rose : Theme.text-muted;
+                            }
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 2px;
+
+                            HorizontalLayout {
+                                spacing: 4px;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.detail.name;
+                                    font-size: 14.5px;
+                                    font-weight: 700;
+                                    color: Theme.text-heading;
+                                    overflow: elide;
                                 }
 
-                                if !root.detail.has-icon : Rectangle {
-                                    x: 8px;
-                                    y: 8px;
-                                    width: 16px;
-                                    height: 16px;
-                                    border-radius: 3px;
-                                    border-width: 1.5px;
-                                    border-color: root.dark ? #9CA3AF : #6B7280;
+                                Rectangle {
+                                    width: 24px;
+                                    height: 24px;
+                                    border-radius: 6px;
+                                    background: close-touch.has-hover ? Theme.surface-hover : transparent;
+
+                                    close-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.close-requested();
+                                        }
+                                    }
+
+                                    Tooltip {
+                                        text: @markdown("收起详情面板");
+                                    }
+
+                                    VectorIcon {
+                                        x: 5px;
+                                        y: 5px;
+                                        icon-size: 14px;
+                                        path-data: Icons.close;
+                                        stroke-color: Theme.text-muted;
+                                    }
                                 }
                             }
 
-                            VerticalLayout {
+                            Text {
+                                text: (root.detail.publisher != "" ? root.detail.publisher : "未知发布者")
+                                    + (root.detail.version != "" ? (" · v" + root.detail.version) : "");
+                                font-size: 11.5px;
+                                color: Theme.text-muted;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    // 安全护航横幅（按失效 / 无签名 / 已验签动态配色）
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: root.detail.is-broken
+                            ? Theme.rose-soft-border
+                            : (root.detail.signature-alert ? Theme.amber-soft-border : Theme.teal-soft-border);
+                        background: root.detail.is-broken
+                            ? Theme.rose-soft-bg
+                            : (root.detail.signature-alert ? Theme.amber-soft-bg : Theme.teal-soft-bg);
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            padding-top: 8px;
+                            padding-bottom: 8px;
+                            spacing: 8px;
+
+                            VectorIcon {
+                                y: (parent.height - self.height) / 2;
+                                icon-size: 15px;
+                                path-data: (root.detail.is-broken || root.detail.signature-alert) ? Icons.alert : Icons.shield;
+                                stroke-color: root.detail.is-broken
+                                    ? Theme.rose
+                                    : (root.detail.signature-alert ? Theme.amber : Theme.teal);
+                            }
+
+                            Text {
                                 horizontal-stretch: 1;
-                                spacing: 2px;
+                                text: root.detail.is-broken
+                                    ? "主卸载程序已失效 · 可安全清理残留或删键"
+                                    : (root.detail.signature-alert
+                                        ? ("数字签名异常（" + root.detail.signature-status + "）· 建议复核")
+                                        : ("WinTrust " + (root.detail.signature-status != "" ? root.detail.signature-status : "校验中") + " · Trie 独占路径保护"));
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: root.detail.is-broken
+                                    ? Theme.rose-soft-text
+                                    : (root.detail.signature-alert ? Theme.amber-soft-text : Theme.teal-soft-text);
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
 
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    Text {
-                                        horizontal-stretch: 1;
-                                        text: root.detail.name;
-                                        font-size: 13.5px;
-                                        font-weight: 700;
-                                        color: Palette.foreground;
-                                        wrap: word-wrap;
-                                    }
+            // 2. 三标签分页栏
+            Rectangle {
+                height: 36px;
+                background: Theme.surface;
 
-                                    MiniCopyButton {
-                                        enabled-copy: root.detail.name != "";
-                                        clicked => {
-                                            root.copy-text(root.detail.name);
-                                        }
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 4px;
+
+                    InspectorTabButton {
+                        label: "概览与操作";
+                        active: root.active-tab == 0;
+                        clicked => { root.active-tab = 0; }
+                    }
+
+                    InspectorTabButton {
+                        label: "路径与注册表";
+                        active: root.active-tab == 1;
+                        clicked => { root.active-tab = 1; }
+                    }
+
+                    InspectorTabButton {
+                        label: "完整字段";
+                        active: root.active-tab == 2;
+                        clicked => { root.active-tab = 2; }
+                    }
+                }
+
+                Rectangle {
+                    y: parent.height - 1px;
+                    width: parent.width;
+                    height: 1px;
+                    background: Theme.border-subtle;
+                }
+            }
+
+            // 3. 分页内容区
+            ScrollView {
+                vertical-stretch: 1;
+
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 11px;
+                    alignment: start;
+
+                    // ---- Tab 0: 概览与操作 ----
+                    if root.active-tab == 0 : VerticalLayout {
+                        spacing: 11px;
+
+                        // 主操作按钮组（珊瑚红主卸载 + 护航青绿残留预览）
+                        VerticalLayout {
+                            spacing: 7px;
+
+                            Rectangle {
+                                height: 38px;
+                                border-radius: 8px;
+                                background: (!root.busy && root.detail.can-uninstall)
+                                    ? (del-touch.has-hover ? Theme.rose-hover : Theme.rose)
+                                    : Theme.border;
+
+                                del-touch := TouchArea {
+                                    enabled: !root.busy && root.detail.can-uninstall;
+                                    mouse-cursor: self.enabled ? pointer : default;
+                                    clicked => {
+                                        root.uninstall-requested(root.detail.app-id);
                                     }
                                 }
 
+                                HorizontalLayout {
+                                    alignment: center;
+                                    spacing: 7px;
+
+                                    VectorIcon {
+                                        y: (parent.height - self.height) / 2;
+                                        icon-size: 15px;
+                                        path-data: Icons.trash;
+                                        stroke-color: (!root.busy && root.detail.can-uninstall) ? #FFFFFF : Theme.text-faint;
+                                    }
+
+                                    Text {
+                                        text: root.detail.is-broken ? "强制扫描并清理残留" : "安全卸载并深度扫残留";
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        color: (!root.busy && root.detail.can-uninstall) ? #FFFFFF : Theme.text-faint;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 34px;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: (!root.busy && root.detail.has-selection) ? Theme.teal-soft-border : Theme.border;
+                                background: (!root.busy && root.detail.has-selection)
+                                    ? (scan-touch.has-hover ? Theme.teal-badge-bg : Theme.teal-soft-bg)
+                                    : Theme.surface-subtle;
+
+                                scan-touch := TouchArea {
+                                    enabled: !root.busy && root.detail.has-selection;
+                                    mouse-cursor: self.enabled ? pointer : default;
+                                    clicked => {
+                                        root.preview-leftovers-requested(root.detail.app-id);
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    alignment: center;
+                                    spacing: 6px;
+
+                                    VectorIcon {
+                                        y: (parent.height - self.height) / 2;
+                                        icon-size: 14px;
+                                        path-data: Icons.scan;
+                                        stroke-color: Theme.teal;
+                                    }
+
+                                    Text {
+                                        text: "先预览残留与个人数据保护";
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: Theme.teal-soft-text;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+
+                            if root.detail.is-broken || root.detail.broken-eligible : Rectangle {
+                                height: 32px;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: root.detail.broken-eligible ? Theme.rose-soft-border : Theme.border;
+                                background: root.detail.broken-eligible
+                                    ? (brk-touch.has-hover ? Theme.rose-soft-bg : Theme.surface)
+                                    : Theme.surface-subtle;
+
+                                brk-touch := TouchArea {
+                                    enabled: !root.busy && root.detail.broken-eligible;
+                                    mouse-cursor: self.enabled ? pointer : default;
+                                    clicked => {
+                                        root.remove-broken-requested(root.detail.app-id);
+                                    }
+                                }
+
+                                if !root.detail.broken-eligible && root.detail.broken-ineligible-reason != "" : Tooltip {
+                                    text: @markdown("\{root.detail.broken-ineligible-reason}");
+                                }
+
                                 Text {
-                                    text: root.detail.category-text
-                                        + (root.detail.source-text != "" ? (" · " + root.detail.source-text) : "")
-                                        + (root.detail.scope-text != "" ? (" · " + root.detail.scope-text) : "");
+                                    text: "仅删除此失效注册表条目";
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    color: root.detail.broken-eligible ? Theme.rose-soft-text : Theme.text-faint;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        // 2x2 快捷跳转格
+                        VerticalLayout {
+                            spacing: 6px;
+
+                            HorizontalLayout {
+                                spacing: 7px;
+
+                                QuickTileButton {
+                                    label: "打开安装目录";
+                                    icon-path: Icons.folder;
+                                    enabled-btn: !root.busy && root.detail.install-location-exists;
+                                    clicked => { root.open-install-dir(root.detail.app-id); }
+                                }
+
+                                QuickTileButton {
+                                    label: "定位注册表";
+                                    icon-path: Icons.regedit;
+                                    enabled-btn: !root.busy && root.detail.registry-path != "";
+                                    clicked => { root.open-regedit(root.detail.app-id); }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 7px;
+
+                                QuickTileButton {
+                                    label: "访问官网";
+                                    icon-path: Icons.globe;
+                                    enabled-btn: root.detail.can-open-homepage;
+                                    clicked => { root.open-homepage(root.detail.app-id); }
+                                }
+
+                                QuickTileButton {
+                                    label: "在线甄别";
+                                    icon-path: Icons.search;
+                                    enabled-btn: root.detail.name != "";
+                                    clicked => { root.search-online(root.detail.app-id); }
+                                }
+                            }
+                        }
+
+                        // 2x2 核心属性摘要格
+                        VerticalLayout {
+                            spacing: 7px;
+
+                            HorizontalLayout {
+                                spacing: 7px;
+
+                                FactBox {
+                                    label: "占用体积";
+                                    value: root.detail.size-text;
+                                }
+
+                                FactBox {
+                                    label: "安装器指纹";
+                                    value: root.detail.installer-kind-text;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 7px;
+
+                                FactBox {
+                                    label: root.detail.date-inferred ? "安装日期（推断）" : "安装日期";
+                                    value: root.detail.install-date;
+                                }
+
+                                FactBox {
+                                    label: "最近使用";
+                                    value: root.detail.last-used-date;
+                                }
+                            }
+                        }
+
+                        // 安装目录预览块
+                        DetailFieldRow {
+                            label: "安装目录 (InstallLocation)";
+                            value: root.detail.install-location;
+                            note: root.detail.install-location != "" && !root.detail.install-location-exists
+                                ? "磁盘上未检测到该目录"
+                                : "";
+                            monospace: true;
+                            copy-clicked(t) => { root.copy-text(t); }
+                        }
+
+                        // 底部 USN 追踪或隔离区保障提示卡
+                        Rectangle {
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: root.detail.is-traced ? Theme.blue-soft-border : Theme.border-subtle;
+                            background: root.detail.is-traced ? Theme.blue-soft-bg : Theme.surface-subtle;
+
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 3px;
+
+                                Text {
+                                    text: root.detail.is-traced
+                                        ? "USN 安装追踪档案已关联"
+                                        : "事务隔离区原子保护已就绪";
+                                    font-size: 11.5px;
+                                    font-weight: 700;
+                                    color: root.detail.is-traced ? Theme.blue-soft-text : Theme.text-heading;
+                                }
+
+                                Text {
+                                    text: root.detail.is-traced
+                                        ? "卸载时将优先回溯追踪记录中的全部新增文件与注册表项，确保彻底无残留。"
+                                        : "清理残留默认移入自管事务隔离区（含注册表双备份），随时可在撤销中心逐项还原。";
                                     font-size: 11px;
-                                    color: root.detail.is-broken
-                                        ? (root.dark ? #FCA5A5 : #B91C1C)
-                                        : (root.detail.signature-alert
-                                            ? (root.dark ? #FBBF24 : #B45309)
-                                            : (root.dark ? #9CA3AF : #6B7280));
+                                    color: root.detail.is-traced ? Theme.blue-soft-text : Theme.text-muted;
                                     wrap: word-wrap;
                                 }
                             }
                         }
-
-                        if root.detail.is-broken : Text {
-                            text: "⚠ 检测到主卸载程序已失效（BROKEN_UNINSTALLER）";
-                            font-size: 11px;
-                            font-weight: 600;
-                            color: root.dark ? #FCA5A5 : #B91C1C;
-                            wrap: word-wrap;
-                        }
-                    }
-                }
-
-                // 快捷动作按钮组
-                VerticalLayout {
-                    spacing: 6px;
-
-                    Text {
-                        text: "快捷操作";
-                        font-size: 11.5px;
-                        font-weight: 700;
-                        color: root.dark ? #D4D4D8 : #374151;
                     }
 
-                    HorizontalLayout {
-                        spacing: 6px;
+                    // ---- Tab 1: 路径与注册表 ----
+                    if root.active-tab == 1 : VerticalLayout {
+                        spacing: 8px;
 
-                        Button {
-                            horizontal-stretch: 1;
-                            text: "打开安装目录";
-                            enabled: !root.busy && root.detail.install-location-exists;
-                            clicked => {
-                                root.open-install-dir(root.detail.app-id);
-                            }
+                        DetailFieldRow {
+                            label: "安装目录 (InstallLocation)";
+                            value: root.detail.install-location;
+                            note: root.detail.install-location != "" && !root.detail.install-location-exists
+                                ? "磁盘上未检测到该目录"
+                                : "";
+                            monospace: true;
+                            copy-clicked(t) => { root.copy-text(t); }
                         }
 
-                        Button {
-                            horizontal-stretch: 1;
-                            text: "在注册表中定位";
-                            enabled: !root.busy && root.detail.registry-path != "";
-                            clicked => {
-                                root.open-regedit(root.detail.app-id);
-                            }
-                        }
-                    }
-
-                    HorizontalLayout {
-                        spacing: 6px;
-
-                        Button {
-                            horizontal-stretch: 1;
-                            text: "打开官网";
-                            enabled: root.detail.can-open-homepage;
-                            clicked => {
-                                root.open-homepage(root.detail.app-id);
-                            }
+                        DetailFieldRow {
+                            label: "完整注册表路径 (RegistryPath)";
+                            value: root.detail.registry-path;
+                            monospace: true;
+                            copy-clicked(t) => { root.copy-text(t); }
                         }
 
-                        Button {
-                            horizontal-stretch: 1;
-                            text: "在线搜索";
-                            enabled: root.detail.name != "";
-                            clicked => {
-                                root.search-online(root.detail.app-id);
-                            }
+                        DetailFieldRow {
+                            label: "注册表键名 (KeyName)";
+                            value: root.detail.key-name;
+                            monospace: true;
+                            copy-clicked(t) => { root.copy-text(t); }
+                        }
+
+                        DetailFieldRow {
+                            label: "卸载命令 (UninstallString)";
+                            value: root.detail.uninstall-string;
+                            monospace: true;
+                            copy-clicked(t) => { root.copy-text(t); }
+                        }
+
+                        DetailFieldRow {
+                            label: "静默卸载命令 (QuietUninstallString)";
+                            value: root.detail.quiet-uninstall-string;
+                            monospace: true;
+                            copy-clicked(t) => { root.copy-text(t); }
+                        }
+
+                        DetailFieldRow {
+                            label: "修改/修复命令 (ModifyPath)";
+                            value: root.detail.modify-path;
+                            monospace: true;
+                            copy-clicked(t) => { root.copy-text(t); }
+                        }
+
+                        DetailFieldRow {
+                            label: "安装源 (InstallSource)";
+                            value: root.detail.install-source;
+                            monospace: true;
+                            copy-clicked(t) => { root.copy-text(t); }
                         }
                     }
 
-                    HorizontalLayout {
-                        spacing: 6px;
+                    // ---- Tab 2: 完整字段 ----
+                    if root.active-tab == 2 : VerticalLayout {
+                        spacing: 8px;
 
-                        Button {
-                            horizontal-stretch: 1;
-                            text: "卸载";
-                            primary: true;
-                            enabled: !root.busy && root.detail.can-uninstall;
-                            clicked => {
-                                root.uninstall-requested(root.detail.app-id);
-                            }
+                        DetailFieldRow {
+                            label: "发布者 (Publisher)";
+                            value: root.detail.publisher;
+                            copy-clicked(t) => { root.copy-text(t); }
                         }
 
-                        Button {
-                            horizontal-stretch: 1;
-                            text: "扫描残留（预览）";
-                            enabled: !root.busy && root.detail.has-selection;
-                            clicked => {
-                                root.preview-leftovers-requested(root.detail.app-id);
-                            }
-                        }
-                    }
-
-                    // 失效条目清理按钮：仅符合安全条件时可点击；否则禁用并展示 Tooltip 原因
-                    Rectangle {
-                        height: 32px;
-
-                        Button {
-                            width: 100%;
-                            height: 100%;
-                            text: "删除此失效条目";
-                            enabled: !root.busy && root.detail.broken-eligible;
-                            clicked => {
-                                root.remove-broken-requested(root.detail.app-id);
-                            }
+                        DetailFieldRow {
+                            label: "版本 (DisplayVersion)";
+                            value: root.detail.version;
+                            copy-clicked(t) => { root.copy-text(t); }
                         }
 
-                        if !root.detail.broken-eligible && root.detail.broken-ineligible-reason != "" : Tooltip {
-                            text: @markdown("\{root.detail.broken-ineligible-reason}");
+                        DetailFieldRow {
+                            label: "来源与归并 (Source)";
+                            value: root.detail.source-text;
+                            copy-clicked(t) => { root.copy-text(t); }
                         }
-                    }
 
-                    if !root.detail.broken-eligible && root.detail.broken-ineligible-reason != "" : Text {
-                        text: "不可直接删键：" + root.detail.broken-ineligible-reason;
-                        font-size: 10.5px;
-                        color: root.dark ? #9CA3AF : #6B7280;
-                        wrap: word-wrap;
-                    }
-                }
+                        DetailFieldRow {
+                            label: "作用域与架构 (Scope)";
+                            value: root.detail.scope-text;
+                            copy-clicked(t) => { root.copy-text(t); }
+                        }
 
-                // 元数据字段明细
-                VerticalLayout {
-                    spacing: 6px;
+                        DetailFieldRow {
+                            label: "包 ID (PackageId)";
+                            value: root.detail.package-id;
+                            monospace: true;
+                            copy-clicked(t) => { root.copy-text(t); }
+                        }
 
-                    Text {
-                        text: "完整字段信息";
-                        font-size: 11.5px;
-                        font-weight: 700;
-                        color: root.dark ? #D4D4D8 : #374151;
-                    }
+                        DetailFieldRow {
+                            label: "安装器指纹详情 (Installer)";
+                            value: root.detail.installer-kind-text;
+                            note: root.detail.installer-kind-note;
+                            copy-clicked(t) => { root.copy-text(t); }
+                        }
 
-                    DetailFieldRow {
-                        label: "发布者 (Publisher)";
-                        value: root.detail.publisher;
-                        copy-clicked(t) => { root.copy-text(t); }
-                    }
+                        DetailFieldRow {
+                            label: "数字签名 (WinTrust)";
+                            value: root.detail.signature-status;
+                            note: root.detail.signature-signer != ""
+                                ? ("签署者：" + root.detail.signature-signer)
+                                : (root.detail.signature-alert ? "未通过本地数字签名校验或未签名" : "");
+                            copy-clicked(t) => { root.copy-text(t); }
+                        }
 
-                    DetailFieldRow {
-                        label: "版本 (DisplayVersion)";
-                        value: root.detail.version;
-                        copy-clicked(t) => { root.copy-text(t); }
-                    }
+                        DetailFieldRow {
+                            label: "关于链接 (URLInfoAbout)";
+                            value: root.detail.url-info-about;
+                            monospace: true;
+                            copy-clicked(t) => { root.copy-text(t); }
+                        }
 
-                    DetailFieldRow {
-                        label: "估算体积 (EstimatedSize)";
-                        value: root.detail.size-text;
-                        copy-clicked(t) => { root.copy-text(t); }
-                    }
+                        DetailFieldRow {
+                            label: "帮助链接 (HelpLink)";
+                            value: root.detail.help-link;
+                            monospace: true;
+                            copy-clicked(t) => { root.copy-text(t); }
+                        }
 
-                    DetailFieldRow {
-                        label: "安装日期 (InstallDate)";
-                        value: root.detail.install-date;
-                        note: root.detail.install-date != ""
-                            ? (root.detail.date-inferred ? "日期来源：由注册表键最后写入时间推断" : "日期来源：注册表 InstallDate 精确记录")
-                            : "";
-                        copy-clicked(t) => { root.copy-text(t); }
-                    }
+                        DetailFieldRow {
+                            label: "备注 (Comments)";
+                            value: root.detail.comments;
+                            copy-clicked(t) => { root.copy-text(t); }
+                        }
 
-                    DetailFieldRow {
-                        label: "来源与徽章 (Source)";
-                        value: root.detail.source-text;
-                        copy-clicked(t) => { root.copy-text(t); }
-                    }
-
-                    DetailFieldRow {
-                        label: "安装器指纹 (Installer)";
-                        value: root.detail.installer-kind-text;
-                        note: root.detail.installer-kind-note;
-                        copy-clicked(t) => { root.copy-text(t); }
-                    }
-
-                    DetailFieldRow {
-                        label: "包 ID (PackageId)";
-                        value: root.detail.package-id;
-                        monospace: true;
-                        copy-clicked(t) => { root.copy-text(t); }
-                    }
-
-                    DetailFieldRow {
-                        label: "数字签名 (WinTrust)";
-                        value: root.detail.signature-status;
-                        note: root.detail.signature-signer != ""
-                            ? ("签署者：" + root.detail.signature-signer)
-                            : (root.detail.signature-alert ? "未通过本地数字签名校验或未签名" : "");
-                        copy-clicked(t) => { root.copy-text(t); }
-                    }
-
-                    DetailFieldRow {
-                        label: "最近使用 (LastUsed)";
-                        value: root.detail.last-used-date;
-                        copy-clicked(t) => { root.copy-text(t); }
-                    }
-
-                    DetailFieldRow {
-                        label: "作用域与架构 (Scope)";
-                        value: root.detail.scope-text;
-                        copy-clicked(t) => { root.copy-text(t); }
-                    }
-
-                    DetailFieldRow {
-                        label: "注册表键名 (KeyName)";
-                        value: root.detail.key-name;
-                        monospace: true;
-                        copy-clicked(t) => { root.copy-text(t); }
-                    }
-
-                    DetailFieldRow {
-                        label: "完整注册表路径 (RegistryPath)";
-                        value: root.detail.registry-path;
-                        monospace: true;
-                        copy-clicked(t) => { root.copy-text(t); }
-                    }
-
-                    DetailFieldRow {
-                        label: "安装目录 (InstallLocation)";
-                        value: root.detail.install-location;
-                        note: root.detail.install-location != "" && !root.detail.install-location-exists
-                            ? "磁盘上未检测到该目录"
-                            : "";
-                        monospace: true;
-                        copy-clicked(t) => { root.copy-text(t); }
-                    }
-
-                    DetailFieldRow {
-                        label: "卸载命令 (UninstallString)";
-                        value: root.detail.uninstall-string;
-                        monospace: true;
-                        copy-clicked(t) => { root.copy-text(t); }
-                    }
-
-                    DetailFieldRow {
-                        label: "静默卸载命令 (QuietUninstallString)";
-                        value: root.detail.quiet-uninstall-string;
-                        monospace: true;
-                        copy-clicked(t) => { root.copy-text(t); }
-                    }
-
-                    DetailFieldRow {
-                        label: "修改/修复命令 (ModifyPath)";
-                        value: root.detail.modify-path;
-                        monospace: true;
-                        copy-clicked(t) => { root.copy-text(t); }
-                    }
-
-                    DetailFieldRow {
-                        label: "安装源 (InstallSource)";
-                        value: root.detail.install-source;
-                        monospace: true;
-                        copy-clicked(t) => { root.copy-text(t); }
-                    }
-
-                    DetailFieldRow {
-                        label: "关于链接 (URLInfoAbout)";
-                        value: root.detail.url-info-about;
-                        monospace: true;
-                        copy-clicked(t) => { root.copy-text(t); }
-                    }
-
-                    DetailFieldRow {
-                        label: "帮助链接 (HelpLink)";
-                        value: root.detail.help-link;
-                        monospace: true;
-                        copy-clicked(t) => { root.copy-text(t); }
-                    }
-
-                    DetailFieldRow {
-                        label: "备注 (Comments)";
-                        value: root.detail.comments;
-                        copy-clicked(t) => { root.copy-text(t); }
+                        if !root.detail.broken-eligible && root.detail.broken-ineligible-reason != "" : DetailFieldRow {
+                            label: "失效删键安全约束";
+                            value: root.detail.broken-ineligible-reason;
+                            copy-clicked(t) => { root.copy-text(t); }
+                        }
                     }
                 }
             }

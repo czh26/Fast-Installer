@@ -1,0 +1,181 @@
+import { Palette } from "std-widgets.slint";
+
+/// SafeGuard Hub（方案 4 · 安全中枢）全局设计令牌。
+/// 支持浅色（深港青侧栏 + 晨雾画布）与深色（深港侧栏 + 深蓝灰画布）自适应切换。
+export global Theme {
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    // ---- 深港青品牌侧边栏 ----
+    out property <color> sidebar-bg-top: dark ? #091A23 : #0F2937;
+    out property <color> sidebar-bg-bottom: dark ? #06131A : #0C212D;
+    out property <color> sidebar-divider: #FFFFFF14;
+    out property <color> sidebar-text: #CBD5E1;
+    out property <color> sidebar-text-muted: #94B0BF;
+    out property <color> sidebar-section-title: #6E8F9F;
+    out property <color> sidebar-icon: #7DA0B2;
+    out property <color> sidebar-hover: #FFFFFF10;
+    out property <color> sidebar-active-bg: #0D94883A;
+    out property <color> sidebar-active-border: #2DD4BF4D;
+    out property <color> sidebar-active-text: #FFFFFF;
+    out property <color> sidebar-active-icon: #2DD4BF;
+    out property <color> sidebar-card-bg: #FFFFFF0F;
+    out property <color> sidebar-card-border: #FFFFFF1E;
+    out property <color> sidebar-badge-bg: #FFFFFF18;
+    out property <color> sidebar-badge-text: #94A3B8;
+
+    // ---- 主工作区画布与纯净卡片 ----
+    out property <color> canvas-bg: dark ? #0F1720 : #F4F7F9;
+    out property <color> surface: dark ? #15202B : #FFFFFF;
+    out property <color> surface-subtle: dark ? #1B2836 : #F8FAFC;
+    out property <color> surface-hover: dark ? #1F2E3D : #F1F5F9;
+    out property <color> border: dark ? #243444 : #E2E8F0;
+    out property <color> border-subtle: dark ? #1E2C3A : #EDF2F7;
+    out property <color> checkbox-border: dark ? #475569 : #CBD5E1;
+    out property <color> input-bg: dark ? #0E1721 : #F4F7F9;
+    out property <color> input-border: dark ? #2A3B4C : #DCE4EC;
+
+    // ---- 排版文字色阶 ----
+    out property <color> text-primary: dark ? #F1F5F9 : #0F172A;
+    out property <color> text-heading: dark ? #F8FAFC : #0F2937;
+    out property <color> text-secondary: dark ? #94A3B8 : #475569;
+    out property <color> text-muted: dark ? #788A9E : #64748B;
+    out property <color> text-faint: dark ? #56687A : #94A3B8;
+
+    // ---- 护航青绿主色（Teal） ----
+    out property <color> teal: #0D9488;
+    out property <color> teal-hover: #0F766E;
+    out property <color> teal-soft-bg: dark ? #0D948824 : #F0FDFA;
+    out property <color> teal-soft-border: dark ? #14B8A64D : #99F6E4;
+    out property <color> teal-soft-text: dark ? #5EEAD4 : #0F766E;
+    out property <color> teal-badge-bg: dark ? #0D948838 : #CCFBF1;
+    out property <color> teal-row-selected: dark ? #0D948822 : #F0FDFA;
+
+    // ---- 清理珊瑚红警示色（Rose） ----
+    out property <color> rose: #E11D48;
+    out property <color> rose-hover: #BE123C;
+    out property <color> rose-soft-bg: dark ? #E11D4826 : #FFF1F2;
+    out property <color> rose-soft-border: dark ? #F43F5E4D : #FECDD3;
+    out property <color> rose-soft-text: dark ? #FDA4AF : #BE123C;
+    out property <color> rose-row-bg: dark ? #E11D4814 : #FFF7F8;
+
+    // ---- 琥珀/蓝/灰语义徽章 ----
+    out property <color> amber: #D97706;
+    out property <color> amber-bar: #F59E0B;
+    out property <color> amber-soft-bg: dark ? #D9770628 : #FFFBEB;
+    out property <color> amber-soft-border: dark ? #F59E0B4D : #FDE68A;
+    out property <color> amber-soft-text: dark ? #FCD34D : #B45309;
+
+    out property <color> blue: #2563EB;
+    out property <color> blue-soft-bg: dark ? #2563EB26 : #EFF6FF;
+    out property <color> blue-soft-border: dark ? #3B82F64D : #BFDBFE;
+    out property <color> blue-soft-text: dark ? #93C5FD : #1D4ED8;
+
+    out property <color> emerald-soft-bg: dark ? #10B9812E : #ECFDF5;
+    out property <color> emerald-soft-text: dark ? #6EE7B7 : #047857;
+
+    out property <color> slate-chip-bg: dark ? #FFFFFF12 : #F1F5F9;
+    out property <color> slate-chip-text: dark ? #CBD5E1 : #475569;
+
+    // ---- 胶囊激活深色（分类标签） ----
+    out property <color> pill-active-bg: dark ? #0D9488 : #0F2937;
+    out property <color> pill-active-text: #FFFFFF;
+
+    // ---- 圆角标尺 ----
+    out property <length> radius-sm: 6px;
+    out property <length> radius-md: 8px;
+    out property <length> radius-lg: 11px;
+}
+
+/// 统一的 16x16 矢量线框图标组件（纯 Slint Path 渲染，零锯齿、适配任意 DPI）。
+export component VectorIcon inherits Rectangle {
+    in property <string> path-data: "";
+    in property <color> stroke-color: Theme.text-secondary;
+    in property <length> stroke-w: 1.5px;
+    in property <length> icon-size: 16px;
+
+    width: root.icon-size;
+    height: root.icon-size;
+    background: transparent;
+
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: root.path-data;
+        stroke: root.stroke-color;
+        stroke-width: root.stroke-w;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+    }
+}
+
+/// 全局共享矢量图标 Path 常量。
+export global Icons {
+    out property <string> apps: "M 2 2 H 7 V 7 H 2 Z M 9 2 H 14 V 7 H 9 Z M 2 9 H 7 V 14 H 2 Z M 9 9 H 14 V 14 H 9 Z";
+    out property <string> layers: "M 8 2.2 L 14 5.5 L 8 8.8 L 2 5.5 Z M 2 8.6 L 8 11.9 L 14 8.6 M 2 11.4 L 8 14.2 L 14 11.4";
+    out property <string> force-clean: "M 9.5 1.8 L 4 8.8 H 8 L 6.5 14.2 L 12 7.2 H 8 Z";
+    out property <string> trace: "M 8 2.5 A 5.5 5.5 0 1 0 13.5 8 A 5.5 5.5 0 1 0 8 2.5 M 8 4.8 V 8 L 10.4 9.5";
+    out property <string> startup: "M 8 2.2 V 7.8 M 4.6 4.2 A 5.3 5.3 0 1 0 11.4 4.2";
+    out property <string> context-menu: "M 2.5 2.5 H 13.5 V 13.5 H 2.5 Z M 5.2 6 H 10.8 M 5.2 8.5 H 10.8 M 5.2 11 H 8.4";
+    out property <string> unlock: "M 3 7.2 H 13 V 14 H 3 Z M 5.5 7.2 V 5 A 2.5 2.5 0 0 1 10.4 4.2";
+    out property <string> undo: "M 3.2 6.2 H 9.2 A 3.5 3.5 0 1 1 9.2 13.2 H 5.2 M 5.6 3.8 L 3.1 6.2 L 5.6 8.6";
+    out property <string> hunter: "M 8 3.5 A 4.5 4.5 0 1 0 8 12.5 A 4.5 4.5 0 1 0 8 3.5 M 8 1.4 V 4 M 8 12 V 14.6 M 1.4 8 H 4 M 12 8 H 14.6";
+    out property <string> export: "M 8 2.5 V 10.2 M 5.2 5.3 L 8 2.5 L 10.8 5.3 M 3 10.5 V 13.2 H 13 V 10.5";
+    out property <string> settings: "M 8 5.7 A 2.3 2.3 0 1 0 8 10.3 A 2.3 2.3 0 1 0 8 5.7 M 8 1.8 V 3.4 M 8 12.6 V 14.2 M 1.8 8 H 3.4 M 12.6 8 H 14.2 M 3.6 3.6 L 4.7 4.7 M 11.3 11.3 L 12.4 12.4 M 12.4 3.6 L 11.3 4.7 M 4.7 11.3 L 3.6 12.4";
+    out property <string> search: "M 7.2 2.6 A 4.6 4.6 0 1 0 7.2 11.8 A 4.6 4.6 0 1 0 7.2 2.6 M 10.7 10.7 L 13.8 13.8";
+    out property <string> refresh: "M 13.2 8 A 5.2 5.2 0 1 1 11.7 4.3 M 13.2 2.4 V 5.3 H 10.3";
+    out property <string> trash: "M 2.8 4.4 H 13.2 M 5.8 4.4 V 2.6 H 10.2 V 4.4 M 4.2 4.4 L 4.9 13.6 H 11.1 L 11.8 4.4";
+    out property <string> shield: "M 8 1.8 L 13 3.8 V 7.6 C 13 10.9 10.9 13.4 8 14.4 C 5.1 13.4 3 10.9 3 7.6 V 3.8 Z M 5.8 8.1 L 7.3 9.6 L 10.4 6.5";
+    out property <string> alert: "M 8 2.4 L 14 13 H 2 Z M 8 6.3 V 9.4 M 8 11.2 V 11.6";
+    out property <string> scan: "M 2.5 5.2 V 2.5 H 5.2 M 10.8 2.5 H 13.5 V 5.2 M 13.5 10.8 V 13.5 H 10.8 M 5.2 13.5 H 2.5 V 10.8 M 4.2 8 H 11.8";
+    out property <string> folder: "M 2 3.2 H 6.2 L 7.6 4.8 H 14 V 13 H 2 Z";
+    out property <string> regedit: "M 2.8 3.2 H 7.1 V 7.1 H 2.8 Z M 8.9 3.2 H 13.2 V 7.1 H 8.9 Z M 8.9 9.1 H 13.2 V 13 H 8.9 Z M 5 7.1 V 11 H 8.9";
+    out property <string> globe: "M 8 2.4 A 5.6 5.6 0 1 0 8 13.6 A 5.6 5.6 0 1 0 8 2.4 M 2.5 8 H 13.5 M 8 2.4 V 13.6";
+    out property <string> copy: "M 5.4 5.4 H 13.4 V 13.4 H 5.4 Z M 10.6 5.4 V 2.6 H 2.6 V 10.6 H 5.4";
+    out property <string> panel: "M 2 2.6 H 14 V 13.4 H 2 Z M 10 2.6 V 13.4";
+    out property <string> close: "M 4 4 L 12 12 M 12 4 L 4 12";
+    out property <string> win-minimize: "M 1.5 8 H 14.5";
+    out property <string> win-maximize: "M 2 2 H 14 V 14 H 2 Z";
+    out property <string> win-restore: "M 2 5 H 11 V 14 H 2 Z M 5 5 V 2 H 14 V 11 H 11";
+    out property <string> win-close: "M 2.5 2.5 L 13.5 13.5 M 13.5 2.5 L 2.5 13.5";
+}
+
+/// 品牌图标徽章（Fast Uninstaller 护航青绿盾形卸载标）。
+export component BrandMark inherits Rectangle {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    background: Theme.teal;
+
+    Path {
+        x: 6px;
+        y: 6px;
+        width: 22px;
+        height: 22px;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: "M 6.5 7.5 H 17.5 M 9.5 7.5 V 5.5 H 14.5 V 7.5 M 8.2 10 L 9 18.5 H 15 L 15.8 10";
+        stroke: #FFFFFF;
+        stroke-width: 1.9px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+    }
+
+    Path {
+        x: 6px;
+        y: 6px;
+        width: 22px;
+        height: 22px;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: "M 13.6 11.4 L 10.9 14.3 H 13.1 L 11.5 17.0";
+        stroke: #CCFBF1;
+        stroke-width: 1.9px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+    }
+}

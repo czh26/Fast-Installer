@@ -1,4 +1,5 @@
-import { LineEdit, Button, CheckBox, ListView, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
+import { Button, CheckBox, ListView, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
+import { BrandMark, Icons, Theme, VectorIcon } from "./theme.slint";
 import { AppRowUi, AppTable } from "./custom_table.slint";
 import { AppDetailUi, DetailsDrawer } from "./details_drawer.slint";
 import { CleanupFailedRowUi, LeftoverDialog, LeftoverRowUi } from "./leftover_dialog.slint";
@@ -33,6 +34,187 @@ export struct LockerRowUi {
     critical: bool,
 }
 
+/// 左侧深港品牌导航项
+component SidebarNavItem inherits Rectangle {
+    in property <string> label;
+    in property <string> icon-path;
+    in property <string> badge-text: "";
+    in property <bool> active: false;
+    in property <bool> emerald-badge: false;
+    in property <bool> enabled-item: true;
+    callback clicked();
+
+    height: 36px;
+    border-radius: 8px;
+    border-width: root.active ? 1px : 0px;
+    border-color: root.active ? Theme.sidebar-active-border : transparent;
+    background: root.active
+        ? Theme.sidebar-active-bg
+        : (root.enabled-item && touch.has-hover ? Theme.sidebar-hover : transparent);
+
+    touch := TouchArea {
+        enabled: root.enabled-item;
+        mouse-cursor: root.enabled-item ? pointer : default;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+
+        VectorIcon {
+            y: (parent.height - self.height) / 2;
+            icon-size: 16px;
+            path-data: root.icon-path;
+            stroke-color: !root.enabled-item
+                ? Theme.sidebar-section-title
+                : (root.active ? Theme.sidebar-active-icon : Theme.sidebar-icon);
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.label;
+            font-size: 13px;
+            font-weight: root.active ? 600 : 400;
+            color: !root.enabled-item
+                ? Theme.sidebar-section-title
+                : (root.active ? Theme.sidebar-active-text : Theme.sidebar-text);
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        if root.badge-text != "" : Rectangle {
+            y: (parent.height - self.height) / 2;
+            height: 20px;
+            min-width: 24px;
+            border-radius: 10px;
+            background: root.emerald-badge
+                ? #10B98138
+                : (root.active ? Theme.teal : Theme.sidebar-badge-bg);
+
+            HorizontalLayout {
+                padding-left: 7px;
+                padding-right: 7px;
+
+                Text {
+                    text: root.badge-text;
+                    font-size: 10.5px;
+                    font-weight: 600;
+                    color: root.emerald-badge
+                        ? #6EE7B7
+                        : (root.active ? #FFFFFF : Theme.sidebar-badge-text);
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+/// 顶部 4 枚可点击空间与安全指标卡片
+component KpiMetricCard inherits Rectangle {
+    in property <string> title;
+    in property <string> value-main;
+    in property <string> value-unit: "";
+    in property <string> subtitle;
+    in property <string> icon-path;
+    in property <color> icon-bg;
+    in property <color> icon-fg;
+    in property <color> sub-color: Theme.teal;
+    in property <bool> highlight: false;
+    callback clicked();
+
+    horizontal-stretch: 1;
+    height: 82px;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: root.highlight
+        ? Theme.teal-soft-border
+        : (touch.has-hover ? Theme.teal-soft-border : Theme.border);
+    background: root.highlight
+        ? (touch.has-hover ? Theme.teal-badge-bg : Theme.teal-soft-bg)
+        : (touch.has-hover ? Theme.surface-subtle : Theme.surface);
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 10px;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+
+            Text {
+                text: root.title;
+                font-size: 11.5px;
+                font-weight: 500;
+                color: Theme.text-muted;
+                overflow: elide;
+            }
+
+            HorizontalLayout {
+                spacing: 5px;
+                alignment: start;
+
+                Text {
+                    text: root.value-main;
+                    font-size: 19px;
+                    font-weight: 700;
+                    color: Theme.text-heading;
+                    vertical-alignment: bottom;
+                }
+
+                if root.value-unit != "" : Text {
+                    text: root.value-unit;
+                    font-size: 11.5px;
+                    font-weight: 500;
+                    color: Theme.text-muted;
+                    vertical-alignment: bottom;
+                    overflow: elide;
+                }
+            }
+
+            Text {
+                text: root.subtitle;
+                font-size: 11px;
+                font-weight: 500;
+                color: root.sub-color;
+                overflow: elide;
+            }
+        }
+
+        Rectangle {
+            width: 36px;
+            height: 36px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 9px;
+            background: root.icon-bg;
+
+            VectorIcon {
+                x: 9px;
+                y: 9px;
+                icon-size: 18px;
+                path-data: root.icon-path;
+                stroke-color: root.icon-fg;
+            }
+        }
+    }
+}
+
+/// 列表卡片头部软件分类胶囊
 component CategoryTab inherits Rectangle {
     in property <string> label;
     in property <int> count: 0;
@@ -40,19 +222,13 @@ component CategoryTab inherits Rectangle {
     in property <bool> alert-accent: false;
     callback clicked();
 
-    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
-
-    height: 32px;
-    border-radius: 5px;
+    height: 28px;
+    border-radius: 7px;
     background: root.active
-        ? (root.dark ? #2D3240 : #E8F1FC)
-        : (touch.has-hover
-            ? (root.dark ? #FFFFFF0D : #00000008)
-            : transparent);
-    border-width: 1px;
-    border-color: root.active
-        ? (root.dark ? #60A5FA80 : #0078D466)
-        : transparent;
+        ? Theme.pill-active-bg
+        : (root.alert-accent && root.count > 0
+            ? (touch.has-hover ? Theme.rose-soft-border : Theme.rose-soft-bg)
+            : (touch.has-hover ? Theme.surface-hover : transparent));
 
     touch := TouchArea {
         mouse-cursor: pointer;
@@ -64,50 +240,31 @@ component CategoryTab inherits Rectangle {
     HorizontalLayout {
         padding-left: 10px;
         padding-right: 10px;
-        spacing: 6px;
+        spacing: 5px;
 
         Text {
             text: root.label;
-            font-size: 12.5px;
-            font-weight: root.active ? 700 : 500;
+            font-size: 12px;
+            font-weight: root.active ? 600 : 500;
             color: root.active
-                ? (root.dark ? #93C5FD : #005A9E)
-                : Palette.foreground;
+                ? Theme.pill-active-text
+                : (root.alert-accent && root.count > 0 ? Theme.rose-soft-text : Theme.text-secondary);
             vertical-alignment: center;
         }
 
-        Rectangle {
-            y: (parent.height - self.height) / 2;
-            height: 18px;
-            min-width: 24px;
-            border-radius: 9px;
-            background: root.alert-accent && root.count > 0
-                ? (root.dark ? #EF444433 : #FEE2E2)
-                : (root.active
-                    ? (root.dark ? #3B82F640 : #0078D422)
-                    : (root.dark ? #FFFFFF14 : #0000000E));
-
-            HorizontalLayout {
-                padding-left: 6px;
-                padding-right: 6px;
-
-                Text {
-                    text: root.count;
-                    font-size: 11px;
-                    font-weight: 600;
-                    color: root.alert-accent && root.count > 0
-                        ? (root.dark ? #FCA5A5 : #B91C1C)
-                        : (root.active
-                            ? (root.dark ? #BFDBFE : #005A9E)
-                            : (root.dark ? #A1A1AA : #52525B));
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-            }
+        Text {
+            text: root.count;
+            font-size: 11px;
+            font-weight: 600;
+            color: root.active
+                ? #FFFFFFCC
+                : (root.alert-accent && root.count > 0 ? Theme.rose-soft-text : Theme.text-faint);
+            vertical-alignment: center;
         }
     }
 }
 
+/// 快捷筛选与排序胶囊
 component FilterPill inherits Rectangle {
     in property <string> label;
     in property <bool> checked: false;
@@ -115,25 +272,19 @@ component FilterPill inherits Rectangle {
     in property <string> disabled-tip: "";
     callback toggled();
 
-    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
-
     height: 24px;
     border-radius: 12px;
     border-width: 1px;
     border-color: !root.enabled-pill
-        ? (root.dark ? #FFFFFF10 : #00000010)
+        ? Theme.border-subtle
         : (root.checked
-            ? Palette.accent-background
-            : (touch.has-hover
-                ? (root.dark ? #FFFFFF33 : #00000030)
-                : (root.dark ? #FFFFFF1C : #0000001A)));
+            ? Theme.teal-soft-border
+            : (touch.has-hover ? Theme.teal-soft-border : Theme.border));
     background: !root.enabled-pill
-        ? (root.dark ? #FFFFFF04 : #00000004)
+        ? transparent
         : (root.checked
-            ? (root.dark ? #2563EB3A : #0078D41E)
-            : (touch.has-hover
-                ? (root.dark ? #FFFFFF0F : #00000009)
-                : transparent));
+            ? Theme.teal-badge-bg
+            : (touch.has-hover ? Theme.surface-hover : Theme.canvas-bg));
 
     touch := TouchArea {
         enabled: root.enabled-pill;
@@ -148,28 +299,173 @@ component FilterPill inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
+        padding-left: 9px;
+        padding-right: 9px;
         spacing: 4px;
 
         if root.checked : Text {
             text: "✓";
-            font-size: 11px;
+            font-size: 10.5px;
             font-weight: 700;
-            color: root.dark ? #93C5FD : #005A9E;
+            color: Theme.teal-soft-text;
             vertical-alignment: center;
         }
 
         Text {
             text: root.label;
-            font-size: 11.5px;
-            font-weight: root.checked ? 600 : 400;
+            font-size: 11px;
+            font-weight: root.checked ? 600 : 500;
             color: !root.enabled-pill
-                ? (root.dark ? #52525B : #9CA3AF)
-                : (root.checked
-                    ? (root.dark ? #BFDBFE : #005A9E)
-                    : Palette.foreground);
+                ? Theme.text-faint
+                : (root.checked ? Theme.teal-soft-text : Theme.text-secondary);
             vertical-alignment: center;
+        }
+    }
+}
+
+/// 顶部工作栏胶囊按钮
+component HeaderActionButton inherits Rectangle {
+    in property <string> label;
+    in property <string> icon-path: "";
+    in property <bool> enabled-btn: true;
+    in property <bool> danger-soft: false;
+    in property <bool> active-soft: false;
+    in property <bool> compact: false;
+    callback clicked();
+
+    height: 32px;
+    horizontal-stretch: 0;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: !root.enabled-btn
+        ? Theme.border-subtle
+        : (root.danger-soft
+            ? Theme.rose-soft-border
+            : (root.active-soft
+                ? Theme.teal-soft-border
+                : (touch.has-hover ? Theme.teal-soft-border : Theme.input-border)));
+    background: !root.enabled-btn
+        ? Theme.surface-subtle
+        : (root.danger-soft
+            ? (touch.has-hover ? Theme.rose-soft-border : Theme.rose-soft-bg)
+            : (root.active-soft
+                ? Theme.teal-soft-bg
+                : (touch.has-hover ? Theme.surface-subtle : Theme.surface)));
+
+    touch := TouchArea {
+        enabled: root.enabled-btn;
+        mouse-cursor: root.enabled-btn ? pointer : default;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: root.compact ? 8px : 11px;
+        padding-right: root.compact ? 8px : 11px;
+        spacing: root.compact ? 5px : 6px;
+
+        if root.icon-path != "" : VectorIcon {
+            y: (parent.height - self.height) / 2;
+            icon-size: 14px;
+            path-data: root.icon-path;
+            stroke-color: !root.enabled-btn
+                ? Theme.text-faint
+                : (root.danger-soft
+                    ? Theme.rose
+                    : (root.active-soft ? Theme.teal : Theme.text-secondary));
+        }
+
+        if root.label != "" : Text {
+            text: root.label;
+            font-size: 12px;
+            font-weight: 600;
+            color: !root.enabled-btn
+                ? Theme.text-faint
+                : (root.danger-soft
+                    ? Theme.rose-soft-text
+                    : (root.active-soft ? Theme.teal-soft-text : Theme.text-secondary));
+            vertical-alignment: center;
+        }
+    }
+}
+
+/// 一体化主题标题栏窗口控制按钮（最小化 / 最大化还原 / 关闭）
+component WindowCaptionButton inherits Rectangle {
+    in property <string> icon-path;
+    in property <bool> is-close: false;
+    in property <string> tip: "";
+    callback clicked();
+
+    width: root.is-close ? 46px : 42px;
+    height: 56px;
+    horizontal-stretch: 0;
+    accessible-role: button;
+    accessible-label: root.tip;
+    background: root.is-close
+        ? (touch.pressed ? Theme.rose-hover : (touch.has-hover ? Theme.rose : transparent))
+        : (touch.pressed ? Theme.border : (touch.has-hover ? Theme.surface-hover : transparent));
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    VectorIcon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        icon-size: 11px;
+        stroke-w: 1.3px;
+        path-data: root.icon-path;
+        stroke-color: root.is-close
+            ? (touch.has-hover || touch.pressed ? #FFFFFF : Theme.text-secondary)
+            : (touch.has-hover || touch.pressed ? Theme.text-heading : Theme.text-secondary);
+    }
+}
+
+/// 标题栏空白区交互层：左键拖动 >= 3px 启动原生 Aero Snap 拖拽，双击切换最大化/还原，右键弹出系统窗口菜单。
+component TitlebarDragArea inherits TouchArea {
+    callback interaction-started();
+    callback drag-start();
+    callback toggle-maximize();
+    callback system-menu(length, length);
+
+    private property <bool> drag-armed: false;
+    private property <length> press-x: 0px;
+    private property <length> press-y: 0px;
+
+    double-clicked => {
+        self.drag-armed = false;
+        root.interaction-started();
+        root.toggle-maximize();
+    }
+
+    pointer-event(pe) => {
+        if (pe.kind == PointerEventKind.down && pe.button == PointerEventButton.left) {
+            root.interaction-started();
+            self.drag-armed = true;
+            self.press-x = self.mouse-x;
+            self.press-y = self.mouse-y;
+        } else if (pe.kind == PointerEventKind.up && pe.button == PointerEventButton.right) {
+            self.drag-armed = false;
+            root.interaction-started();
+            root.system-menu(
+                self.absolute-position.x + self.mouse-x,
+                self.absolute-position.y + self.mouse-y
+            );
+        } else if (pe.kind == PointerEventKind.up || pe.kind == PointerEventKind.cancel) {
+            self.drag-armed = false;
+        }
+    }
+
+    moved => {
+        if (self.drag-armed && self.pressed) {
+            if (abs(self.mouse-x - self.press-x) >= 3px || abs(self.mouse-y - self.press-y) >= 3px) {
+                self.drag-armed = false;
+                root.drag-start();
+            }
         }
     }
 }
@@ -181,14 +477,10 @@ component ContextMenuItem inherits Rectangle {
     in property <string> disabled-tip: "";
     callback clicked();
 
-    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
-
-    height: 30px;
-    border-radius: 4px;
+    height: 32px;
+    border-radius: 6px;
     background: root.enabled-item && touch.has-hover
-        ? (root.danger
-            ? (root.dark ? #EF444428 : #FEE2E2)
-            : (root.dark ? #FFFFFF14 : #0000000D))
+        ? (root.danger ? Theme.rose-soft-bg : Theme.teal-soft-bg)
         : transparent;
 
     touch := TouchArea {
@@ -210,11 +502,10 @@ component ContextMenuItem inherits Rectangle {
         Text {
             text: root.label;
             font-size: 12.5px;
+            font-weight: 500;
             color: !root.enabled-item
-                ? (root.dark ? #52525B : #9CA3AF)
-                : (root.danger
-                    ? (root.dark ? #FCA5A5 : #B91C1C)
-                    : Palette.foreground);
+                ? Theme.text-faint
+                : (root.danger ? Theme.rose-soft-text : Theme.text-primary);
             vertical-alignment: center;
             overflow: elide;
         }
@@ -223,12 +514,17 @@ component ContextMenuItem inherits Rectangle {
 
 export component AppWindow inherits Window {
     title: root.portable-mode ? "Fast Uninstaller [便携模式]" : "Fast Uninstaller";
-    preferred-width: 1280px;
-    preferred-height: 740px;
-    min-width: 760px;
-    min-height: 440px;
+    preferred-width: 1380px;
+    preferred-height: 820px;
+    min-width: 920px;
+    min-height: 580px;
+    background: Theme.canvas-bg;
 
     private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    // ---- 一体化无边框窗口状态 ----
+    in-out property <bool> window-maximized: false;
+    private property <bool> compact-header: root.width < 1160px;
 
     // ---- 便携模式与全局设置 ----
     in property <bool> portable-mode: false;
@@ -248,6 +544,18 @@ export component AppWindow inherits Window {
     in-out property <bool> settings-mft-deep-scan-enabled: false;
     in-out property <string> settings-portable-scan-dirs-text: "";
     in property <string> settings-status-message: "";
+
+    // ---- SafeGuard Hub 顶部 4 枚 KPI 指标与快捷数据 ----
+    in property <int> kpi-total-apps: 0;
+    in property <string> kpi-total-size-text: "0 B";
+    in property <string> kpi-scan-ms-text: "—";
+    in property <int> kpi-large-unused-count: 0;
+    in property <string> kpi-large-unused-size-text: "0 B";
+    in property <int> kpi-unsigned-count: 0;
+    in property <int> kpi-risk-count: 0;
+    in property <string> checked-size-text: "";
+    in property <int> undo-tx-count: 0;
+    in-out property <bool> unlocker-picker-visible: false;
 
     // ---- 顶层导航与 P3-3 启动项 / 右键菜单 ----
     in-out property <int> main-nav-tab: 0; // 0=软件卸载, 1=启动项, 2=右键菜单
@@ -538,11 +846,15 @@ export component AppWindow inherits Window {
     in property <[TraceArchiveRowUi]> trace-archive-rows;
     in-out property <int> trace-active-tab: 0;
 
-    // ---- UI -> Rust ----
+    // ---- UI -> Rust 回调 ----
     callback search-changed(string);
     callback sort-column(int, bool);
     callback category-changed(int);
     callback filter-changed(bool, bool, bool, bool, bool, bool);
+    callback kpi-preset-clicked(int);
+    callback unlocker-pick-file-requested();
+    callback unlocker-pick-folder-requested();
+    callback unlocker-open-selected-dir-requested();
     callback uninstall-clicked(int);
     callback uninstall-app-requested(int);
     callback refresh-clicked();
@@ -666,605 +978,1421 @@ export component AppWindow inherits Window {
     callback hunter-end-process-requested();
     callback hunter-force-kill-process-requested();
     callback hunter-close-requested();
+    callback window-drag-requested();
+    callback window-system-menu-requested(length, length);
+    callback window-minimize-requested();
+    callback window-toggle-maximize-requested();
+    callback window-close-requested();
 
-    VerticalBox {
-        spacing: 8px;
+    // =========================================================================
+    // 主骨架：左侧深港品牌侧栏（232px） + 右侧 SafeGuard Hub 工作画布
+    // =========================================================================
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: Theme.canvas-bg;
 
-        // 0. 顶层功能视图切换栏（软件卸载 / 启动项 / 右键菜单）
-        HorizontalLayout {
-            spacing: 6px;
-            alignment: stretch;
+        // 1. 左侧深港青色导航侧栏
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: 232px;
+            height: 100%;
+            background: @linear-gradient(180deg, Theme.sidebar-bg-top 0%, Theme.sidebar-bg-bottom 100%);
 
-            CategoryTab {
-                label: "软件卸载";
-                count: root.count-apps + root.count-system + root.count-hidden + root.count-broken + root.count-store + root.count-portable;
-                active: root.main-nav-tab == 0;
-                clicked => {
+            // 侧栏顶部 56px 品牌标头区域支持原生拖拽移动、双击最大化/还原与右键系统菜单
+            TitlebarDragArea {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 56px;
+                interaction-started => {
                     root.ctx-menu-visible = false;
-                    root.main-nav-tab = 0;
-                    root.main-nav-tab-changed(0);
+                }
+                drag-start => {
+                    root.window-drag-requested();
+                }
+                toggle-maximize => {
+                    root.window-toggle-maximize-requested();
+                }
+                system-menu(px, py) => {
+                    root.window-system-menu-requested(px, py);
                 }
             }
 
-            CategoryTab {
-                label: "启动项管理";
-                count: root.startup-total-count;
-                active: root.main-nav-tab == 1;
-                clicked => {
-                    root.ctx-menu-visible = false;
-                    root.main-nav-tab = 1;
-                    root.main-nav-tab-changed(1);
-                }
-            }
+            VerticalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 0px;
+                padding-bottom: 14px;
+                spacing: 0px;
 
-            CategoryTab {
-                label: "右键菜单管理";
-                count: root.cm-total-count;
-                active: root.main-nav-tab == 2;
-                clicked => {
-                    root.ctx-menu-visible = false;
-                    root.main-nav-tab = 2;
-                    root.main-nav-tab-changed(2);
-                }
-            }
+                // 品牌标头（56px，与右侧顶部工作栏底线精准齐平）
+                Rectangle {
+                    height: 56px;
+                    background: transparent;
 
-            Rectangle { horizontal-stretch: 1; }
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        padding-right: 4px;
+                        spacing: 10px;
 
-            if root.main-nav-tab != 0 : HorizontalLayout {
-                spacing: 6px;
+                        BrandMark {
+                            y: (parent.height - self.height) / 2;
+                        }
 
-                Button {
-                    text: "撤销中心";
-                    clicked => {
-                        root.undo-open-requested();
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+
+                            Text {
+                                text: "Fast Uninstaller";
+                                font-size: 14.5px;
+                                font-weight: 700;
+                                color: #FFFFFF;
+                            }
+
+                            Text {
+                                text: root.portable-mode ? "便携模式 · 零误删可撤销" : "零误删 · 100% 可撤销";
+                                font-size: 10.5px;
+                                color: #5EEAD4;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        y: parent.height - 1px;
+                        width: parent.width;
+                        height: 1px;
+                        background: Theme.sidebar-divider;
                     }
                 }
 
-                Button {
-                    text: "设置";
-                    clicked => {
-                        root.settings-open-requested();
+                // 分组 1：卸载与清理
+                VerticalLayout {
+                    vertical-stretch: 0;
+                    alignment: start;
+                    padding-top: 12px;
+                    spacing: 3px;
+
+                    Text {
+                        text: "  卸载与清理";
+                        font-size: 10.5px;
+                        font-weight: 600;
+                        color: Theme.sidebar-section-title;
+                    }
+
+                    SidebarNavItem {
+                        label: "软件卸载";
+                        icon-path: Icons.apps;
+                        badge-text: root.kpi-total-apps > 0 ? root.kpi-total-apps : "";
+                        active: root.main-nav-tab == 0;
+                        clicked => {
+                            root.ctx-menu-visible = false;
+                            root.main-nav-tab = 0;
+                            root.main-nav-tab-changed(0);
+                        }
+                    }
+
+                    SidebarNavItem {
+                        label: "批量清理队列";
+                        icon-path: Icons.layers;
+                        badge-text: root.checked-count > 0 ? root.checked-count : "";
+                        enabled-item: !root.busy && root.batch-button-enabled;
+                        clicked => {
+                            root.ctx-menu-visible = false;
+                            root.batch-open-requested();
+                        }
+                    }
+
+                    SidebarNavItem {
+                        label: "按路径强制清理";
+                        icon-path: Icons.force-clean;
+                        enabled-item: !root.busy;
+                        clicked => {
+                            root.ctx-menu-visible = false;
+                            root.force-clean-open-requested();
+                        }
                     }
                 }
+
+                // 分组 2：系统护航套件
+                VerticalLayout {
+                    vertical-stretch: 0;
+                    alignment: start;
+                    padding-top: 14px;
+                    spacing: 3px;
+
+                    Text {
+                        text: "  系统护航套件";
+                        font-size: 10.5px;
+                        font-weight: 600;
+                        color: Theme.sidebar-section-title;
+                    }
+
+                    SidebarNavItem {
+                        label: "安装并追踪 (USN)";
+                        icon-path: Icons.trace;
+                        enabled-item: !root.busy;
+                        clicked => {
+                            root.ctx-menu-visible = false;
+                            root.trace-open-requested();
+                        }
+                    }
+
+                    SidebarNavItem {
+                        label: "启动项与监控";
+                        icon-path: Icons.startup;
+                        badge-text: root.startup-total-count > 0 ? root.startup-total-count : "";
+                        active: root.main-nav-tab == 1;
+                        clicked => {
+                            root.ctx-menu-visible = false;
+                            root.main-nav-tab = 1;
+                            root.main-nav-tab-changed(1);
+                        }
+                    }
+
+                    SidebarNavItem {
+                        label: "右键菜单管理";
+                        icon-path: Icons.context-menu;
+                        badge-text: root.cm-total-count > 0 ? root.cm-total-count : "";
+                        active: root.main-nav-tab == 2;
+                        clicked => {
+                            root.ctx-menu-visible = false;
+                            root.main-nav-tab = 2;
+                            root.main-nav-tab-changed(2);
+                        }
+                    }
+
+                    SidebarNavItem {
+                        label: "解除文件占用";
+                        icon-path: Icons.unlock;
+                        clicked => {
+                            root.ctx-menu-visible = false;
+                            root.unlocker-picker-visible = true;
+                        }
+                    }
+                }
+
+                // 分组 3：安全回滚
+                VerticalLayout {
+                    vertical-stretch: 0;
+                    alignment: start;
+                    padding-top: 14px;
+                    spacing: 3px;
+
+                    Text {
+                        text: "  安全回滚";
+                        font-size: 10.5px;
+                        font-weight: 600;
+                        color: Theme.sidebar-section-title;
+                    }
+
+                    SidebarNavItem {
+                        label: "撤销中心 · 隔离区";
+                        icon-path: Icons.undo;
+                        badge-text: root.undo-tx-count + " 笔";
+                        emerald-badge: true;
+                        clicked => {
+                            root.ctx-menu-visible = false;
+                            root.undo-open-requested();
+                        }
+                    }
+                }
+
+                // 弹性留白
+                Rectangle { vertical-stretch: 1; }
+
+                // 猎人模式准星引流卡
+                Rectangle {
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.sidebar-card-border;
+                    background: Theme.sidebar-card-bg;
+
+                    VerticalLayout {
+                        padding: 11px;
+                        spacing: 7px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            Rectangle {
+                                width: 26px;
+                                height: 26px;
+                                border-radius: 7px;
+                                background: #E11D483D;
+
+                                VectorIcon {
+                                    x: 5.5px;
+                                    y: 5.5px;
+                                    icon-size: 15px;
+                                    path-data: Icons.hunter;
+                                    stroke-color: #FDA4AF;
+                                }
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "猎人模式 · 准星定位";
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                color: #FFFFFF;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Text {
+                            text: "拖出全局准星指向任意窗口或弹窗，一键反查源程序并处置。";
+                            font-size: 11px;
+                            color: Theme.sidebar-text-muted;
+                            wrap: word-wrap;
+                        }
+
+                        Rectangle {
+                            height: 29px;
+                            border-radius: 6px;
+                            background: (!root.busy && !root.hunter-is-picking)
+                                ? (hunter-touch.has-hover ? #FFFFFF28 : #FFFFFF1C)
+                                : #FFFFFF0D;
+
+                            hunter-touch := TouchArea {
+                                enabled: !root.busy && !root.hunter-is-picking;
+                                mouse-cursor: self.enabled ? pointer : default;
+                                clicked => {
+                                    root.ctx-menu-visible = false;
+                                    root.hunter-pick-requested();
+                                }
+                            }
+
+                            Text {
+                                text: root.hunter-is-picking ? "正在拾取目标窗口…" : "⊕ 启动准星拾取";
+                                font-size: 11.5px;
+                                font-weight: 600;
+                                color: #F8FAFC;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                Rectangle { height: 10px; }
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.sidebar-divider;
+                }
+
+                // 底部快捷工具行（导出报告 / 应用设置）
+                HorizontalLayout {
+                    padding-top: 8px;
+                    spacing: 6px;
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 30px;
+                        border-radius: 6px;
+                        background: (!root.busy && !root.export-busy && exp-touch.has-hover)
+                            ? Theme.sidebar-hover
+                            : transparent;
+
+                        exp-touch := TouchArea {
+                            enabled: !root.busy && !root.export-busy;
+                            mouse-cursor: self.enabled ? pointer : default;
+                            clicked => {
+                                root.ctx-menu-visible = false;
+                                root.export-open-requested();
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 5px;
+
+                            VectorIcon {
+                                y: (parent.height - self.height) / 2;
+                                icon-size: 14px;
+                                path-data: Icons.export;
+                                stroke-color: Theme.sidebar-text-muted;
+                            }
+
+                            Text {
+                                text: root.export-busy ? "导出中…" : "导出报告";
+                                font-size: 12px;
+                                color: Theme.sidebar-text-muted;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 30px;
+                        border-radius: 6px;
+                        background: set-touch.has-hover ? Theme.sidebar-hover : transparent;
+
+                        set-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.ctx-menu-visible = false;
+                                root.settings-open-requested();
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 5px;
+
+                            VectorIcon {
+                                y: (parent.height - self.height) / 2;
+                                icon-size: 14px;
+                                path-data: Icons.settings;
+                                stroke-color: Theme.sidebar-text-muted;
+                            }
+
+                            Text {
+                                text: "应用设置";
+                                font-size: 12px;
+                                color: Theme.sidebar-text-muted;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. 右侧主工作画布（精确锁定宽度 = root.width - 232px，绝不因内容区最小宽度将标题栏控制按钮挤出窗口）
+        Rectangle {
+            x: 232px;
+            y: 0px;
+            width: max(0px, root.width - 232px);
+            height: 100%;
+            background: Theme.canvas-bg;
+            clip: true;
+
+            // 2.1 顶部一体化主题标题栏（页面标题 + 胶囊拼音搜索 + 工作动作 + 原生窗口控制按钮）
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 56px;
+                background: Theme.surface;
+                clip: true;
+
+                // 标题栏空白区左键拖拽、双击最大化/还原与右键系统菜单
+                TitlebarDragArea {
+                    width: 100%;
+                    height: 100%;
+                    interaction-started => {
+                        root.ctx-menu-visible = false;
+                    }
+                    drag-start => {
+                        root.window-drag-requested();
+                    }
+                    toggle-maximize => {
+                        root.window-toggle-maximize-requested();
+                    }
+                    system-menu(px, py) => {
+                        root.window-system-menu-requested(px, py);
+                    }
+                }
+
+                HorizontalLayout {
+                    width: 100%;
+                    height: 100%;
+                    padding-left: root.compact-header ? 14px : 18px;
+                    padding-right: 0px;
+                    spacing: root.compact-header ? 8px : 10px;
+
+                    Text {
+                        horizontal-stretch: 0;
+                        text: root.main-nav-tab == 0
+                            ? "软件卸载管理"
+                            : (root.main-nav-tab == 1 ? "启动项与实时监控" : "资源管理器右键菜单");
+                        font-size: root.compact-header ? 15px : 16px;
+                        font-weight: 700;
+                        color: Theme.text-heading;
+                        vertical-alignment: center;
+                    }
+
+                    if root.main-nav-tab == 0 : Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        horizontal-stretch: 1;
+                        min-width: 96px;
+                        preferred-width: 260px;
+                        max-width: 420px;
+                        height: 34px;
+                        border-radius: 17px;
+                        border-width: 1px;
+                        border-color: search-input.has-focus ? Theme.teal : Theme.input-border;
+                        background: Theme.input-bg;
+
+                        HorizontalLayout {
+                            padding-left: 11px;
+                            padding-right: 9px;
+                            spacing: 7px;
+
+                            VectorIcon {
+                                y: (parent.height - self.height) / 2;
+                                icon-size: 14px;
+                                path-data: Icons.search;
+                                stroke-color: search-input.has-focus ? Theme.teal : Theme.text-muted;
+                            }
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                preferred-width: 0px;
+                                clip: true;
+
+                                if root.search-text == "" : Text {
+                                    width: 100%;
+                                    height: 100%;
+                                    text: root.compact-header
+                                        ? "搜索软件名 / 拼音…"
+                                        : "搜索软件名、多音字拼音首字母（如 wx / qqyy）…";
+                                    font-size: 12.5px;
+                                    color: Theme.text-faint;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                search-input := TextInput {
+                                    width: 100%;
+                                    height: 100%;
+                                    text <=> root.search-text;
+                                    font-size: 12.5px;
+                                    color: Theme.text-primary;
+                                    vertical-alignment: center;
+                                    single-line: true;
+                                    edited => {
+                                        root.ctx-menu-visible = false;
+                                        root.search-changed(self.text);
+                                    }
+                                }
+                            }
+
+                            if root.search-text != "" : Rectangle {
+                                y: (parent.height - self.height) / 2;
+                                width: 20px;
+                                height: 20px;
+                                border-radius: 10px;
+                                background: clear-s-touch.has-hover ? Theme.border : transparent;
+
+                                clear-s-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.ctx-menu-visible = false;
+                                        root.search-text = "";
+                                        root.search-changed("");
+                                    }
+                                }
+
+                                VectorIcon {
+                                    x: 4px;
+                                    y: 4px;
+                                    icon-size: 12px;
+                                    path-data: Icons.close;
+                                    stroke-color: Theme.text-muted;
+                                }
+                            }
+                        }
+                    }
+
+                    // 弹性留白：宽窗自动撑开形成大块空白拖拽区，窄窗平滑压缩让位给搜索框与按钮
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 4px;
+                    }
+
+                    HorizontalLayout {
+                        horizontal-stretch: 0;
+                        spacing: 0px;
+
+                        if root.main-nav-tab == 0 : HorizontalLayout {
+                            horizontal-stretch: 0;
+                            spacing: root.compact-header ? 6px : 8px;
+
+                            HeaderActionButton {
+                                y: (parent.height - self.height) / 2;
+                                label: "刷新";
+                                icon-path: Icons.refresh;
+                                compact: root.compact-header;
+                                enabled-btn: !root.busy;
+                                clicked => {
+                                    root.ctx-menu-visible = false;
+                                    root.refresh-clicked();
+                                }
+                            }
+
+                            HeaderActionButton {
+                                y: (parent.height - self.height) / 2;
+                                label: root.checked-count > 0
+                                    ? (root.compact-header
+                                        ? ("批量 (" + root.checked-count + ")")
+                                        : (root.checked-size-text != ""
+                                            ? ("批量卸载 " + root.checked-count + " 项 (" + root.checked-size-text + ")")
+                                            : ("批量卸载 " + root.checked-count + " 项")))
+                                    : (root.compact-header ? "批量" : root.batch-button-text);
+                                icon-path: Icons.trash;
+                                compact: root.compact-header;
+                                danger-soft: root.checked-count > 0;
+                                enabled-btn: !root.busy && root.batch-button-enabled;
+                                clicked => {
+                                    root.ctx-menu-visible = false;
+                                    root.batch-open-requested();
+                                }
+                            }
+
+                            HeaderActionButton {
+                                y: (parent.height - self.height) / 2;
+                                label: root.compact-header
+                                    ? "详情"
+                                    : (root.drawer-open ? "详情" : "展开详情");
+                                icon-path: Icons.panel;
+                                compact: root.compact-header;
+                                active-soft: root.drawer-open;
+                                clicked => {
+                                    root.drawer-open = !root.drawer-open;
+                                }
+                            }
+                        }
+
+                        if root.main-nav-tab != 0 : HorizontalLayout {
+                            horizontal-stretch: 0;
+                            spacing: 8px;
+
+                            HeaderActionButton {
+                                y: (parent.height - self.height) / 2;
+                                label: "撤销中心 (" + root.undo-tx-count + ")";
+                                icon-path: Icons.undo;
+                                compact: root.compact-header;
+                                active-soft: root.undo-tx-count > 0;
+                                clicked => {
+                                    root.undo-open-requested();
+                                }
+                            }
+                        }
+
+                        // 工作区按钮与窗口控制按钮之间的柔和分隔线
+                        Rectangle {
+                            width: root.compact-header ? 13px : 17px;
+                            height: 56px;
+                            background: transparent;
+
+                            Rectangle {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                width: 1px;
+                                height: 20px;
+                                background: Theme.border;
+                            }
+                        }
+
+                        WindowCaptionButton {
+                            icon-path: Icons.win-minimize;
+                            tip: "最小化";
+                            clicked => {
+                                root.ctx-menu-visible = false;
+                                root.window-minimize-requested();
+                            }
+                        }
+
+                        WindowCaptionButton {
+                            icon-path: root.window-maximized ? Icons.win-restore : Icons.win-maximize;
+                            tip: root.window-maximized ? "向下还原" : "最大化";
+                            clicked => {
+                                root.ctx-menu-visible = false;
+                                root.window-toggle-maximize-requested();
+                            }
+                        }
+
+                        WindowCaptionButton {
+                            icon-path: Icons.win-close;
+                            is-close: true;
+                            tip: "关闭";
+                            clicked => {
+                                root.ctx-menu-visible = false;
+                                root.window-close-requested();
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    y: parent.height - 1px;
+                    width: parent.width;
+                    height: 1px;
+                    background: Theme.border;
+                }
+            }
+
+            // 2.2 主内容区（含崩溃恢复横幅 + 视图切换；独立锚定于标题栏下方，与标题栏宽度完全隔离）
+            Rectangle {
+                x: 0px;
+                y: 56px;
+                width: 100%;
+                height: max(0px, parent.height - 56px);
+                clip: true;
+
+                VerticalLayout {
+                    width: 100%;
+                    height: 100%;
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    padding-top: 14px;
+                    padding-bottom: 10px;
+                    spacing: 12px;
+
+                    // 启动崩溃恢复横幅（检测到未完成 Pending 事务）
+                    if root.undo-has-pending-crash : Rectangle {
+                        height: 42px;
+                        border-radius: 9px;
+                        border-width: 1px;
+                        border-color: Theme.amber;
+                        background: Theme.amber-soft-bg;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 10px;
+                            spacing: 8px;
+
+                            VectorIcon {
+                                y: (parent.height - self.height) / 2;
+                                icon-size: 16px;
+                                path-data: Icons.alert;
+                                stroke-color: Theme.amber;
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.undo-pending-crash-summary;
+                                color: Theme.amber-soft-text;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            Button {
+                                text: "继续完成";
+                                enabled: !root.undo-busy;
+                                clicked => {
+                                    root.undo-resume-pending-requested(root.undo-pending-crash-tx-id);
+                                }
+                            }
+
+                            Button {
+                                text: "整单回滚";
+                                enabled: !root.undo-busy;
+                                clicked => {
+                                    root.undo-rollback-pending-requested(root.undo-pending-crash-tx-id);
+                                }
+                            }
+
+                            Button {
+                                text: "撤销中心";
+                                clicked => {
+                                    root.undo-open-requested();
+                                }
+                            }
+                        }
+                    }
+
+                    // ---- 主内容区容器（使用 visible 保留 app-table 实例与滚动状态） ----
+                    Rectangle {
+                        vertical-stretch: 1;
+
+                    // ---- 视图 0：软件卸载管理主面板（KPI 4卡 + 列表卡 + 右侧三标签安全检查器） ----
+                    VerticalLayout {
+                        visible: root.main-nav-tab == 0;
+                        width: 100%;
+                        height: 100%;
+                        spacing: 12px;
+
+                        // 1) 顶部 4 枚可点击空间与安全指标卡
+                        HorizontalLayout {
+                            spacing: 12px;
+
+                            KpiMetricCard {
+                                title: "已安装软件总览";
+                                value-main: root.kpi-total-apps;
+                                value-unit: "款 · " + root.kpi-total-size-text;
+                                subtitle: "扫描 " + root.kpi-scan-ms-text + " · 注册表实时同步";
+                                icon-path: Icons.apps;
+                                icon-bg: Theme.blue-soft-bg;
+                                icon-fg: Theme.blue;
+                                sub-color: Theme.teal;
+                                clicked => {
+                                    root.ctx-menu-visible = false;
+                                    root.kpi-preset-clicked(0);
+                                }
+                            }
+
+                            KpiMetricCard {
+                                title: "大体积或半年未用";
+                                value-main: root.kpi-large-unused-count;
+                                value-unit: "款 · 约 " + root.kpi-large-unused-size-text;
+                                subtitle: "点击一键筛选高占地久未用软件";
+                                icon-path: Icons.layers;
+                                icon-bg: Theme.amber-soft-bg;
+                                icon-fg: Theme.amber;
+                                sub-color: Theme.amber;
+                                clicked => {
+                                    root.ctx-menu-visible = false;
+                                    root.kpi-preset-clicked(1);
+                                }
+                            }
+
+                            KpiMetricCard {
+                                title: "失效与无签名待查";
+                                value-main: root.kpi-risk-count;
+                                value-unit: "项需关注";
+                                subtitle: root.count-broken + " 失效条目 · " + root.kpi-unsigned-count + " 无数字签名";
+                                icon-path: Icons.alert;
+                                icon-bg: Theme.rose-soft-bg;
+                                icon-fg: Theme.rose;
+                                sub-color: Theme.rose;
+                                clicked => {
+                                    root.ctx-menu-visible = false;
+                                    root.kpi-preset-clicked(2);
+                                }
+                            }
+
+                            KpiMetricCard {
+                                title: "事务隔离区安全网";
+                                value-main: root.undo-total-size-text;
+                                value-unit: "· " + root.undo-tx-count + " 笔事务";
+                                subtitle: root.settings-retention-days + " 天保留 · 支持逐项恢复";
+                                icon-path: Icons.shield;
+                                icon-bg: Theme.teal-badge-bg;
+                                icon-fg: Theme.teal;
+                                sub-color: Theme.teal-soft-text;
+                                highlight: true;
+                                clicked => {
+                                    root.ctx-menu-visible = false;
+                                    root.undo-open-requested();
+                                }
+                            }
+                        }
+
+                        // 2) 主体双卡片分栏：左侧纯净列表卡 + 右侧三标签安全检查器
+                        HorizontalLayout {
+                            vertical-stretch: 1;
+                            spacing: 14px;
+
+                            // 左侧列表卡片
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                border-radius: Theme.radius-lg;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                background: Theme.surface;
+                                clip: true;
+
+                                VerticalLayout {
+                                    spacing: 0px;
+
+                                    // 卡片顶栏：6 分类胶囊 + 快捷排序切换
+                                    Rectangle {
+                                        height: 44px;
+                                        background: Theme.surface;
+
+                                        HorizontalLayout {
+                                            padding-left: 12px;
+                                            padding-right: 12px;
+                                            spacing: 4px;
+
+                                            CategoryTab {
+                                                y: (parent.height - self.height) / 2;
+                                                label: "全部应用";
+                                                count: root.count-apps;
+                                                active: root.active-category == 0;
+                                                clicked => {
+                                                    root.ctx-menu-visible = false;
+                                                    root.active-category = 0;
+                                                    root.category-changed(0);
+                                                }
+                                            }
+
+                                            CategoryTab {
+                                                y: (parent.height - self.height) / 2;
+                                                label: "系统组件";
+                                                count: root.count-system;
+                                                active: root.active-category == 1;
+                                                clicked => {
+                                                    root.ctx-menu-visible = false;
+                                                    root.active-category = 1;
+                                                    root.category-changed(1);
+                                                }
+                                            }
+
+                                            CategoryTab {
+                                                y: (parent.height - self.height) / 2;
+                                                label: "商店";
+                                                count: root.count-store;
+                                                active: root.active-category == 2;
+                                                clicked => {
+                                                    root.ctx-menu-visible = false;
+                                                    root.active-category = 2;
+                                                    root.category-changed(2);
+                                                }
+                                            }
+
+                                            CategoryTab {
+                                                y: (parent.height - self.height) / 2;
+                                                label: "绿色便携";
+                                                count: root.count-portable;
+                                                active: root.active-category == 3;
+                                                clicked => {
+                                                    root.ctx-menu-visible = false;
+                                                    root.active-category = 3;
+                                                    root.category-changed(3);
+                                                }
+                                            }
+
+                                            CategoryTab {
+                                                y: (parent.height - self.height) / 2;
+                                                label: "隐藏";
+                                                count: root.count-hidden;
+                                                active: root.active-category == 4;
+                                                clicked => {
+                                                    root.ctx-menu-visible = false;
+                                                    root.active-category = 4;
+                                                    root.category-changed(4);
+                                                }
+                                            }
+
+                                            CategoryTab {
+                                                y: (parent.height - self.height) / 2;
+                                                label: "失效";
+                                                count: root.count-broken;
+                                                active: root.active-category == 5;
+                                                alert-accent: true;
+                                                clicked => {
+                                                    root.ctx-menu-visible = false;
+                                                    root.active-category = 5;
+                                                    root.category-changed(5);
+                                                }
+                                            }
+
+                                            Rectangle { horizontal-stretch: 1; }
+
+                                            // 快捷排序胶囊（名称 / 体积 / 安装日期）
+                                            FilterPill {
+                                                y: (parent.height - self.height) / 2;
+                                                label: root.current-sort-column == 3
+                                                    ? (root.current-sort-ascending ? "按体积 ▲" : "按体积 ▼")
+                                                    : "按体积排序";
+                                                checked: root.current-sort-column == 3;
+                                                toggled => {
+                                                    root.ctx-menu-visible = false;
+                                                    if (root.current-sort-column == 3) {
+                                                        root.current-sort-ascending = !root.current-sort-ascending;
+                                                    } else {
+                                                        root.current-sort-column = 3;
+                                                        root.current-sort-ascending = false;
+                                                    }
+                                                    root.sort-column(3, root.current-sort-ascending);
+                                                }
+                                            }
+
+                                            FilterPill {
+                                                y: (parent.height - self.height) / 2;
+                                                label: root.current-sort-column == 0
+                                                    ? (root.current-sort-ascending ? "名称 ▲" : "名称 ▼")
+                                                    : "按名称";
+                                                checked: root.current-sort-column == 0;
+                                                toggled => {
+                                                    root.ctx-menu-visible = false;
+                                                    if (root.current-sort-column == 0) {
+                                                        root.current-sort-ascending = !root.current-sort-ascending;
+                                                    } else {
+                                                        root.current-sort-column = 0;
+                                                        root.current-sort-ascending = true;
+                                                    }
+                                                    root.sort-column(0, root.current-sort-ascending);
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            y: parent.height - 1px;
+                                            width: parent.width;
+                                            height: 1px;
+                                            background: Theme.border-subtle;
+                                        }
+                                    }
+
+                                    // 精简筛选胶囊子条（支持 6 项筛选多选叠加）
+                                    Rectangle {
+                                        height: 34px;
+                                        background: Theme.surface-subtle;
+
+                                        HorizontalLayout {
+                                            padding-left: 14px;
+                                            padding-right: 12px;
+                                            spacing: 6px;
+                                            alignment: start;
+
+                                            Text {
+                                                text: "筛选";
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                            }
+
+                                            FilterPill {
+                                                y: (parent.height - self.height) / 2;
+                                                label: "7天新装";
+                                                checked: root.filter-recent-7d;
+                                                toggled => {
+                                                    root.ctx-menu-visible = false;
+                                                    root.filter-recent-7d = !root.filter-recent-7d;
+                                                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned, root.filter-traced);
+                                                }
+                                            }
+
+                                            FilterPill {
+                                                y: (parent.height - self.height) / 2;
+                                                label: "体积 > 1GB";
+                                                checked: root.filter-gt-1gb;
+                                                toggled => {
+                                                    root.ctx-menu-visible = false;
+                                                    root.filter-gt-1gb = !root.filter-gt-1gb;
+                                                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned, root.filter-traced);
+                                                }
+                                            }
+
+                                            FilterPill {
+                                                y: (parent.height - self.height) / 2;
+                                                label: "半年未用";
+                                                checked: root.filter-unused-180d;
+                                                toggled => {
+                                                    root.ctx-menu-visible = false;
+                                                    root.filter-unused-180d = !root.filter-unused-180d;
+                                                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned, root.filter-traced);
+                                                }
+                                            }
+
+                                            FilterPill {
+                                                y: (parent.height - self.height) / 2;
+                                                label: "无有效签名";
+                                                checked: root.filter-unsigned;
+                                                toggled => {
+                                                    root.ctx-menu-visible = false;
+                                                    root.filter-unsigned = !root.filter-unsigned;
+                                                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned, root.filter-traced);
+                                                }
+                                            }
+
+                                            FilterPill {
+                                                y: (parent.height - self.height) / 2;
+                                                label: "已追踪";
+                                                checked: root.filter-traced;
+                                                toggled => {
+                                                    root.ctx-menu-visible = false;
+                                                    root.filter-traced = !root.filter-traced;
+                                                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned, root.filter-traced);
+                                                }
+                                            }
+
+                                            FilterPill {
+                                                y: (parent.height - self.height) / 2;
+                                                label: "失效条目";
+                                                checked: root.filter-broken;
+                                                toggled => {
+                                                    root.ctx-menu-visible = false;
+                                                    root.filter-broken = !root.filter-broken;
+                                                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned, root.filter-traced);
+                                                }
+                                            }
+
+                                            if root.filter-recent-7d || root.filter-gt-1gb || root.filter-broken || root.filter-unused-180d || root.filter-unsigned || root.filter-traced : Rectangle {
+                                                y: (parent.height - self.height) / 2;
+                                                height: 22px;
+                                                border-radius: 11px;
+                                                background: clear-f-touch.has-hover ? Theme.teal-soft-bg : transparent;
+
+                                                clear-f-touch := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => {
+                                                        root.ctx-menu-visible = false;
+                                                        root.filter-recent-7d = false;
+                                                        root.filter-gt-1gb = false;
+                                                        root.filter-broken = false;
+                                                        root.filter-unused-180d = false;
+                                                        root.filter-unsigned = false;
+                                                        root.filter-traced = false;
+                                                        root.filter-changed(false, false, false, false, false, false);
+                                                    }
+                                                }
+
+                                                HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+
+                                                    Text {
+                                                        text: "清除筛选";
+                                                        font-size: 11px;
+                                                        font-weight: 600;
+                                                        color: Theme.teal;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            y: parent.height - 1px;
+                                            width: parent.width;
+                                            height: 1px;
+                                            background: Theme.border-subtle;
+                                        }
+                                    }
+
+                                    // 双行可视化虚拟列表
+                                    app-table := AppTable {
+                                        vertical-stretch: 1;
+                                        rows: root.rows;
+                                        current-row <=> root.current-row;
+                                        sort-column <=> root.current-sort-column;
+                                        sort-ascending <=> root.current-sort-ascending;
+
+                                        sort-requested(col, asc) => {
+                                            root.ctx-menu-visible = false;
+                                            root.sort-column(col, asc);
+                                        }
+                                        checked-changed(app-id, checked) => {
+                                            root.ctx-menu-visible = false;
+                                            root.row-checked-changed(app-id, checked);
+                                        }
+                                        row-clicked(row-idx) => {
+                                            root.ctx-menu-visible = false;
+                                            root.row-clicked(row-idx);
+                                        }
+                                        row-double-clicked(app-id) => {
+                                            root.ctx-menu-visible = false;
+                                            root.drawer-open = true;
+                                            root.row-double-clicked(app-id);
+                                        }
+                                        row-right-clicked(app-id, px, py) => {
+                                            root.row-right-clicked(app-id, px, py);
+                                        }
+                                        row-uninstall-clicked(app-id) => {
+                                            root.ctx-menu-visible = false;
+                                            root.uninstall-app-requested(app-id);
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 右侧三标签安全检查器卡片
+                            if root.drawer-open : DetailsDrawer {
+                                width: 326px;
+                                detail: root.detail;
+                                busy: root.busy;
+
+                                close-requested => {
+                                    root.drawer-open = false;
+                                }
+                                copy-text(text) => {
+                                    root.copy-text(text);
+                                }
+                                open-install-dir(app-id) => {
+                                    root.open-install-dir(app-id);
+                                }
+                                open-regedit(app-id) => {
+                                    root.open-regedit(app-id);
+                                }
+                                open-homepage(app-id) => {
+                                    root.open-homepage(app-id);
+                                }
+                                search-online(app-id) => {
+                                    root.search-online(app-id);
+                                }
+                                uninstall-requested(app-id) => {
+                                    root.uninstall-app-requested(app-id);
+                                }
+                                preview-leftovers-requested(app-id) => {
+                                    root.preview-leftovers-requested(app-id);
+                                }
+                                remove-broken-requested(app-id) => {
+                                    root.request-remove-broken(app-id);
+                                }
+                            }
+                        }
+
+                        // 卸载进程树等待条
+                        if root.waiting-uninstall : Rectangle {
+                            height: 38px;
+                            border-radius: 9px;
+                            border-width: 1px;
+                            border-color: Theme.teal-soft-border;
+                            background: Theme.teal-soft-bg;
+
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 10px;
+                                spacing: 10px;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.waiting-uninstall-text;
+                                    color: Theme.teal-soft-text;
+                                    vertical-alignment: center;
+                                    font-size: 12.5px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+
+                                Button {
+                                    text: "取消等待";
+                                    clicked => {
+                                        root.cancel-uninstall-wait();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ---- 视图 1：启动项管理 ----
+                    if root.main-nav-tab == 1 : Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        border-radius: Theme.radius-lg;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        background: Theme.surface;
+                        clip: true;
+
+                        VerticalLayout {
+                            padding: 14px;
+
+                            StartupView {
+                                vertical-stretch: 1;
+                                rows: root.startup-rows;
+                                search-text <=> root.startup-search-text;
+                                filter-index <=> root.startup-filter-index;
+                                selected-index <=> root.startup-selected-index;
+                                loading: root.startup-loading;
+                                total-count: root.startup-total-count;
+                                enabled-count: root.startup-enabled-count;
+                                broken-count: root.startup-broken-count;
+                                detail-title: root.startup-detail-title;
+                                detail-command: root.startup-detail-command;
+                                detail-target-path: root.startup-detail-target-path;
+                                detail-signature: root.startup-detail-signature;
+                                status-text: root.startup-status-text;
+
+                                refresh-requested => { root.startup-refresh-requested(); }
+                                filter-changed(idx) => { root.startup-filter-changed(idx); }
+                                search-changed(txt) => { root.startup-search-changed(txt); }
+                                toggle-enabled-requested(id, enabled) => { root.startup-toggle-enabled-requested(id, enabled); }
+                                delete-requested(id) => { root.startup-delete-requested(id); }
+                                locate-target-requested(id) => { root.startup-locate-target-requested(id); }
+                                copy-text-requested(txt) => { root.copy-text(txt); }
+                                row-selected(idx) => { root.startup-row-selected(idx); }
+                            }
+                        }
+                    }
+
+                    // ---- 视图 2：右键菜单管理 ----
+                    if root.main-nav-tab == 2 : Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        border-radius: Theme.radius-lg;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        background: Theme.surface;
+                        clip: true;
+
+                        VerticalLayout {
+                            padding: 14px;
+
+                            ContextMenuView {
+                                vertical-stretch: 1;
+                                rows: root.cm-rows;
+                                search-text <=> root.cm-search-text;
+                                filter-index <=> root.cm-filter-index;
+                                selected-index <=> root.cm-selected-index;
+                                loading: root.cm-loading;
+                                total-count: root.cm-total-count;
+                                enabled-count: root.cm-enabled-count;
+                                broken-count: root.cm-broken-count;
+                                detail-title: root.cm-detail-title;
+                                detail-reg-path: root.cm-detail-reg-path;
+                                detail-target: root.cm-detail-target;
+                                status-text: root.cm-status-text;
+
+                                refresh-requested => { root.cm-refresh-requested(); }
+                                filter-changed(idx) => { root.cm-filter-changed(idx); }
+                                search-changed(txt) => { root.cm-search-changed(txt); }
+                                toggle-enabled-requested(id, enabled) => { root.cm-toggle-enabled-requested(id, enabled); }
+                                delete-requested(id) => { root.cm-delete-requested(id); }
+                                cleanup-broken-requested => { root.cm-cleanup-broken-requested(); }
+                                copy-text-requested(txt) => { root.copy-text(txt); }
+                                row-selected(idx) => { root.cm-row-selected(idx); }
+                            }
+                        }
+                    }
+                    } // end main content container
+
+                    // 2.3 轻量底部状态条
+                    HorizontalLayout {
+                        spacing: 10px;
+                        height: 20px;
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.status-text;
+                            font-size: 11.5px;
+                            color: Theme.text-muted;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+
+                        if root.portable-mode : Rectangle {
+                            height: 20px;
+                            border-radius: 10px;
+                            background: Theme.emerald-soft-bg;
+
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+
+                                Text {
+                                    text: "便携模式";
+                                    font-size: 10.5px;
+                                    font-weight: 700;
+                                    color: Theme.emerald-soft-text;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // 浮层与独立业务弹窗（全窗口覆盖，保持既有交互与测试 1:1 兼容）
+    // =========================================================================
+
+    // 侧栏「解除文件占用」目标快选弹窗
+    if root.unlocker-picker-visible : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #00000068;
+
+        TouchArea {
+            clicked => {
+                root.unlocker-picker-visible = false;
             }
         }
 
         Rectangle {
-            vertical-stretch: 1;
-
-            VerticalLayout {
-                visible: root.main-nav-tab == 0;
-                width: 100%;
-                height: 100%;
-                spacing: 8px;
-
-        // 1. 顶部工具栏
-        HorizontalBox {
-            padding: 0;
-            spacing: 8px;
-
-            LineEdit {
-                horizontal-stretch: 1;
-                text <=> root.search-text;
-                placeholder-text: "搜索 名称 / 发布者 / 包 ID …";
-                edited(text) => {
-                    root.ctx-menu-visible = false;
-                    root.search-changed(text);
-                }
-            }
-
-            Text {
-                text: "已勾选 " + root.checked-count + " 项";
-                vertical-alignment: center;
-                font-size: 12.5px;
-                color: root.checked-count > 0
-                    ? Palette.accent-background
-                    : (root.dark ? #9CA3AF : #6B7280);
-            }
-
-            Button {
-                text: root.batch-button-text;
-                enabled: !root.busy && root.batch-button-enabled;
-                clicked => {
-                    root.ctx-menu-visible = false;
-                    root.batch-open-requested();
-                }
-            }
-
-            Button {
-                text: "刷新";
-                enabled: !root.busy;
-                clicked => {
-                    root.ctx-menu-visible = false;
-                    root.refresh-clicked();
-                }
-            }
-
-            Button {
-                text: "卸载";
-                primary: true;
-                enabled: !root.busy && root.current-row >= 0;
-                clicked => {
-                    root.ctx-menu-visible = false;
-                    root.uninstall-clicked(root.current-row);
-                }
-            }
-
-            Button {
-                text: "强制清理…";
-                enabled: !root.busy;
-                clicked => {
-                    root.ctx-menu-visible = false;
-                    root.force-clean-open-requested();
-                }
-            }
-
-            Button {
-                text: "安装并追踪…";
-                enabled: !root.busy;
-                clicked => {
-                    root.ctx-menu-visible = false;
-                    root.trace-open-requested();
-                }
-            }
-
-            Button {
-                text: root.hunter-is-picking ? "正在拾取…" : "⊕ 猎人模式";
-                enabled: !root.busy && !root.hunter-is-picking;
-                clicked => {
-                    root.ctx-menu-visible = false;
-                    root.hunter-pick-requested();
-                }
-            }
-
-            Button {
-                text: "撤销中心";
-                clicked => {
-                    root.ctx-menu-visible = false;
-                    root.undo-open-requested();
-                }
-            }
-
-            Button {
-                text: root.export-busy ? "正在导出…" : "导出报告";
-                enabled: !root.busy && !root.export-busy;
-                clicked => {
-                    root.ctx-menu-visible = false;
-                    root.export-open-requested();
-                }
-            }
-
-            Button {
-                text: "设置";
-                clicked => {
-                    root.ctx-menu-visible = false;
-                    root.settings-open-requested();
-                }
-            }
-
-            Button {
-                text: root.drawer-open ? "收起详情" : "详情面板";
-                clicked => {
-                    root.drawer-open = !root.drawer-open;
-                }
-            }
-        }
-
-        // 启动崩溃恢复横幅（检测到未完成 Pending 事务）
-        if root.undo-has-pending-crash : Rectangle {
-            height: 40px;
-            border-radius: 6px;
+            width: min(460px, root.width - 48px);
+            height: unlock-pick-box.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 12px;
             border-width: 1px;
-            border-color: #D97706;
-            background: root.dark ? #451A03 : #FFFBEB;
+            border-color: Theme.border;
+            background: Theme.surface;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000040;
 
-            HorizontalBox {
-                padding-left: 12px;
-                padding-right: 12px;
-                padding-top: 4px;
-                padding-bottom: 4px;
-                spacing: 8px;
+            TouchArea { }
 
-                Text {
-                    horizontal-stretch: 1;
-                    text: "⚠ " + root.undo-pending-crash-summary;
-                    color: root.dark ? #FCD34D : #92400E;
-                    font-size: 12.5px;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
+            unlock-pick-box := VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
 
-                Button {
-                    text: "继续完成";
-                    enabled: !root.undo-busy;
-                    clicked => {
-                        root.undo-resume-pending-requested(root.undo-pending-crash-tx-id);
+                HorizontalLayout {
+                    spacing: 10px;
+
+                    Rectangle {
+                        width: 34px;
+                        height: 34px;
+                        border-radius: 9px;
+                        background: Theme.teal-soft-bg;
+                        border-width: 1px;
+                        border-color: Theme.teal-soft-border;
+
+                        VectorIcon {
+                            x: 9px;
+                            y: 9px;
+                            icon-size: 16px;
+                            path-data: Icons.unlock;
+                            stroke-color: Theme.teal;
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+
+                        Text {
+                            text: "解除文件占用";
+                            font-size: 15.5px;
+                            font-weight: 700;
+                            color: Theme.text-heading;
+                        }
+
+                        Text {
+                            text: "三通道探测（Restart Manager + 防死锁全局句柄 + DLL/内存映射）";
+                            font-size: 11.5px;
+                            color: Theme.text-muted;
+                            wrap: word-wrap;
+                        }
                     }
                 }
 
-                Button {
-                    text: "整单回滚";
-                    enabled: !root.undo-busy;
-                    clicked => {
-                        root.undo-rollback-pending-requested(root.undo-pending-crash-tx-id);
+                VerticalLayout {
+                    spacing: 8px;
+
+                    HeaderActionButton {
+                        label: "选择被占用的文件（.dll / .exe / 任意文件）";
+                        icon-path: Icons.scan;
+                        active-soft: true;
+                        clicked => {
+                            root.unlocker-picker-visible = false;
+                            root.unlocker-pick-file-requested();
+                        }
                     }
-                }
 
-                Button {
-                    text: "打开撤销中心";
-                    clicked => {
-                        root.undo-open-requested();
+                    HeaderActionButton {
+                        label: "选择被占用的文件夹";
+                        icon-path: Icons.folder;
+                        clicked => {
+                            root.unlocker-picker-visible = false;
+                            root.unlocker-pick-folder-requested();
+                        }
                     }
-                }
-            }
-        }
 
-        // 2. 顶部 6 个分类标签页（计数之和严格等于总扫描条目数）
-        HorizontalLayout {
-            spacing: 6px;
-            alignment: start;
-
-            CategoryTab {
-                label: "全部应用";
-                count: root.count-apps;
-                active: root.active-category == 0;
-                clicked => {
-                    root.ctx-menu-visible = false;
-                    root.active-category = 0;
-                    root.category-changed(0);
-                }
-            }
-
-            CategoryTab {
-                label: "系统组件";
-                count: root.count-system;
-                active: root.active-category == 1;
-                clicked => {
-                    root.ctx-menu-visible = false;
-                    root.active-category = 1;
-                    root.category-changed(1);
-                }
-            }
-
-            CategoryTab {
-                label: "Windows 商店";
-                count: root.count-store;
-                active: root.active-category == 2;
-                clicked => {
-                    root.ctx-menu-visible = false;
-                    root.active-category = 2;
-                    root.category-changed(2);
-                }
-            }
-
-            CategoryTab {
-                label: "绿色便携";
-                count: root.count-portable;
-                active: root.active-category == 3;
-                clicked => {
-                    root.ctx-menu-visible = false;
-                    root.active-category = 3;
-                    root.category-changed(3);
-                }
-            }
-
-            CategoryTab {
-                label: "隐藏与更新";
-                count: root.count-hidden;
-                active: root.active-category == 4;
-                clicked => {
-                    root.ctx-menu-visible = false;
-                    root.active-category = 4;
-                    root.category-changed(4);
-                }
-            }
-
-            CategoryTab {
-                label: "失效条目";
-                count: root.count-broken;
-                active: root.active-category == 5;
-                alert-accent: true;
-                clicked => {
-                    root.ctx-menu-visible = false;
-                    root.active-category = 5;
-                    root.category-changed(5);
-                }
-            }
-        }
-
-        // 3. 快捷筛选胶囊（可多选叠加，配合搜索与当前标签页生效）
-        HorizontalLayout {
-            spacing: 6px;
-            alignment: start;
-
-            Text {
-                text: "筛选:";
-                font-size: 12px;
-                color: root.dark ? #9CA3AF : #6B7280;
-                vertical-alignment: center;
-            }
-
-            FilterPill {
-                label: "最近 7 天安装";
-                checked: root.filter-recent-7d;
-                toggled => {
-                    root.ctx-menu-visible = false;
-                    root.filter-recent-7d = !root.filter-recent-7d;
-                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned, root.filter-traced);
-                }
-            }
-
-            FilterPill {
-                label: "体积 > 1GB";
-                checked: root.filter-gt-1gb;
-                toggled => {
-                    root.ctx-menu-visible = false;
-                    root.filter-gt-1gb = !root.filter-gt-1gb;
-                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned, root.filter-traced);
-                }
-            }
-
-            FilterPill {
-                label: "失效条目";
-                checked: root.filter-broken;
-                toggled => {
-                    root.ctx-menu-visible = false;
-                    root.filter-broken = !root.filter-broken;
-                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned, root.filter-traced);
-                }
-            }
-
-            // 策略：仅针对明确具有最近使用时间戳且距今 > 180 天的条目生效，避免尚未采集成熟的条目被误筛
-            FilterPill {
-                label: "半年未用";
-                checked: root.filter-unused-180d;
-                toggled => {
-                    root.ctx-menu-visible = false;
-                    root.filter-unused-180d = !root.filter-unused-180d;
-                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned, root.filter-traced);
-                }
-            }
-
-            // 策略：仅针对 WinTrust 已完成校验且结果为无签名或签名无效的条目生效（Unknown 不计入）
-            FilterPill {
-                label: "无有效签名";
-                checked: root.filter-unsigned;
-                toggled => {
-                    root.ctx-menu-visible = false;
-                    root.filter-unsigned = !root.filter-unsigned;
-                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned, root.filter-traced);
-                }
-            }
-
-            FilterPill {
-                label: "已追踪";
-                checked: root.filter-traced;
-                enabled-pill: true;
-                toggled => {
-                    root.ctx-menu-visible = false;
-                    root.filter-traced = !root.filter-traced;
-                    root.filter-changed(root.filter-recent-7d, root.filter-gt-1gb, root.filter-broken, root.filter-unused-180d, root.filter-unsigned, root.filter-traced);
-                }
-            }
-
-            if root.filter-recent-7d || root.filter-gt-1gb || root.filter-broken || root.filter-unused-180d || root.filter-unsigned || root.filter-traced : Rectangle {
-                height: 24px;
-                border-radius: 12px;
-                background: clear-touch.has-hover
-                    ? (root.dark ? #FFFFFF14 : #0000000D)
-                    : transparent;
-
-                clear-touch := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => {
-                        root.ctx-menu-visible = false;
-                        root.filter-recent-7d = false;
-                        root.filter-gt-1gb = false;
-                        root.filter-broken = false;
-                        root.filter-unused-180d = false;
-                        root.filter-unsigned = false;
-                        root.filter-traced = false;
-                        root.filter-changed(false, false, false, false, false, false);
+                    if root.detail.has-selection && root.detail.install-location-exists : HeaderActionButton {
+                        label: "检测当前选中软件目录：" + root.detail.name;
+                        icon-path: Icons.unlock;
+                        clicked => {
+                            root.unlocker-picker-visible = false;
+                            root.unlocker-open-selected-dir-requested();
+                        }
                     }
                 }
 
                 HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
+                    alignment: end;
 
-                    Text {
-                        text: "清除筛选";
-                        font-size: 11.5px;
-                        color: Palette.accent-background;
-                        vertical-alignment: center;
-                    }
-                }
-            }
-        }
-
-        // 4. 主工作区：左侧虚拟化表格 + 右侧可折叠详情抽屉
-        HorizontalLayout {
-            vertical-stretch: 1;
-            spacing: 8px;
-
-            app-table := AppTable {
-                horizontal-stretch: 1;
-                rows: root.rows;
-                current-row <=> root.current-row;
-                sort-column <=> root.current-sort-column;
-                sort-ascending <=> root.current-sort-ascending;
-
-                sort-requested(col, asc) => {
-                    root.ctx-menu-visible = false;
-                    root.sort-column(col, asc);
-                }
-                checked-changed(app-id, checked) => {
-                    root.ctx-menu-visible = false;
-                    root.row-checked-changed(app-id, checked);
-                }
-                row-clicked(row-idx) => {
-                    root.ctx-menu-visible = false;
-                    root.row-clicked(row-idx);
-                }
-                row-double-clicked(app-id) => {
-                    root.ctx-menu-visible = false;
-                    root.drawer-open = true;
-                    root.row-double-clicked(app-id);
-                }
-                row-right-clicked(app-id, px, py) => {
-                    root.row-right-clicked(app-id, px, py);
-                }
-            }
-
-            if root.drawer-open : DetailsDrawer {
-                horizontal-stretch: 0.42;
-                min-width: 240px;
-                max-width: 360px;
-                detail: root.detail;
-                busy: root.busy;
-
-                close-requested => {
-                    root.drawer-open = false;
-                }
-                copy-text(text) => {
-                    root.copy-text(text);
-                }
-                open-install-dir(app-id) => {
-                    root.open-install-dir(app-id);
-                }
-                open-regedit(app-id) => {
-                    root.open-regedit(app-id);
-                }
-                open-homepage(app-id) => {
-                    root.open-homepage(app-id);
-                }
-                search-online(app-id) => {
-                    root.search-online(app-id);
-                }
-                uninstall-requested(app-id) => {
-                    root.uninstall-app-requested(app-id);
-                }
-                preview-leftovers-requested(app-id) => {
-                    root.preview-leftovers-requested(app-id);
-                }
-                remove-broken-requested(app-id) => {
-                    root.request-remove-broken(app-id);
-                }
-            }
-        }
-
-        if root.waiting-uninstall : Rectangle {
-            height: 36px;
-            border-radius: 6px;
-            border-width: 1px;
-            border-color: Palette.accent-background;
-            background: root.dark ? #1E293B : #EFF6FF;
-
-            HorizontalBox {
-                padding-left: 12px;
-                padding-right: 12px;
-                padding-top: 4px;
-                padding-bottom: 4px;
-                spacing: 8px;
-
-                Text {
-                    horizontal-stretch: 1;
-                    text: root.waiting-uninstall-text;
-                    vertical-alignment: center;
-                    font-size: 12.5px;
-                    overflow: elide;
-                }
-
-                Button {
-                    text: "取消等待";
-                    clicked => {
-                        root.cancel-uninstall-wait();
-                    }
-                }
-            }
-        }
-        } // end main-nav-tab == 0
-
-            if root.main-nav-tab == 1 : StartupView {
-                width: 100%;
-                height: 100%;
-                rows: root.startup-rows;
-                search-text <=> root.startup-search-text;
-                filter-index <=> root.startup-filter-index;
-                selected-index <=> root.startup-selected-index;
-                loading: root.startup-loading;
-                total-count: root.startup-total-count;
-                enabled-count: root.startup-enabled-count;
-                broken-count: root.startup-broken-count;
-                detail-title: root.startup-detail-title;
-                detail-command: root.startup-detail-command;
-                detail-target-path: root.startup-detail-target-path;
-                detail-signature: root.startup-detail-signature;
-                status-text: root.startup-status-text;
-
-                refresh-requested => { root.startup-refresh-requested(); }
-                filter-changed(idx) => { root.startup-filter-changed(idx); }
-                search-changed(txt) => { root.startup-search-changed(txt); }
-                toggle-enabled-requested(id, enabled) => { root.startup-toggle-enabled-requested(id, enabled); }
-                delete-requested(id) => { root.startup-delete-requested(id); }
-                locate-target-requested(id) => { root.startup-locate-target-requested(id); }
-                copy-text-requested(txt) => { root.copy-text(txt); }
-                row-selected(idx) => { root.startup-row-selected(idx); }
-            }
-
-            if root.main-nav-tab == 2 : ContextMenuView {
-                width: 100%;
-                height: 100%;
-                rows: root.cm-rows;
-                search-text <=> root.cm-search-text;
-                filter-index <=> root.cm-filter-index;
-                selected-index <=> root.cm-selected-index;
-                loading: root.cm-loading;
-                total-count: root.cm-total-count;
-                enabled-count: root.cm-enabled-count;
-                broken-count: root.cm-broken-count;
-                detail-title: root.cm-detail-title;
-                detail-reg-path: root.cm-detail-reg-path;
-                detail-target: root.cm-detail-target;
-                status-text: root.cm-status-text;
-
-                refresh-requested => { root.cm-refresh-requested(); }
-                filter-changed(idx) => { root.cm-filter-changed(idx); }
-                search-changed(txt) => { root.cm-search-changed(txt); }
-                toggle-enabled-requested(id, enabled) => { root.cm-toggle-enabled-requested(id, enabled); }
-                delete-requested(id) => { root.cm-delete-requested(id); }
-                cleanup-broken-requested => { root.cm-cleanup-broken-requested(); }
-                copy-text-requested(txt) => { root.copy-text(txt); }
-                row-selected(idx) => { root.cm-row-selected(idx); }
-            }
-        }
-
-        HorizontalLayout {
-            spacing: 8px;
-
-            Text {
-                horizontal-stretch: 1;
-                text: root.status-text;
-                color: #888;
-                overflow: elide;
-                vertical-alignment: center;
-            }
-
-            if root.portable-mode : Rectangle {
-                height: 20px;
-                border-radius: 10px;
-                background: root.dark ? #14532D : #DCFCE7;
-
-                HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
-
-                    Text {
-                        text: "便携模式";
-                        font-size: 11px;
-                        font-weight: 700;
-                        color: root.dark ? #86EFAC : #15803D;
-                        vertical-alignment: center;
+                    Button {
+                        text: "取消";
+                        clicked => {
+                            root.unlocker-picker-visible = false;
+                        }
                     }
                 }
             }
@@ -1286,30 +2414,38 @@ export component AppWindow inherits Window {
         }
 
         Rectangle {
-            width: 196px;
+            width: 204px;
             height: menu-layout.preferred-height;
             x: max(8px, min(root.ctx-menu-x, root.width - self.width - 8px));
             y: max(8px, min(root.ctx-menu-y, root.height - self.height - 8px));
-            border-radius: 6px;
+            border-radius: 9px;
             border-width: 1px;
-            border-color: root.dark ? #FFFFFF24 : #0000001C;
-            background: root.dark ? #262830 : #FFFFFF;
-            drop-shadow-blur: 14px;
+            border-color: Theme.border;
+            background: Theme.surface;
+            drop-shadow-blur: 18px;
             drop-shadow-color: #00000038;
 
-            // 拦截菜单内部点击，避免冒泡到外部关闭层
             TouchArea { }
 
             menu-layout := VerticalLayout {
-                padding: 4px;
+                padding: 5px;
                 spacing: 2px;
 
                 ContextMenuItem {
-                    label: "卸载";
+                    label: "安全卸载";
                     enabled-item: !root.busy && root.ctx-menu-can-uninstall;
                     clicked => {
                         root.ctx-menu-visible = false;
                         root.uninstall-app-requested(root.ctx-menu-app-id);
+                    }
+                }
+
+                ContextMenuItem {
+                    label: "预览残留扫描";
+                    enabled-item: !root.busy && root.ctx-menu-app-id >= 0;
+                    clicked => {
+                        root.ctx-menu-visible = false;
+                        root.preview-leftovers-requested(root.ctx-menu-app-id);
                     }
                 }
 
@@ -1351,7 +2487,7 @@ export component AppWindow inherits Window {
 
                 Rectangle {
                     height: 1px;
-                    background: root.dark ? #FFFFFF14 : #00000010;
+                    background: Theme.border-subtle;
                 }
 
                 ContextMenuItem {
@@ -1381,12 +2517,12 @@ export component AppWindow inherits Window {
             height: broken-box.preferred-height;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            border-radius: 8px;
+            border-radius: 11px;
             border-width: 1px;
-            border-color: Palette.border;
-            background: Palette.background;
-            drop-shadow-blur: 18px;
-            drop-shadow-color: #00000040;
+            border-color: Theme.border;
+            background: Theme.surface;
+            drop-shadow-blur: 22px;
+            drop-shadow-color: #00000044;
 
             broken-box := VerticalBox {
                 padding: 18px;
@@ -1396,21 +2532,22 @@ export component AppWindow inherits Window {
                     text: "确认删除失效条目 — " + root.broken-dialog-app-name;
                     font-size: 15px;
                     font-weight: 700;
+                    color: Theme.text-heading;
                     wrap: word-wrap;
                 }
 
                 Text {
                     text: "该条目的主卸载程序已丢失且安装目录不存在（或未配置）。确认后将只删除其自身的 Uninstall 注册表子键，不会删除父键或其它软件记录。";
                     font-size: 12.5px;
-                    color: root.dark ? #CBD5E1 : #475569;
+                    color: Theme.text-secondary;
                     wrap: word-wrap;
                 }
 
                 Rectangle {
-                    border-radius: 6px;
+                    border-radius: 8px;
                     border-width: 1px;
-                    border-color: root.dark ? #FFFFFF18 : #00000014;
-                    background: root.dark ? #FFFFFF06 : #00000004;
+                    border-color: Theme.border;
+                    background: Theme.surface-subtle;
 
                     VerticalLayout {
                         padding: 10px;
@@ -1422,11 +2559,12 @@ export component AppWindow inherits Window {
                                 text: "将删除的注册表路径：";
                                 font-size: 11px;
                                 font-weight: 600;
-                                color: root.dark ? #FCA5A5 : #B91C1C;
+                                color: Theme.rose-soft-text;
                             }
                             Text {
                                 text: root.broken-dialog-registry-path;
                                 font-size: 11.5px;
+                                color: Theme.text-primary;
                                 wrap: word-wrap;
                             }
                         }
@@ -1437,11 +2575,12 @@ export component AppWindow inherits Window {
                                 text: "删除前自动导出 .reg 备份路径：";
                                 font-size: 11px;
                                 font-weight: 600;
-                                color: root.dark ? #93C5FD : #005A9E;
+                                color: Theme.teal-soft-text;
                             }
                             Text {
                                 text: root.broken-dialog-backup-path;
                                 font-size: 11.5px;
+                                color: Theme.text-primary;
                                 wrap: word-wrap;
                             }
                         }
@@ -1451,7 +2590,7 @@ export component AppWindow inherits Window {
                 if root.broken-dialog-needs-elevation : Text {
                     text: "提示：该条目位于 HKLM 系统作用域，确认后将按需请求管理员提权（UAC）。";
                     font-size: 11.5px;
-                    color: root.dark ? #FCD34D : #B45309;
+                    color: Theme.amber-soft-text;
                     wrap: word-wrap;
                 }
 
@@ -1492,12 +2631,12 @@ export component AppWindow inherits Window {
             height: min(440px, root.height - 48px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            border-radius: 8px;
+            border-radius: 11px;
             border-width: 1px;
-            border-color: Palette.border;
-            background: Palette.background;
-            drop-shadow-blur: 18px;
-            drop-shadow-color: #00000040;
+            border-color: Theme.border;
+            background: Theme.surface;
+            drop-shadow-blur: 22px;
+            drop-shadow-color: #00000044;
 
             VerticalBox {
                 padding: 16px;
@@ -1507,6 +2646,7 @@ export component AppWindow inherits Window {
                     text: "检测到占用进程 — " + root.locker-app-name;
                     font-size: 15px;
                     font-weight: 700;
+                    color: Theme.text-heading;
                     overflow: elide;
                 }
 
@@ -1514,22 +2654,21 @@ export component AppWindow inherits Window {
                     text: "以下进程或服务正在占用目标安装目录或卸载器，建议先关闭后再继续卸载（系统关键进程已自动锁定禁止关闭）：";
                     wrap: word-wrap;
                     font-size: 12px;
-                    color: #888;
+                    color: Theme.text-muted;
                 }
 
                 Rectangle {
                     vertical-stretch: 1;
                     border-width: 1px;
-                    border-color: Palette.border;
-                    border-radius: 4px;
+                    border-color: Theme.border;
+                    border-radius: 8px;
+                    background: Theme.surface-subtle;
                     clip: true;
 
                     ListView {
                         for item[idx] in root.locker-rows : Rectangle {
                             height: 46px;
-                            background: mod(idx, 2) == 0
-                                ? transparent
-                                : (Palette.color-scheme == ColorScheme.dark ? #FFFFFF06 : #00000005);
+                            background: mod(idx, 2) == 0 ? transparent : Theme.surface;
 
                             HorizontalLayout {
                                 padding-left: 10px;
@@ -1555,12 +2694,13 @@ export component AppWindow inherits Window {
                                             text: item.name + " (PID " + item.pid + ") · " + item.app-type;
                                             font-size: 12.5px;
                                             font-weight: 600;
+                                            color: Theme.text-primary;
                                             overflow: elide;
                                         }
                                         if item.critical : Text {
                                             text: "[系统关键进程禁止关闭]";
                                             font-size: 11px;
-                                            color: #EF4444;
+                                            color: Theme.rose;
                                             vertical-alignment: center;
                                         }
                                     }
@@ -1568,7 +2708,7 @@ export component AppWindow inherits Window {
                                     Text {
                                         text: item.path;
                                         font-size: 11px;
-                                        color: #888;
+                                        color: Theme.text-muted;
                                         overflow: elide;
                                     }
                                 }
@@ -1621,11 +2761,11 @@ export component AppWindow inherits Window {
             height: min(460px, root.height - 48px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            border-radius: 8px;
+            border-radius: 11px;
             border-width: 1px;
-            border-color: Palette.border;
-            background: Palette.background;
-            drop-shadow-blur: 18px;
+            border-color: Theme.border;
+            background: Theme.surface;
+            drop-shadow-blur: 22px;
             drop-shadow-color: #00000044;
 
             VerticalBox {
@@ -1636,15 +2776,15 @@ export component AppWindow inherits Window {
                     text: "卸载程序已缺失或无效 — " + root.broken-uninstaller-app-name;
                     font-size: 15px;
                     font-weight: 700;
-                    color: Palette.color-scheme == ColorScheme.dark ? #FCA5A5 : #B91C1C;
+                    color: Theme.rose-soft-text;
                     overflow: elide;
                 }
 
                 Rectangle {
-                    border-radius: 6px;
+                    border-radius: 8px;
                     border-width: 1px;
-                    border-color: Palette.border;
-                    background: Palette.color-scheme == ColorScheme.dark ? #FFFFFF08 : #F9FAFB;
+                    border-color: Theme.border;
+                    background: Theme.surface-subtle;
 
                     VerticalLayout {
                         padding: 10px;
@@ -1653,25 +2793,25 @@ export component AppWindow inherits Window {
                             text: "检测结论：" + root.broken-uninstaller-reason;
                             font-size: 12px;
                             font-weight: 600;
-                            color: Palette.color-scheme == ColorScheme.dark ? #FCA5A5 : #B91C1C;
+                            color: Theme.rose-soft-text;
                             wrap: word-wrap;
                         }
                         Text {
                             text: "原卸载命令：" + root.broken-uninstaller-command;
                             font-size: 11px;
-                            color: Palette.color-scheme == ColorScheme.dark ? #9CA3AF : #6B7280;
+                            color: Theme.text-muted;
                             wrap: word-wrap;
                         }
                         if root.broken-uninstaller-install-location != "" : Text {
                             text: "安装目录：" + root.broken-uninstaller-install-location;
                             font-size: 11px;
-                            color: Palette.color-scheme == ColorScheme.dark ? #9CA3AF : #6B7280;
+                            color: Theme.text-muted;
                             overflow: elide;
                         }
                         if root.broken-uninstaller-registry-path != "" : Text {
                             text: "注册表键：" + root.broken-uninstaller-registry-path;
                             font-size: 11px;
-                            color: Palette.color-scheme == ColorScheme.dark ? #9CA3AF : #6B7280;
+                            color: Theme.text-muted;
                             overflow: elide;
                         }
                     }
@@ -1679,17 +2819,17 @@ export component AppWindow inherits Window {
 
                 Rectangle {
                     vertical-stretch: 1;
-                    border-radius: 6px;
+                    border-radius: 8px;
                     border-width: 1px;
-                    border-color: #F59E0B;
-                    background: Palette.color-scheme == ColorScheme.dark ? #78350F38 : #FFFBEB;
+                    border-color: Theme.amber-soft-border;
+                    background: Theme.amber-soft-bg;
 
                     HorizontalLayout {
                         padding: 12px;
                         Text {
                             text: root.broken-uninstaller-warning;
                             font-size: 12px;
-                            color: Palette.color-scheme == ColorScheme.dark ? #FDE68A : #92400E;
+                            color: Theme.amber-soft-text;
                             wrap: word-wrap;
                             vertical-alignment: center;
                         }
@@ -1740,11 +2880,11 @@ export component AppWindow inherits Window {
             height: min(270px, root.height - 48px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            border-radius: 8px;
+            border-radius: 11px;
             border-width: 1px;
-            border-color: Palette.border;
-            background: Palette.background;
-            drop-shadow-blur: 18px;
+            border-color: Theme.border;
+            background: Theme.surface;
+            drop-shadow-blur: 22px;
             drop-shadow-color: #00000044;
 
             VerticalBox {
@@ -1755,7 +2895,7 @@ export component AppWindow inherits Window {
                     text: root.incomplete-dialog-title;
                     font-size: 15px;
                     font-weight: 700;
-                    color: Palette.color-scheme == ColorScheme.dark ? #FCD34D : #B45309;
+                    color: Theme.amber-soft-text;
                     overflow: elide;
                 }
 
@@ -1763,7 +2903,7 @@ export component AppWindow inherits Window {
                     vertical-stretch: 1;
                     text: root.incomplete-dialog-message;
                     font-size: 12.5px;
-                    color: Palette.foreground;
+                    color: Theme.text-primary;
                     wrap: word-wrap;
                     vertical-alignment: center;
                 }
@@ -1999,11 +3139,11 @@ export component AppWindow inherits Window {
             height: export-box.preferred-height;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            border-radius: 8px;
+            border-radius: 11px;
             border-width: 1px;
-            border-color: Palette.border;
-            background: Palette.background;
-            drop-shadow-blur: 18px;
+            border-color: Theme.border;
+            background: Theme.surface;
+            drop-shadow-blur: 22px;
             drop-shadow-color: #00000044;
 
             export-box := VerticalBox {
@@ -2014,13 +3154,13 @@ export component AppWindow inherits Window {
                     text: "导出软件清单报告";
                     font-size: 15.5px;
                     font-weight: 700;
-                    color: Palette.foreground;
+                    color: Theme.text-heading;
                 }
 
                 Text {
                     text: "选择导出范围与格式（CSV / JSON / 单文件离线 HTML 含图标且适配打印）：";
                     font-size: 12px;
-                    color: root.dark ? #9CA3AF : #6B7280;
+                    color: Theme.text-muted;
                     wrap: word-wrap;
                 }
 

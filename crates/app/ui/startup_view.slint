@@ -1,4 +1,5 @@
 import { Button, LineEdit, ListView, Palette, VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { Theme } from "./theme.slint";
 
 export struct StartupRowUi {
     row-id: string,
@@ -20,15 +21,13 @@ component StartupFilterPill inherits Rectangle {
     in property <bool> active: false;
     callback clicked();
 
-    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
-
     height: 28px;
-    border-radius: 14px;
+    border-radius: 7px;
     border-width: 1px;
-    border-color: root.active ? Palette.accent-background : Palette.border;
+    border-color: root.active ? Theme.pill-active-bg : Theme.border;
     background: root.active
-        ? (root.dark ? #1E3A5F : #E0EFFE)
-        : (touch.has-hover ? (root.dark ? #FFFFFF0D : #00000008) : transparent);
+        ? Theme.pill-active-bg
+        : (touch.has-hover ? Theme.surface-hover : Theme.surface-subtle);
 
     touch := TouchArea {
         mouse-cursor: pointer;
@@ -44,10 +43,8 @@ component StartupFilterPill inherits Rectangle {
         Text {
             text: root.label;
             font-size: 12px;
-            font-weight: root.active ? 600 : 400;
-            color: root.active
-                ? (root.dark ? #93C5FD : #005A9E)
-                : Palette.foreground;
+            font-weight: root.active ? 600 : 500;
+            color: root.active ? Theme.pill-active-text : Theme.text-secondary;
             vertical-alignment: center;
         }
     }

@@ -721,6 +721,18 @@ pub fn pick_installer_dialog(owner_hwnd_raw: Option<isize>) -> Result<Option<Pat
     )
 }
 
+/// 弹出 Windows 原生「选择被占用文件」对话框（供侧栏「解除文件占用」使用）。
+#[allow(dead_code)]
+pub fn pick_unlock_file_dialog(owner_hwnd_raw: Option<isize>) -> Result<Option<PathBuf>, String> {
+    run_file_open_dialog(owner_hwnd_raw, false, "选择要解除占用的文件")
+}
+
+/// 弹出 Windows 原生「选择被占用文件夹」对话框（供侧栏「解除文件占用」使用）。
+#[allow(dead_code)]
+pub fn pick_unlock_folder_dialog(owner_hwnd_raw: Option<isize>) -> Result<Option<PathBuf>, String> {
+    run_file_open_dialog(owner_hwnd_raw, true, "选择要解除占用的文件夹")
+}
+
 struct ComStaGuard(bool);
 
 impl ComStaGuard {

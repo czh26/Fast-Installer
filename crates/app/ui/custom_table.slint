@@ -1,4 +1,5 @@
 import { ListView, Palette } from "std-widgets.slint";
+import { Theme } from "./theme.slint";
 
 // row-status 状态常量约定：
 // 0: 普通条目
@@ -15,6 +16,9 @@ export struct AppRowUi {
     publisher: string,
     version: string,
     size-text: string,
+    size-ratio: float,
+    is-large: bool,
+    is-unused-180d: bool,
     install-date: string,
     date-inferred: bool,
     last-used-date: string,
@@ -23,65 +27,30 @@ export struct AppRowUi {
     row-status: int,
 }
 
-component TableHeaderCell inherits Rectangle {
-    in property <string> title;
-    in property <int> col-index;
-    in property <int> active-sort-column: -1;
-    in property <bool> sort-ascending: true;
-    in property <TextHorizontalAlignment> alignment: TextHorizontalAlignment.left;
-    in property <bool> show-divider: true;
-    callback clicked();
+component RowBadge inherits Rectangle {
+    in property <string> label;
+    in property <color> bg;
+    in property <color> fg;
 
-    height: 34px;
-    background: touch.pressed
-        ? (Palette.color-scheme == ColorScheme.dark ? #FFFFFF1A : #00000014)
-        : touch.has-hover
-            ? (Palette.color-scheme == ColorScheme.dark ? #FFFFFF10 : #0000000A)
-            : transparent;
-
-    touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => {
-            root.clicked();
-        }
-    }
+    height: 18px;
+    border-radius: 5px;
+    background: root.bg;
 
     HorizontalLayout {
-        padding-left: 8px;
-        padding-right: 8px;
-        spacing: 4px;
+        padding-left: 6px;
+        padding-right: 6px;
 
         Text {
-            horizontal-stretch: 1;
-            text: root.title;
-            font-size: 12px;
-            font-weight: 600;
-            color: root.active-sort-column == root.col-index
-                ? Palette.foreground
-                : (Palette.color-scheme == ColorScheme.dark ? #B8B8C2 : #555760);
-            vertical-alignment: center;
-            horizontal-alignment: root.alignment;
-            overflow: elide;
-        }
-
-        if root.active-sort-column == root.col-index : Text {
-            text: root.sort-ascending ? "▲" : "▼";
+            text: root.label;
             font-size: 10px;
-            color: Palette.accent-background;
+            font-weight: 600;
+            color: root.fg;
             vertical-alignment: center;
         }
-    }
-
-    if root.show-divider : Rectangle {
-        x: parent.width - 1px;
-        y: 8px;
-        width: 1px;
-        height: parent.height - 16px;
-        background: Palette.color-scheme == ColorScheme.dark ? #FFFFFF14 : #00000012;
     }
 }
 
-component AppTableRow inherits Rectangle {
+component AppRichRow inherits Rectangle {
     in property <AppRowUi> item;
     in property <bool> selected: false;
     in property <bool> even: true;
@@ -90,54 +59,32 @@ component AppTableRow inherits Rectangle {
     callback row-double-clicked();
     callback row-right-clicked(length, length);
     callback checked-toggled(bool);
+    callback quick-uninstall-clicked();
 
-    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    private property <bool> is-broken: root.item.row-status == 2;
+    private property <string> sub-line:
+        (root.item.publisher != "" ? root.item.publisher : "未知发布者")
+        + (root.item.version != "" ? (" · v" + root.item.version) : "")
+        + (root.item.source-badge != "" ? (" · " + root.item.source-badge) : "");
 
-    pure function status-bar-color(status: int) -> brush {
-        if (status == 1) { return #10B981; }
-        if (status == 2) { return #EF4444; }
-        if (status == 3) { return #F59E0B; }
-        if (status == 4) { return #3B82F6; }
-        return transparent;
-    }
-
-    pure function status-tint-color(status: int) -> brush {
-        if (status == 1) { return #10B98114; }
-        if (status == 2) { return #EF444416; }
-        if (status == 3) { return #F59E0B14; }
-        if (status == 4) { return #3B82F614; }
-        return transparent;
-    }
-
-    height: 36px;
+    height: 60px;
     background: root.selected
-        ? (row-touch.has-hover
-            ? (root.dark ? #2563EB48 : #0078D42C)
-            : (root.dark ? #2563EB36 : #0078D420))
-        : row-touch.pressed
-            ? (root.dark ? #FFFFFF18 : #00000014)
-            : row-touch.has-hover
-                ? (root.dark ? #FFFFFF0F : #0000000A)
-                : root.item.row-status != 0
-                    ? root.status-tint-color(root.item.row-status)
-                    : (root.even
-                        ? transparent
-                        : (root.dark ? #FFFFFF05 : #00000004));
+        ? Theme.teal-row-selected
+        : root.is-broken
+            ? (row-touch.has-hover ? Theme.rose-soft-bg : Theme.rose-row-bg)
+            : row-touch.pressed
+                ? Theme.surface-hover
+                : row-touch.has-hover
+                    ? Theme.surface-subtle
+                    : transparent;
 
-    // 左侧状态色条（0 透明、1 新装、2 失效、3 无签名、4 已追踪）
-    Rectangle {
-        x: 2px;
-        y: 5px;
+    // 选中态左侧护航青绿指示条 / 失效红条
+    if root.selected || root.is-broken : Rectangle {
+        x: 0px;
+        y: 0px;
         width: 3px;
-        height: parent.height - 10px;
-        border-radius: 1.5px;
-        background: root.status-bar-color(root.item.row-status);
-    }
-
-    // 选中行边框高亮
-    if root.selected : Rectangle {
-        border-width: 1px;
-        border-color: root.dark ? #60A5FA88 : #0078D455;
+        height: parent.height;
+        background: root.selected ? Theme.teal : Theme.rose;
     }
 
     // 行底部分割细线
@@ -145,7 +92,7 @@ component AppTableRow inherits Rectangle {
         y: parent.height - 1px;
         width: parent.width;
         height: 1px;
-        background: root.dark ? #FFFFFF08 : #00000008;
+        background: Theme.border-subtle;
     }
 
     row-touch := TouchArea {
@@ -165,13 +112,13 @@ component AppTableRow inherits Rectangle {
         }
 
         HorizontalLayout {
-            padding-left: 6px;
-            padding-right: 12px;
-            spacing: 0px;
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 12px;
 
-            // 1. 复选框列（独立 TouchArea 防止点击/双击冒泡到行）
+            // 1. 复选框列（独立 TouchArea 防冒泡）
             Rectangle {
-                width: 30px;
+                width: 20px;
                 height: parent.height;
 
                 cb-touch := TouchArea {
@@ -186,16 +133,12 @@ component AppTableRow inherits Rectangle {
                     y: (parent.height - self.height) / 2;
                     width: 16px;
                     height: 16px;
-                    border-radius: 3px;
+                    border-radius: 5px;
                     border-width: root.item.checked ? 0px : 1.5px;
-                    border-color: cb-touch.has-hover
-                        ? Palette.accent-background
-                        : (root.dark ? #8E8E98 : #8A8A94);
+                    border-color: cb-touch.has-hover ? Theme.teal : Theme.checkbox-border;
                     background: root.item.checked
-                        ? Palette.accent-background
-                        : (cb-touch.has-hover
-                            ? (root.dark ? #FFFFFF14 : #0000000A)
-                            : transparent);
+                        ? Theme.teal
+                        : (cb-touch.has-hover ? Theme.teal-soft-bg : Theme.surface);
 
                     if root.item.checked : Path {
                         x: 3px;
@@ -205,7 +148,7 @@ component AppTableRow inherits Rectangle {
                         viewbox-width: 12;
                         viewbox-height: 12;
                         commands: "M 2 6 L 5 9 L 10 3";
-                        stroke: Palette.accent-foreground;
+                        stroke: #FFFFFF;
                         stroke-width: 2px;
                         stroke-line-cap: round;
                         stroke-line-join: round;
@@ -214,215 +157,229 @@ component AppTableRow inherits Rectangle {
                 }
             }
 
-            // 2. 名称列（col 0）：20px 图标槽 + 名称文本
+            // 2. 32px 软件图标槽
             Rectangle {
-                horizontal-stretch: 2;
-                min-width: 125px;
-                clip: true;
+                width: 32px;
+                height: 32px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 7px;
+                background: root.item.has-icon
+                    ? transparent
+                    : (root.is-broken ? Theme.rose-soft-bg : Theme.surface-subtle);
+                border-width: root.item.has-icon ? 0px : 1px;
+                border-color: root.is-broken ? Theme.rose-soft-border : Theme.border;
 
-                HorizontalLayout {
-                    padding-left: 6px;
-                    padding-right: 8px;
-                    spacing: 8px;
+                if root.item.has-icon : Image {
+                    width: 32px;
+                    height: 32px;
+                    source: root.item.icon;
+                    image-fit: contain;
+                }
 
-                    // 20px 图标槽
-                    Rectangle {
-                        width: 20px;
-                        height: 20px;
-                        y: (parent.height - self.height) / 2;
-                        border-radius: 4px;
-                        background: root.item.has-icon
-                            ? transparent
-                            : (root.dark ? #32343D : #E8EAF0);
-                        border-width: root.item.has-icon ? 0px : 1px;
-                        border-color: root.dark ? #FFFFFF1A : #00000014;
+                if !root.item.has-icon && !root.is-broken : Rectangle {
+                    x: 8px;
+                    y: 8px;
+                    width: 16px;
+                    height: 16px;
+                    border-radius: 3px;
+                    border-width: 1.5px;
+                    border-color: Theme.text-faint;
+                    background: transparent;
+                }
 
-                        if root.item.has-icon : Image {
-                            width: 20px;
-                            height: 20px;
-                            source: root.item.icon;
-                            image-fit: contain;
-                        }
-
-                        // 统一简洁占位徽标
-                        if !root.item.has-icon : Rectangle {
-                            x: 5px;
-                            y: 5px;
-                            width: 10px;
-                            height: 10px;
-                            border-radius: 2px;
-                            border-width: 1.5px;
-                            border-color: root.dark ? #9CA3AF : #6B7280;
-                            background: transparent;
-                        }
-                    }
-
-                    Text {
-                        horizontal-stretch: 1;
-                        text: root.item.name;
-                        font-size: 13px;
-                        font-weight: root.item.row-status == 1 ? 600 : 400;
-                        color: root.item.row-status == 2
-                            ? (root.dark ? #FCA5A5 : #B91C1C)
-                            : Palette.foreground;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
+                if !root.item.has-icon && root.is-broken : Path {
+                    x: 8px;
+                    y: 8px;
+                    width: 16px;
+                    height: 16px;
+                    viewbox-width: 16;
+                    viewbox-height: 16;
+                    commands: "M 4 4 L 12 12 M 12 4 L 4 12";
+                    stroke: Theme.rose;
+                    stroke-width: 2px;
+                    stroke-line-cap: round;
                 }
             }
 
-            // 3. 发布者列（col 1）
+            // 3. 双行主信息（名称 + 语义标签 / 发布者 · 版本 · 来源）
             Rectangle {
                 horizontal-stretch: 1;
-                min-width: 80px;
+                min-width: 180px;
                 clip: true;
 
-                HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 3px;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+
+                        Text {
+                            text: root.item.name;
+                            font-size: 13.5px;
+                            font-weight: 600;
+                            color: root.is-broken ? Theme.rose-soft-text : Theme.text-primary;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        if root.item.row-status == 4 : RowBadge {
+                            y: (parent.height - self.height) / 2;
+                            label: "USN 已追踪";
+                            bg: Theme.teal-badge-bg;
+                            fg: Theme.teal-soft-text;
+                        }
+
+                        if root.item.row-status == 1 : RowBadge {
+                            y: (parent.height - self.height) / 2;
+                            label: "7天新装";
+                            bg: Theme.blue-soft-bg;
+                            fg: Theme.blue-soft-text;
+                        }
+
+                        if root.item.row-status == 3 : RowBadge {
+                            y: (parent.height - self.height) / 2;
+                            label: "无签名";
+                            bg: Theme.amber-soft-bg;
+                            fg: Theme.amber-soft-text;
+                        }
+
+                        if root.item.row-status == 2 : RowBadge {
+                            y: (parent.height - self.height) / 2;
+                            label: "卸载器失效";
+                            bg: Theme.rose-soft-bg;
+                            fg: Theme.rose-soft-text;
+                        }
+
+                        if root.item.is-unused-180d && root.item.row-status != 2 : RowBadge {
+                            y: (parent.height - self.height) / 2;
+                            label: "半年未用";
+                            bg: Theme.slate-chip-bg;
+                            fg: Theme.slate-chip-text;
+                        }
+                    }
 
                     Text {
-                        horizontal-stretch: 1;
-                        text: root.item.publisher;
-                        font-size: 12.5px;
-                        color: root.dark ? #C4C4CC : #4B5563;
-                        vertical-alignment: center;
+                        text: root.sub-line;
+                        font-size: 11.5px;
+                        color: Theme.text-muted;
                         overflow: elide;
                     }
                 }
             }
 
-            // 4. 版本列（col 2）
+            // 4. 最近使用与安装日期
             Rectangle {
-                horizontal-stretch: 0.5;
-                min-width: 80px;
+                width: 116px;
                 clip: true;
 
-                HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
+                if root.item.date-inferred && root.item.install-date != "" : Tooltip {
+                    text: @markdown("安装日期由注册表子键最后写入时间推断");
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 3px;
 
                     Text {
-                        horizontal-stretch: 1;
-                        text: root.item.version;
+                        text: root.item.last-used-date != "" ? root.item.last-used-date : "—";
                         font-size: 12px;
-                        color: root.dark ? #A1A1AA : #6B7280;
-                        vertical-alignment: center;
+                        font-weight: 500;
+                        color: root.item.last-used-date != "" ? Theme.text-secondary : Theme.text-faint;
+                        horizontal-alignment: right;
                         overflow: elide;
                     }
-                }
-            }
-
-            // 5. 大小列（col 3）
-            Rectangle {
-                width: 82px;
-                clip: true;
-
-                HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
 
                     Text {
-                        horizontal-stretch: 1;
-                        text: root.item.size-text;
-                        font-size: 12px;
-                        color: root.dark ? #D4D4D8 : #374151;
-                        vertical-alignment: center;
+                        text: root.item.install-date != "" ? ("装于 " + root.item.install-date) : "安装日期未知";
+                        font-size: 10.5px;
+                        font-italic: root.item.date-inferred;
+                        color: Theme.text-faint;
                         horizontal-alignment: right;
                         overflow: elide;
                     }
                 }
             }
 
-            // 6. 安装日期列（col 4）：推断日期呈灰色斜体，悬停弹出 Tooltip
+            // 5. 体积数值 + 可视化占比条
             Rectangle {
-                width: 96px;
+                width: 98px;
                 clip: true;
 
-                if root.item.date-inferred && root.item.install-date != "" : Tooltip {
-                    text: @markdown("由注册表写入时间推断");
-                }
-
-                HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 5px;
 
                     Text {
-                        horizontal-stretch: 1;
-                        text: root.item.install-date;
-                        font-size: 12px;
-                        font-italic: root.item.date-inferred;
-                        color: root.item.date-inferred
-                            ? (root.dark ? #8A8A96 : #888C94)
-                            : (root.dark ? #C4C4CC : #4B5563);
-                        vertical-alignment: center;
+                        text: root.item.size-text != "" ? root.item.size-text : "—";
+                        font-size: 12.5px;
+                        font-weight: 700;
+                        color: Theme.text-heading;
+                        horizontal-alignment: right;
                         overflow: elide;
                     }
-                }
-            }
 
-            // 7. 最近使用列（col 5）
-            Rectangle {
-                width: 90px;
-                clip: true;
+                    if root.item.size-ratio > 0.0 : HorizontalLayout {
+                        alignment: end;
 
-                HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
+                        Rectangle {
+                            width: 78px;
+                            height: 5px;
+                            border-radius: 2.5px;
+                            background: Theme.border;
+                            clip: true;
 
-                    Text {
-                        horizontal-stretch: 1;
-                        text: root.item.last-used-date;
-                        font-size: 12px;
-                        color: root.dark ? #B8B8C2 : #4B5563;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                }
-            }
-
-            // 8. 来源列（col 6）：轻量徽标 + 签名提示
-            Rectangle {
-                width: 132px;
-                clip: true;
-
-                if root.item.row-status == 3 && root.item.signature-text != "" : Tooltip {
-                    text: @markdown("数字签名状态：\{root.item.signature-text}");
-                }
-
-                HorizontalLayout {
-                    padding-left: 6px;
-                    padding-right: 4px;
-                    spacing: 4px;
-                    alignment: start;
-
-                    if root.item.row-status == 3 : Text {
-                        text: "⚠";
-                        font-size: 11px;
-                        color: root.dark ? #FBBF24 : #D97706;
-                        vertical-alignment: center;
-                    }
-
-                    if root.item.source-badge != "" : Rectangle {
-                        y: (parent.height - self.height) / 2;
-                        height: 22px;
-                        border-radius: 4px;
-                        background: root.dark ? #FFFFFF10 : #0000000A;
-                        border-width: 1px;
-                        border-color: root.dark ? #FFFFFF18 : #00000014;
-
-                        HorizontalLayout {
-                            padding-left: 6px;
-                            padding-right: 6px;
-
-                            Text {
-                                text: root.item.source-badge;
-                                font-size: 11px;
-                                color: root.dark ? #C4C4CC : #4B5563;
-                                vertical-alignment: center;
-                                overflow: elide;
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: max(4px, parent.width * min(1.0, root.item.size-ratio));
+                                height: parent.height;
+                                border-radius: 2.5px;
+                                background: root.item.is-large ? Theme.amber-bar : Theme.teal;
                             }
                         }
+                    }
+                }
+            }
+
+            // 6. 右侧快捷动作胶囊（选中行直出「卸载」，其余显示「详情」）
+            Rectangle {
+                width: 54px;
+                height: parent.height;
+
+                Rectangle {
+                    x: 0px;
+                    y: (parent.height - self.height) / 2;
+                    width: 54px;
+                    height: 26px;
+                    border-radius: 6px;
+                    border-width: root.selected ? 0px : 1px;
+                    border-color: act-touch.has-hover ? Theme.teal-soft-border : Theme.border;
+                    background: root.selected
+                        ? (act-touch.has-hover ? Theme.rose-hover : Theme.rose)
+                        : (act-touch.has-hover ? Theme.teal-soft-bg : Theme.surface-subtle);
+
+                    act-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            if (root.selected) {
+                                root.quick-uninstall-clicked();
+                            } else {
+                                root.row-clicked();
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: root.selected ? "卸载" : "详情";
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        color: root.selected
+                            ? #FFFFFF
+                            : (act-touch.has-hover ? Theme.teal-soft-text : Theme.text-muted);
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
                     }
                 }
             }
@@ -441,15 +398,14 @@ export component AppTable inherits Rectangle {
     callback row-right-clicked(int, length, length);
     callback checked-changed(int, bool);
     callback sort-requested(int, bool);
-
-    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    callback row-uninstall-clicked(int);
 
     function trigger-sort(col: int) {
         if (root.sort-column == col) {
             root.sort-ascending = !root.sort-ascending;
         } else {
             root.sort-column = col;
-            root.sort-ascending = true;
+            root.sort-ascending = col == 0 || col == 1;
         }
         root.sort-requested(col, root.sort-ascending);
     }
@@ -463,127 +419,18 @@ export component AppTable inherits Rectangle {
         root.row-clicked(root.current-row);
     }
 
-    min-width: 400px;
+    min-width: 420px;
     min-height: 200px;
     horizontal-stretch: 1;
     vertical-stretch: 1;
-    border-radius: 6px;
-    border-width: 1px;
-    border-color: root.dark ? #FFFFFF18 : #00000018;
-    background: Palette.background;
+    background: transparent;
     clip: true;
     forward-focus: focus-scope;
 
     VerticalLayout {
         spacing: 0px;
 
-        // 固定表头
-        Rectangle {
-            height: 34px;
-            vertical-stretch: 0;
-            background: root.dark ? #24252B : #F4F5F7;
-            clip: true;
-
-            HorizontalLayout {
-                x: 0px;
-                width: list-view.visible-width > 0px ? list-view.visible-width : parent.width;
-                padding-left: 6px;
-                padding-right: 12px;
-                spacing: 0px;
-
-                // 复选框列占位
-                Rectangle {
-                    width: 30px;
-                    height: 34px;
-
-                    Rectangle {
-                        x: parent.width - 1px;
-                        y: 8px;
-                        width: 1px;
-                        height: parent.height - 16px;
-                        background: root.dark ? #FFFFFF14 : #00000012;
-                    }
-                }
-
-                TableHeaderCell {
-                    horizontal-stretch: 2;
-                    min-width: 125px;
-                    title: "名称";
-                    col-index: 0;
-                    active-sort-column: root.sort-column;
-                    sort-ascending: root.sort-ascending;
-                    clicked => { root.trigger-sort(0); }
-                }
-
-                TableHeaderCell {
-                    horizontal-stretch: 1;
-                    min-width: 80px;
-                    title: "发布者";
-                    col-index: 1;
-                    active-sort-column: root.sort-column;
-                    sort-ascending: root.sort-ascending;
-                    clicked => { root.trigger-sort(1); }
-                }
-
-                TableHeaderCell {
-                    horizontal-stretch: 0.5;
-                    min-width: 80px;
-                    title: "版本";
-                    col-index: 2;
-                    active-sort-column: root.sort-column;
-                    sort-ascending: root.sort-ascending;
-                    clicked => { root.trigger-sort(2); }
-                }
-
-                TableHeaderCell {
-                    width: 82px;
-                    title: "大小";
-                    col-index: 3;
-                    active-sort-column: root.sort-column;
-                    sort-ascending: root.sort-ascending;
-                    alignment: TextHorizontalAlignment.right;
-                    clicked => { root.trigger-sort(3); }
-                }
-
-                TableHeaderCell {
-                    width: 96px;
-                    title: "安装日期";
-                    col-index: 4;
-                    active-sort-column: root.sort-column;
-                    sort-ascending: root.sort-ascending;
-                    clicked => { root.trigger-sort(4); }
-                }
-
-                TableHeaderCell {
-                    width: 90px;
-                    title: "最近使用";
-                    col-index: 5;
-                    active-sort-column: root.sort-column;
-                    sort-ascending: root.sort-ascending;
-                    clicked => { root.trigger-sort(5); }
-                }
-
-                TableHeaderCell {
-                    width: 132px;
-                    title: "来源";
-                    col-index: 6;
-                    active-sort-column: root.sort-column;
-                    sort-ascending: root.sort-ascending;
-                    show-divider: false;
-                    clicked => { root.trigger-sort(6); }
-                }
-            }
-
-            // 表头底部分割线
-            Rectangle {
-                y: parent.height - 1px;
-                width: parent.width;
-                height: 1px;
-                background: root.dark ? #FFFFFF1A : #0000001A;
-            }
-        }
-
-        // 虚拟化行区域
+        // 虚拟化双行富列表区域
         Rectangle {
             vertical-stretch: 1;
 
@@ -591,7 +438,7 @@ export component AppTable inherits Rectangle {
                 width: 100%;
                 height: 100%;
 
-                for row[idx] in root.rows : AppTableRow {
+                for row[idx] in root.rows : AppRichRow {
                     item: row;
                     selected: idx == root.current-row;
                     even: mod(idx, 2) == 0;
@@ -614,17 +461,32 @@ export component AppTable inherits Rectangle {
                     checked-toggled(next) => {
                         root.checked-changed(row.app-id, next);
                     }
+                    quick-uninstall-clicked => {
+                        focus-scope.focus();
+                        root.current-row = idx;
+                        root.row-uninstall-clicked(row.app-id);
+                    }
                 }
             }
 
-            if root.rows.length == 0 : Text {
-                width: 100%;
-                height: 100%;
-                text: "暂无匹配的程序";
-                color: root.dark ? #8A8A96 : #6B7280;
-                font-size: 13px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+            if root.rows.length == 0 : VerticalLayout {
+                alignment: center;
+                spacing: 6px;
+
+                Text {
+                    text: "暂无匹配的软件";
+                    color: Theme.text-secondary;
+                    font-size: 14px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: "尝试清空搜索词或切换上方分类与快捷筛选胶囊";
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                }
             }
         }
     }

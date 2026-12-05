@@ -13,6 +13,7 @@ mod trace_ui;
 mod tray_monitor;
 mod undo_ui;
 mod unlock_ui;
+mod window_chrome;
 mod worker;
 
 use std::cell::RefCell;
@@ -219,6 +220,8 @@ struct State {
     pending_locate_path: Option<PathBuf>,
     /// 主窗口 `WM_DROPFILES` 拖放子类化注册凭证（持有一生直到主窗口退出）。
     drop_target_reg: Option<drag_drop::DropTargetRegistration>,
+    /// 主窗口一体化主题标题栏子类化注册凭证（持有一生直到主窗口退出；`Rc` 便于回调释放借用后再调用 Win32）。
+    window_chrome_reg: Option<Rc<window_chrome::WindowChromeRegistration>>,
     /// 主程序内部「查看占用并解锁」复用窗口句柄（保活以防止局部变量提前析构关闭窗口）。
     active_unlock_window: Option<unlock_ui::slint_ui::UnlockWindow>,
     /// 持久化应用设置（主题、语言框架、隔离区保留策略、批量还原点）。
@@ -287,6 +290,7 @@ impl Default for State {
             hunter_controller: Arc::new(Mutex::new(hunter::HunterController::new())),
             pending_locate_path: None,
             drop_target_reg: None,
+            window_chrome_reg: None,
             active_unlock_window: None,
             settings,
             mft_settings,
@@ -654,6 +658,7 @@ fn build_detail_ui(
         signature_status: SharedString::from(app.signature_status.label()),
         signature_signer: SharedString::from(app.signature_signer.as_str()),
         signature_alert,
+        is_traced: app.is_traced(),
         last_used_date: SharedString::from(app.last_used_date.as_str()),
         registry_path: SharedString::from(app.registry_path.as_str()),
         install_location: SharedString::from(app.install_location.as_str()),
@@ -673,11 +678,34 @@ fn build_detail_ui(
     }
 }
 
+/// 将软件体积映射为视觉占比条长度（平方根平滑压缩，避免 10GB 巨头把 500MB 软件压成不可见细线）。
+fn compute_size_ratio(bytes: u64, max_bytes: u64) -> f32 {
+    if bytes == 0 || max_bytes == 0 {
+        return 0.0;
+    }
+    let ratio = (bytes as f64 / max_bytes as f64).clamp(0.0, 1.0).sqrt();
+    ratio.clamp(0.05, 1.0) as f32
+}
+
+/// SafeGuard Hub 顶部 4 枚 KPI 卡片实时聚合摘要。
+#[derive(Debug, Clone, Default)]
+struct KpiSummary {
+    total_apps: i32,
+    total_size_text: String,
+    scan_ms_text: String,
+    large_unused_count: i32,
+    large_unused_size_text: String,
+    unsigned_count: i32,
+    risk_count: i32,
+    checked_size_text: String,
+}
+
 fn build_cached_entry(
     idx: usize,
     app: &InstalledApp,
     checked: bool,
     today: (i32, u32, u32),
+    now_unix_secs: u64,
 ) -> (AppRowUi, SortKeys) {
     let display_name = app.display_name();
     let name_lc = display_name.to_lowercase();
@@ -686,6 +714,12 @@ fn build_cached_entry(
 
     let row_status = compute_row_status(app, today);
     let source_badge = format_source_badge(app);
+    let bytes = app.size_kb.saturating_mul(1024);
+    let is_unused_180d = is_unused_over_days(
+        app.last_used_timestamp,
+        now_unix_secs,
+        HALF_YEAR_UNUSED_DAYS,
+    );
 
     let row = AppRowUi {
         app_id: idx as i32,
@@ -696,6 +730,9 @@ fn build_cached_entry(
         publisher: SharedString::from(app.publisher.as_str()),
         version: SharedString::from(app.version.as_str()),
         size_text: SharedString::from(app.size_display()),
+        size_ratio: 0.0,
+        is_large: bytes >= SIZE_1GB_BYTES,
+        is_unused_180d,
         install_date: SharedString::from(app.install_date.as_str()),
         date_inferred: app.install_date_inferred,
         last_used_date: SharedString::from(app.last_used_date.as_str()),
@@ -809,7 +846,8 @@ impl State {
             {
                 new_selected = Some(idx);
             }
-            let (row, keys) = build_cached_entry(idx, app, is_checked, self.today);
+            let (row, keys) =
+                build_cached_entry(idx, app, is_checked, self.today, self.now_unix_secs);
             cached_rows.push(row);
             sort_keys.push(keys);
         }
@@ -825,7 +863,91 @@ impl State {
         self.cached_rows = cached_rows;
         self.sort_keys = sort_keys;
         self.scan_ms = scan_ms;
+        self.recompute_size_ratios(false);
         self.recompute();
+    }
+
+    /// 依据当前已知最大软件体积刷新每行的视觉占比条长度与 `is_large` 标志。
+    fn recompute_size_ratios(&mut self, notify_visible: bool) {
+        let max_bytes = (0..self.apps.len())
+            .map(|i| self.effective_size_bytes(i))
+            .max()
+            .unwrap_or(0);
+        for idx in 0..self.cached_rows.len() {
+            let bytes = self.effective_size_bytes(idx);
+            let next_ratio = compute_size_ratio(bytes, max_bytes);
+            let next_large = bytes >= SIZE_1GB_BYTES;
+            let changed = (self.cached_rows[idx].size_ratio - next_ratio).abs() > 0.005
+                || self.cached_rows[idx].is_large != next_large;
+            self.cached_rows[idx].size_ratio = next_ratio;
+            self.cached_rows[idx].is_large = next_large;
+            if notify_visible
+                && changed
+                && let Some(vis_idx) = self.visible.iter().position(|&i| i == idx)
+            {
+                self.rows_model
+                    .set_row_data(vis_idx, self.cached_rows[idx].clone());
+            }
+        }
+    }
+
+    /// 计算 SafeGuard Hub 顶部 4 张 KPI 卡片与已勾选总占用摘要。
+    fn kpi_summary(&self) -> KpiSummary {
+        let mut total_bytes: u64 = 0;
+        let mut large_unused_count: usize = 0;
+        let mut large_unused_bytes: u64 = 0;
+        let mut unsigned_count: usize = 0;
+        let mut checked_bytes: u64 = 0;
+
+        for (idx, app) in self.apps.iter().enumerate() {
+            let bytes = self.effective_size_bytes(idx);
+            total_bytes = total_bytes.saturating_add(bytes);
+
+            let is_large = bytes >= SIZE_1GB_BYTES;
+            let is_unused = is_unused_over_days(
+                app.last_used_timestamp,
+                self.now_unix_secs,
+                HALF_YEAR_UNUSED_DAYS,
+            );
+            if is_large || is_unused {
+                large_unused_count += 1;
+                large_unused_bytes = large_unused_bytes.saturating_add(bytes);
+            }
+
+            if matches!(
+                app.signature_status,
+                SignatureStatus::Unsigned | SignatureStatus::Invalid
+            ) {
+                unsigned_count += 1;
+            }
+
+            if self.checked.contains(&idx) {
+                checked_bytes = checked_bytes.saturating_add(bytes);
+            }
+        }
+
+        let scan_ms_text = if self.scan_ms > 0.0 {
+            format!("{:.1} ms", self.scan_ms)
+        } else {
+            "—".to_owned()
+        };
+
+        let checked_size_text = if self.checked.is_empty() || checked_bytes == 0 {
+            String::new()
+        } else {
+            format_bytes_human(checked_bytes)
+        };
+
+        KpiSummary {
+            total_apps: self.apps.len() as i32,
+            total_size_text: format_bytes_human(total_bytes),
+            scan_ms_text,
+            large_unused_count: large_unused_count as i32,
+            large_unused_size_text: format_bytes_human(large_unused_bytes),
+            unsigned_count: unsigned_count as i32,
+            risk_count: (self.counts.broken + unsigned_count) as i32,
+            checked_size_text,
+        }
     }
 
     fn matches_category_and_filters(&self, i: usize) -> bool {
@@ -975,6 +1097,7 @@ impl State {
         let mut selected_updated = false;
         let mut need_recompute = false;
         let mut need_rebuild_search = false;
+        let mut any_size_updated = false;
 
         for upd in batch.updates {
             let idx = upd.app_id;
@@ -997,6 +1120,8 @@ impl State {
                     *slot = Some(bytes);
                 }
                 self.cached_rows[idx].size_text = SharedString::from(format_dir_size_bytes(bytes));
+                self.cached_rows[idx].is_large = bytes >= SIZE_1GB_BYTES;
+                any_size_updated = true;
                 row_changed = true;
                 if self.filters.gt_1gb || matches!(self.sort, Some((3, _))) {
                     need_recompute = true;
@@ -1021,6 +1146,8 @@ impl State {
                 self.apps[idx].last_used_date = date_str.clone();
                 self.apps[idx].last_used_timestamp = ts;
                 self.cached_rows[idx].last_used_date = SharedString::from(date_str);
+                self.cached_rows[idx].is_unused_180d =
+                    is_unused_over_days(ts, self.now_unix_secs, HALF_YEAR_UNUSED_DAYS);
                 row_changed = true;
                 if self.filters.unused_180d || matches!(self.sort, Some((5, _))) {
                     need_recompute = true;
@@ -1051,6 +1178,9 @@ impl State {
             }
         }
 
+        if any_size_updated {
+            self.recompute_size_ratios(!need_recompute);
+        }
         if need_rebuild_search {
             self.search_index = SearchIndex::new(&self.apps);
             if !self.query.trim().is_empty() {
@@ -1111,6 +1241,17 @@ impl State {
     }
 }
 
+fn sync_kpi_to_ui(ui: &AppWindow, kpi: &KpiSummary) {
+    ui.set_kpi_total_apps(kpi.total_apps);
+    ui.set_kpi_total_size_text(kpi.total_size_text.clone().into());
+    ui.set_kpi_scan_ms_text(kpi.scan_ms_text.clone().into());
+    ui.set_kpi_large_unused_count(kpi.large_unused_count);
+    ui.set_kpi_large_unused_size_text(kpi.large_unused_size_text.clone().into());
+    ui.set_kpi_unsigned_count(kpi.unsigned_count);
+    ui.set_kpi_risk_count(kpi.risk_count);
+    ui.set_checked_size_text(kpi.checked_size_text.clone().into());
+}
+
 /// 把 State 摘要状态推送到 UI（列表数据由 `State::rows_model` 原地通知刷新）。
 fn refresh_view(ui: &AppWindow, state: &State) {
     ui.set_count_apps(state.counts.apps as i32);
@@ -1125,6 +1266,8 @@ fn refresh_view(ui: &AppWindow, state: &State) {
     ui.set_checked_count(checked_cnt as i32);
     ui.set_batch_button_text(batch_ui::batch_button_label(checked_cnt).into());
     ui.set_batch_button_enabled(batch_ui::batch_button_enabled(false, checked_cnt));
+    let kpi = state.kpi_summary();
+    sync_kpi_to_ui(ui, &kpi);
     ui.set_status_text(state.status().into());
 }
 
@@ -1206,6 +1349,11 @@ fn start_scan_with_portable_options(
                 st.today = local_today();
                 st.now_unix_secs = current_unix_secs();
                 st.set_apps(apps, scan_ms);
+                if st.selected_app_id.is_none()
+                    && let Some(&first_id) = st.visible.first()
+                {
+                    st.selected_app_id = Some(first_id);
+                }
                 refresh_view(&ui, st);
                 if let Some(msg) = merged_notice {
                     ui.set_status_text(format!("{msg} · {}", st.status()).into());
@@ -1232,10 +1380,18 @@ fn start_enrichment(ui: &AppWindow, apps: Vec<InstalledApp>, visible_order: Vec<
         st.enrich_scheduler
             .start(apps, visible_order, move |batch| {
                 let weak_ui = weak.clone();
-                let _ = weak.upgrade_in_event_loop(move |ui| {
-                    let _ = &weak_ui;
-                    let (applied, detail_updated, detail_ui, status_text, visible_row, counts) =
-                        with_state(|st| {
+                let _ =
+                    weak.upgrade_in_event_loop(move |ui| {
+                        let _ = &weak_ui;
+                        let (
+                            applied,
+                            detail_updated,
+                            detail_ui,
+                            status_text,
+                            visible_row,
+                            counts,
+                            kpi,
+                        ) = with_state(|st| {
                             let (applied, detail_updated) = st.apply_enrich_batch(batch);
                             if !applied {
                                 return (
@@ -1245,6 +1401,7 @@ fn start_enrichment(ui: &AppWindow, apps: Vec<InstalledApp>, visible_order: Vec<
                                     String::new(),
                                     -1,
                                     st.counts,
+                                    KpiSummary::default(),
                                 );
                             }
                             let detail = if detail_updated {
@@ -1259,22 +1416,24 @@ fn start_enrichment(ui: &AppWindow, apps: Vec<InstalledApp>, visible_order: Vec<
                                 st.status(),
                                 st.selected_visible_row(),
                                 st.counts,
+                                st.kpi_summary(),
                             )
                         });
-                    if applied {
-                        ui.set_current_row(visible_row);
-                        ui.set_count_apps(counts.apps as i32);
-                        ui.set_count_system(counts.system_components as i32);
-                        ui.set_count_store(counts.store as i32);
-                        ui.set_count_portable(counts.portable as i32);
-                        ui.set_count_hidden(counts.hidden_and_updates as i32);
-                        ui.set_count_broken(counts.broken as i32);
-                        if detail_updated {
-                            ui.set_detail(detail_ui);
+                        if applied {
+                            ui.set_current_row(visible_row);
+                            ui.set_count_apps(counts.apps as i32);
+                            ui.set_count_system(counts.system_components as i32);
+                            ui.set_count_store(counts.store as i32);
+                            ui.set_count_portable(counts.portable as i32);
+                            ui.set_count_hidden(counts.hidden_and_updates as i32);
+                            ui.set_count_broken(counts.broken as i32);
+                            sync_kpi_to_ui(&ui, &kpi);
+                            if detail_updated {
+                                ui.set_detail(detail_ui);
+                            }
+                            ui.set_status_text(status_text.into());
                         }
-                        ui.set_status_text(status_text.into());
-                    }
-                });
+                    });
             });
     });
 }
@@ -2976,6 +3135,7 @@ fn apply_undo_snapshot(ui: &AppWindow, snap: &undo_ui::UndoCenterSnapshot) {
         .collect();
 
     ui.set_undo_total_size_text(snap.total_size_text.clone().into());
+    ui.set_undo_tx_count(snap.transactions.len() as i32);
     ui.set_undo_policy_summary_text(snap.policy_summary_text.clone().into());
     ui.set_undo_status_message(snap.status_message.clone().into());
     ui.set_undo_has_pending_crash(snap.has_pending_crash);
@@ -3670,13 +3830,18 @@ fn spawn_export_report(ui: &AppWindow, format_idx: i32, scope_all: bool) {
     });
 }
 
-fn apply_theme_to_ui(ui: &AppWindow, theme: AppTheme, system_is_dark: bool) {
-    let use_dark = match theme {
+fn resolve_use_dark(theme: AppTheme, system_is_dark: bool) -> bool {
+    match theme {
         AppTheme::System => system_is_dark,
         AppTheme::Light => false,
         AppTheme::Dark => true,
-    };
+    }
+}
+
+fn apply_theme_to_ui(ui: &AppWindow, theme: AppTheme, system_is_dark: bool) {
+    let use_dark = resolve_use_dark(theme, system_is_dark);
     ui.invoke_apply_dark_scheme(use_dark);
+    window_chrome::sync_active_window_dark_mode(use_dark);
 }
 
 fn parse_portable_dirs_input(raw: &str) -> Vec<String> {
@@ -4267,8 +4432,179 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_checked_count(cnt as i32);
                 ui.set_batch_button_text(batch_ui::batch_button_label(cnt).into());
                 ui.set_batch_button_enabled(batch_ui::batch_button_enabled(ui.get_busy(), cnt));
+                let kpi = st.kpi_summary();
+                ui.set_checked_size_text(kpi.checked_size_text.into());
             }
         });
+    });
+
+    // SafeGuard Hub 顶部 KPI 指标卡片一键联动筛选
+    let weak = ui.as_weak();
+    ui.on_kpi_preset_clicked(move |preset| {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        with_state(|st| {
+            match preset {
+                // 0: 重置至「全部应用」并清空筛选
+                0 => {
+                    st.active_category = AppCategory::Apps;
+                    st.filters = QuickFilters::default();
+                    ui.set_active_category(0);
+                    ui.set_filter_recent_7d(false);
+                    ui.set_filter_gt_1gb(false);
+                    ui.set_filter_broken(false);
+                    ui.set_filter_unused_180d(false);
+                    ui.set_filter_unsigned(false);
+                    ui.set_filter_traced(false);
+                }
+                // 1: 聚焦大体积（>1GB）或半年未用软件，并按体积降序排列
+                1 => {
+                    st.active_category = AppCategory::Apps;
+                    let has_gt_1gb = (0..st.apps.len()).any(|i| {
+                        st.apps[i].category() == AppCategory::Apps
+                            && st.effective_size_bytes(i) >= SIZE_1GB_BYTES
+                    });
+                    st.filters = QuickFilters {
+                        gt_1gb: has_gt_1gb,
+                        unused_180d: !has_gt_1gb,
+                        ..QuickFilters::default()
+                    };
+                    st.sort = Some((3, false));
+                    ui.set_active_category(0);
+                    ui.set_filter_recent_7d(false);
+                    ui.set_filter_gt_1gb(has_gt_1gb);
+                    ui.set_filter_broken(false);
+                    ui.set_filter_unused_180d(!has_gt_1gb);
+                    ui.set_filter_unsigned(false);
+                    ui.set_filter_traced(false);
+                    ui.set_current_sort_column(3);
+                    ui.set_current_sort_ascending(false);
+                }
+                // 2: 聚焦失效条目或无数字签名待查软件
+                2 => {
+                    if st.counts.broken > 0 {
+                        st.active_category = AppCategory::Broken;
+                        st.filters = QuickFilters::default();
+                        ui.set_active_category(5);
+                        ui.set_filter_recent_7d(false);
+                        ui.set_filter_gt_1gb(false);
+                        ui.set_filter_broken(false);
+                        ui.set_filter_unused_180d(false);
+                        ui.set_filter_unsigned(false);
+                        ui.set_filter_traced(false);
+                    } else {
+                        st.active_category = AppCategory::Apps;
+                        st.filters = QuickFilters {
+                            unsigned: true,
+                            ..QuickFilters::default()
+                        };
+                        ui.set_active_category(0);
+                        ui.set_filter_recent_7d(false);
+                        ui.set_filter_gt_1gb(false);
+                        ui.set_filter_broken(false);
+                        ui.set_filter_unused_180d(false);
+                        ui.set_filter_unsigned(true);
+                        ui.set_filter_traced(false);
+                    }
+                }
+                _ => {}
+            }
+            st.recompute();
+            refresh_view(&ui, st);
+        });
+    });
+
+    // 侧栏「解除文件占用」快捷启动：选文件 / 选文件夹 / 当前软件安装目录
+    let weak = ui.as_weak();
+    ui.on_unlocker_pick_file_requested(move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let owner = drag_drop::find_main_window_on_current_thread().map(|h| h.0 as isize);
+        match force_clean_ui::pick_unlock_file_dialog(owner) {
+            Ok(Some(chosen)) => {
+                let client = with_state(|st| st.elevated_client.clone());
+                match unlock_ui::open_unlock_window_for_paths(vec![chosen.clone()], Some(client)) {
+                    Ok(win) => {
+                        with_state(|st| {
+                            st.active_unlock_window = Some(win);
+                        });
+                        ui.set_status_text(
+                            format!("已打开「解除文件占用」检测：{}", chosen.display()).into(),
+                        );
+                    }
+                    Err(err) => {
+                        ui.set_status_text(format!("打开解除占用窗口失败：{err}").into());
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                ui.set_status_text(format!("打开文件选择框失败：{err}").into());
+            }
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_unlocker_pick_folder_requested(move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let owner = drag_drop::find_main_window_on_current_thread().map(|h| h.0 as isize);
+        match force_clean_ui::pick_unlock_folder_dialog(owner) {
+            Ok(Some(chosen)) => {
+                let client = with_state(|st| st.elevated_client.clone());
+                match unlock_ui::open_unlock_window_for_paths(vec![chosen.clone()], Some(client)) {
+                    Ok(win) => {
+                        with_state(|st| {
+                            st.active_unlock_window = Some(win);
+                        });
+                        ui.set_status_text(
+                            format!("已打开「解除文件占用」检测目录：{}", chosen.display()).into(),
+                        );
+                    }
+                    Err(err) => {
+                        ui.set_status_text(format!("打开解除占用窗口失败：{err}").into());
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                ui.set_status_text(format!("打开文件夹选择框失败：{err}").into());
+            }
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_unlocker_open_selected_dir_requested(move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let (target_dir, client) = with_state(|st| {
+            let dir = st
+                .selected_app_id
+                .and_then(|idx| st.apps.get(idx))
+                .and_then(|app| resolve_existing_install_location(&app.install_location));
+            (dir, st.elevated_client.clone())
+        });
+        let Some(path) = target_dir else {
+            ui.set_status_text("当前选中软件没有可用的磁盘安装目录".into());
+            return;
+        };
+        match unlock_ui::open_unlock_window_for_paths(vec![path.clone()], Some(client)) {
+            Ok(win) => {
+                with_state(|st| {
+                    st.active_unlock_window = Some(win);
+                });
+                ui.set_status_text(
+                    format!("已打开「解除文件占用」检测：{}", path.display()).into(),
+                );
+            }
+            Err(err) => {
+                ui.set_status_text(format!("打开解除占用窗口失败：{err}").into());
+            }
+        }
     });
 
     // 单击行：更新右侧详情面板
@@ -6203,33 +6539,165 @@ fn main() -> Result<(), slint::PlatformError> {
         update_hunter_in_memory(&ui, |ctrl| ctrl.close());
     });
 
+    // 一体化主题标题栏交互回调（先克隆 Rc 释放 RefCell 借用，避免拖拽/最大化同步消息重入 panic）
+    ui.on_window_drag_requested(move || {
+        if let Some(chrome) = with_state(|st| st.window_chrome_reg.clone()) {
+            chrome.begin_drag();
+        }
+    });
+
+    ui.on_window_system_menu_requested(move |lx, ly| {
+        if let Some(chrome) = with_state(|st| st.window_chrome_reg.clone()) {
+            chrome.show_system_menu(lx, ly);
+        }
+    });
+
+    ui.on_window_minimize_requested(move || {
+        if let Some(chrome) = with_state(|st| st.window_chrome_reg.clone()) {
+            chrome.minimize();
+        }
+    });
+
+    ui.on_window_toggle_maximize_requested(move || {
+        if let Some(chrome) = with_state(|st| st.window_chrome_reg.clone()) {
+            chrome.toggle_maximize();
+        }
+    });
+
+    ui.on_window_close_requested(move || {
+        if let Some(chrome) = with_state(|st| st.window_chrome_reg.clone()) {
+            chrome.close();
+        }
+    });
+
     ui.show()?;
-    let drop_weak = ui.as_weak();
-    match drag_drop::install_drop_files_on_current_thread(move |paths| {
-        let w = drop_weak.clone();
-        let _ = w.upgrade_in_event_loop(move |ui| {
-            let apps = with_state(|st| st.apps.clone());
-            if let Some(action) = drag_drop::dispatch_dropped_paths(&paths, &apps) {
-                apply_drop_locate_action(&ui, action);
+
+    // Slint 1.19 (winit 0.30+) 中 `ui.show()` 仅标记待显示，真实 Win32 主窗口直到 `ui.run()`
+    // 触发 `ApplicationHandler::resumed` 才会创建。必须通过 `raw-window-handle` + 事件循环首帧
+    // 精确挂载 `WM_DROPFILES` 与一体化主题标题栏子类，避免误挂到 `Winit Thread Event Target`。
+    fn attach_native_hooks(ui: &AppWindow) -> bool {
+        let already_done =
+            with_state(|st| st.drop_target_reg.is_some() && st.window_chrome_reg.is_some());
+        if already_done {
+            return true;
+        }
+
+        let Some(hwnd) = window_chrome::hwnd_from_slint_window(ui.window())
+            .or_else(drag_drop::find_main_window_on_current_thread)
+        else {
+            return false;
+        };
+
+        if with_state(|st| st.drop_target_reg.is_none()) {
+            let drop_weak = ui.as_weak();
+            match drag_drop::install_drop_files_subclass(hwnd, move |paths| {
+                let w = drop_weak.clone();
+                let _ = w.upgrade_in_event_loop(move |ui| {
+                    let apps = with_state(|st| st.apps.clone());
+                    if let Some(action) = drag_drop::dispatch_dropped_paths(&paths, &apps) {
+                        apply_drop_locate_action(&ui, action);
+                    }
+                });
+            }) {
+                Ok(reg) => {
+                    if cfg!(debug_assertions) {
+                        eprintln!(
+                            "[drag_drop] 已挂载 WM_DROPFILES (hwnd=0x{:x}, active={})",
+                            reg.hwnd_raw(),
+                            reg.is_active()
+                        );
+                    }
+                    with_state(|st| {
+                        st.drop_target_reg = Some(reg);
+                    });
+                }
+                Err(err) => {
+                    eprintln!("[drag_drop] 挂载 WM_DROPFILES 失败：{err}");
+                }
             }
-        });
-    }) {
-        Ok(reg) => {
-            if cfg!(debug_assertions) {
-                eprintln!(
-                    "[drag_drop] 已挂载 WM_DROPFILES (hwnd=0x{:x}, active={})",
-                    reg.hwnd_raw(),
-                    reg.is_active()
-                );
+        }
+
+        if with_state(|st| st.window_chrome_reg.is_none()) {
+            let initial_dark =
+                with_state(|st| resolve_use_dark(st.settings.theme, st.system_is_dark));
+            let chrome_weak = ui.as_weak();
+            match window_chrome::install_window_chrome_subclass(hwnd, initial_dark, move |zoomed| {
+                let w = chrome_weak.clone();
+                let _ = w.upgrade_in_event_loop(move |ui| {
+                    ui.set_window_maximized(zoomed);
+                });
+            }) {
+                Ok(reg) => {
+                    if cfg!(debug_assertions) {
+                        eprintln!(
+                            "[window_chrome] 已挂载一体化主题标题栏 (hwnd=0x{:x}, maximized={})",
+                            hwnd.0 as usize,
+                            reg.is_maximized()
+                        );
+                    }
+                    ui.set_window_maximized(reg.is_maximized());
+                    with_state(|st| {
+                        st.window_chrome_reg = Some(Rc::new(reg));
+                    });
+                }
+                Err(err) => {
+                    eprintln!("[window_chrome] 挂载一体化主题标题栏失败：{err}");
+                }
             }
-            with_state(|st| {
-                st.drop_target_reg = Some(reg);
+        }
+
+        with_state(|st| st.window_chrome_reg.is_some())
+    }
+
+    // 1) 渲染器首帧就绪时立刻排队挂载，确保最高优先级消除默认白色标题条
+    let setup_weak = ui.as_weak();
+    let setup_dispatched = std::cell::Cell::new(false);
+    let _ = ui.window().set_rendering_notifier(move |state, _| {
+        if matches!(
+            state,
+            slint::RenderingState::RenderingSetup | slint::RenderingState::BeforeRendering
+        ) && !setup_dispatched.get()
+        {
+            setup_dispatched.set(true);
+            let w = setup_weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = w.upgrade() {
+                    let _ = attach_native_hooks(&ui);
+                }
             });
         }
-        Err(err) => {
-            eprintln!("[drag_drop] 挂载 WM_DROPFILES 失败：{err}");
-        }
+    });
+
+    // 2) 事件循环兜底重试定时器（兼容软件渲染器等不触发 RenderingSetup 的后端）
+    let retry_timer = Rc::new(RefCell::new(Some(slint::Timer::default())));
+    let retry_weak = ui.as_weak();
+    let retry_timer_slot = Rc::clone(&retry_timer);
+    let retry_attempts = Rc::new(std::cell::Cell::new(0u32));
+    if let Some(timer) = retry_timer.borrow().as_ref() {
+        timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(16),
+            move || {
+                let done = retry_weak
+                    .upgrade()
+                    .is_none_or(|ui| attach_native_hooks(&ui));
+                let tries = retry_attempts.get().saturating_add(1);
+                retry_attempts.set(tries);
+                if done || tries >= 120 {
+                    if let Some(t) = retry_timer_slot.borrow_mut().take() {
+                        t.stop();
+                    }
+                }
+            },
+        );
     }
+
+    let first_tick_weak = ui.as_weak();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = first_tick_weak.upgrade() {
+            let _ = attach_native_hooks(&ui);
+        }
+    });
 
     start_scan(&ui);
     spawn_undo_refresh(&ui, true);
@@ -7204,5 +7672,66 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn safeguard_hub_size_ratio_and_kpi_summary_work() {
+        assert_eq!(compute_size_ratio(0, 1024), 0.0);
+        assert_eq!(compute_size_ratio(1024, 0), 0.0);
+        assert!((compute_size_ratio(1024, 1024) - 1.0).abs() < 1e-5);
+        assert!(compute_size_ratio(1, 10_000_000) >= 0.05);
+
+        let now = 1_800_000_000u64;
+        let old_ts = now - 200 * 86_400;
+        let apps = vec![
+            InstalledApp {
+                key_name: "big_app".into(),
+                scope: Some(Scope::MachineX64),
+                registry_path: Scope::MachineX64.registry_path("big_app"),
+                name: "Big Studio".into(),
+                size_kb: 2 * 1024 * 1024, // 2 GiB
+                signature_status: SignatureStatus::Valid,
+                uninstall_string: r"C:\Big\uninst.exe".into(),
+                ..Default::default()
+            },
+            InstalledApp {
+                key_name: "old_unsigned".into(),
+                scope: Some(Scope::User),
+                registry_path: Scope::User.registry_path("old_unsigned"),
+                name: "Old Tool".into(),
+                size_kb: 100 * 1024, // 100 MiB
+                last_used_timestamp: Some(old_ts),
+                signature_status: SignatureStatus::Unsigned,
+                uninstall_string: r"C:\Old\uninst.exe".into(),
+                ..Default::default()
+            },
+            InstalledApp {
+                key_name: "broken_app".into(),
+                scope: Some(Scope::User),
+                registry_path: Scope::User.registry_path("broken_app"),
+                name: "Broken Entry".into(),
+                flags: AppFlags::BROKEN_UNINSTALLER,
+                ..Default::default()
+            },
+        ];
+
+        let mut st = State {
+            today: (2026, 12, 5),
+            now_unix_secs: now,
+            ..Default::default()
+        };
+        st.set_apps(apps, 14.2);
+        assert!(st.set_checked(0, true));
+
+        let kpi = st.kpi_summary();
+        assert_eq!(kpi.total_apps, 3);
+        assert_eq!(kpi.large_unused_count, 2);
+        assert_eq!(kpi.unsigned_count, 1);
+        assert_eq!(kpi.risk_count, 2);
+        assert_eq!(kpi.scan_ms_text, "14.2 ms");
+        assert!(!kpi.checked_size_text.is_empty());
+        assert!(st.cached_rows[0].is_large);
+        assert!((st.cached_rows[0].size_ratio - 1.0).abs() < 1e-5);
+        assert!(st.cached_rows[1].is_unused_180d);
     }
 }

@@ -1,4 +1,5 @@
 import { Button, LineEdit, ListView, Palette, VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { Theme } from "./theme.slint";
 
 export struct ContextMenuRowUi {
     row-id: string,
@@ -22,19 +23,17 @@ component ContextFilterPill inherits Rectangle {
     in property <bool> alert-accent: false;
     callback clicked();
 
-    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
-
     height: 28px;
-    border-radius: 14px;
+    border-radius: 7px;
     border-width: 1px;
     border-color: root.active
-        ? (root.alert-accent ? #DC2626 : Palette.accent-background)
-        : Palette.border;
+        ? (root.alert-accent ? Theme.rose : Theme.pill-active-bg)
+        : (root.alert-accent ? Theme.rose-soft-border : Theme.border);
     background: root.active
-        ? (root.alert-accent
-            ? (root.dark ? #7F1D1D : #FEE2E2)
-            : (root.dark ? #1E3A5F : #E0EFFE))
-        : (touch.has-hover ? (root.dark ? #FFFFFF0D : #00000008) : transparent);
+        ? (root.alert-accent ? Theme.rose : Theme.pill-active-bg)
+        : (root.alert-accent
+            ? Theme.rose-soft-bg
+            : (touch.has-hover ? Theme.surface-hover : Theme.surface-subtle));
 
     touch := TouchArea {
         mouse-cursor: pointer;
@@ -50,12 +49,10 @@ component ContextFilterPill inherits Rectangle {
         Text {
             text: root.label;
             font-size: 12px;
-            font-weight: root.active ? 600 : 400;
+            font-weight: root.active ? 600 : 500;
             color: root.active
-                ? (root.alert-accent
-                    ? (root.dark ? #FCA5A5 : #B91C1C)
-                    : (root.dark ? #93C5FD : #005A9E))
-                : Palette.foreground;
+                ? #FFFFFF
+                : (root.alert-accent ? Theme.rose-soft-text : Theme.text-secondary);
             vertical-alignment: center;
         }
     }
