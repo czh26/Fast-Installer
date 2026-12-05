@@ -88,70 +88,12 @@ impl AppTheme {
     }
 }
 
-/// 界面语言设置（支持 `zh-CN` 与 `en-US` 框架）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum AppLanguage {
-    /// 简体中文（默认）。
-    #[serde(rename = "zh-CN", alias = "zh", alias = "zh_CN")]
-    #[default]
-    ZhCn,
-    /// English (US)。
-    #[serde(rename = "en-US", alias = "en", alias = "en_US")]
-    EnUs,
-}
-
-impl AppLanguage {
-    /// 返回标准 BCP-47 语言代码。
-    pub fn code(self) -> &'static str {
-        match self {
-            AppLanguage::ZhCn => "zh-CN",
-            AppLanguage::EnUs => "en-US",
-        }
-    }
-
-    /// 返回界面展示名称。
-    pub fn label(self) -> &'static str {
-        match self {
-            AppLanguage::ZhCn => "简体中文 (zh-CN)",
-            AppLanguage::EnUs => "English (en-US)",
-        }
-    }
-
-    /// 转换为 UI 单选索引（`0=zh-CN, 1=en-US`）。
-    pub fn to_index(self) -> i32 {
-        match self {
-            AppLanguage::ZhCn => 0,
-            AppLanguage::EnUs => 1,
-        }
-    }
-
-    /// 从 UI 单选索引构造语言枚举（未知索引回退为 `ZhCn`）。
-    pub fn from_index(index: i32) -> Self {
-        match index {
-            1 => AppLanguage::EnUs,
-            _ => AppLanguage::ZhCn,
-        }
-    }
-
-    /// 从语言代码解析（不区分大小写，无法识别时返回 `None`）。
-    pub fn from_code(code: &str) -> Option<Self> {
-        let norm = code.trim().replace('_', "-").to_ascii_lowercase();
-        match norm.as_str() {
-            "zh" | "zh-cn" | "zh-hans" => Some(AppLanguage::ZhCn),
-            "en" | "en-us" => Some(AppLanguage::EnUs),
-            _ => None,
-        }
-    }
-}
-
 /// 应用全局持久化设置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     /// 界面外观主题（`system` / `light` / `dark`）。
     pub theme: AppTheme,
-    /// 界面语言（`zh-CN` / `en-US`）。
-    pub language: AppLanguage,
     /// 事务隔离区保留天数（默认 14 天）。
     pub quarantine_retention_days: u64,
     /// 事务隔离区容量上限（单位 GB，默认 5 GB）。
@@ -167,7 +109,6 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: AppTheme::System,
-            language: AppLanguage::ZhCn,
             quarantine_retention_days: DEFAULT_RETENTION_DAYS,
             quarantine_max_gb: DEFAULT_QUARANTINE_MAX_GB.max(1),
             create_restore_point_before_batch: false,
@@ -436,7 +377,6 @@ mod tests {
         let fallback = AppSettings::load_or_default_from(&file);
         assert_eq!(fallback, AppSettings::default());
         assert_eq!(fallback.theme, AppTheme::System);
-        assert_eq!(fallback.language, AppLanguage::ZhCn);
         assert_eq!(fallback.quarantine_retention_days, 14);
         assert_eq!(fallback.quarantine_max_gb, 5);
         assert!(!fallback.create_restore_point_before_batch);
@@ -445,7 +385,6 @@ mod tests {
         // 2) 保存越界数值时应自动归一化并往返一致
         let custom = AppSettings {
             theme: AppTheme::Dark,
-            language: AppLanguage::EnUs,
             quarantine_retention_days: 0,
             quarantine_max_gb: 9999,
             create_restore_point_before_batch: true,
@@ -455,7 +394,6 @@ mod tests {
 
         let loaded = AppSettings::load_from(&file).unwrap();
         assert_eq!(loaded.theme, AppTheme::Dark);
-        assert_eq!(loaded.language, AppLanguage::EnUs);
         assert_eq!(loaded.quarantine_retention_days, MIN_RETENTION_DAYS);
         assert_eq!(loaded.quarantine_max_gb, MAX_QUARANTINE_MAX_GB);
         assert!(loaded.create_restore_point_before_batch);
@@ -468,11 +406,10 @@ mod tests {
             MAX_QUARANTINE_MAX_GB * 1024 * 1024 * 1024
         );
 
-        // 3) 仅包含部分字段的旧/精简 JSON 应正确填充其余默认值
+        // 3) 仅包含部分字段或历史废弃 language 字段的旧 JSON 应平滑忽略并填充其余默认值
         fs::write(&file, r#"{"theme":"light","language":"en-US"}"#).unwrap();
         let partial = AppSettings::load_from(&file).unwrap();
         assert_eq!(partial.theme, AppTheme::Light);
-        assert_eq!(partial.language, AppLanguage::EnUs);
         assert_eq!(partial.quarantine_retention_days, 14);
         assert_eq!(partial.quarantine_max_gb, 5);
         assert!(!partial.create_restore_point_before_batch);

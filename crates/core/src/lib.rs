@@ -1,7 +1,7 @@
 //! uninstaller-core：与 UI 无关的核心逻辑。
 //!
 //! - [`cache`]：便携模式数据目录解析、图标像素、目录体积与数字签名磁盘缓存
-//! - [`settings`]：应用全局设置（主题/语言/隔离区保留策略/批量还原点）持久化
+//! - [`settings`]：应用全局设置（主题/隔离区保留策略/批量还原点）持久化
 //! - [`report`]：CSV / JSON / 单文件离线 HTML 报告导出引擎
 //! - [`enrich`]：后台图标提取（RGBA）、目录真实体积、WinTrust 数字签名与最近使用时间
 //! - [`registry`]：从注册表并行枚举已安装程序
@@ -136,8 +136,8 @@ pub use search::{
     SCORE_PINYIN_INITIALS_FULL, SCORE_PUBLISHER_MATCH, SearchHit, SearchIndex,
 };
 pub use settings::{
-    AppLanguage, AppSettings, AppTheme, DEFAULT_QUARANTINE_MAX_GB, MAX_QUARANTINE_MAX_GB,
-    MAX_RETENTION_DAYS, MFT_PORTABLE_SETTINGS_FILE_NAME, MIN_QUARANTINE_MAX_GB, MIN_RETENTION_DAYS,
+    AppSettings, AppTheme, DEFAULT_QUARANTINE_MAX_GB, MAX_QUARANTINE_MAX_GB, MAX_RETENTION_DAYS,
+    MFT_PORTABLE_SETTINGS_FILE_NAME, MIN_QUARANTINE_MAX_GB, MIN_RETENTION_DAYS,
     MftPortableSettings, SETTINGS_FILE_NAME, SettingsError, default_mft_portable_settings_path,
     default_settings_path, mft_portable_settings_path_with, settings_path_with,
 };

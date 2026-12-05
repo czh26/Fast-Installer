@@ -90,17 +90,14 @@ component PresetChip inherits Rectangle {
 /// 全局设置抽屉 / 模态面板：
 /// - 便携模式徽章与数据目录位置展示；
 /// - 主题（跟随系统 / 浅色 / 深色，即时应用 `Palette.color-scheme`）；
-/// - 语言切换框架（`zh-CN` / `en-US` + Slint `@tr` 标记机制）；
 /// - 事务隔离区保留天数与容量配额（联动撤销中心策略）；
 /// - 批量卸载前异步创建系统还原点开关。
 export component SettingsDrawer inherits Rectangle {
     in-out property <bool> visible-drawer: false;
-    in property <string> title-text: @tr("应用设置");
     in property <bool> portable-mode: false;
     in property <string> data-dir-text: "";
     in property <string> log-dir-text: "";
     in-out property <int> theme-index: 0;       // 0=System, 1=Light, 2=Dark
-    in-out property <int> language-index: 0;    // 0=zh-CN, 1=en-US
     in-out property <int> retention-days: 14;
     in-out property <int> max-gb: 5;
     in-out property <bool> restore-point-before-batch: false;
@@ -114,8 +111,7 @@ export component SettingsDrawer inherits Rectangle {
 
     callback close-requested();
     callback theme-preview(int);
-    callback language-preview(int);
-    callback save-requested(int, int, int, int, bool);
+    callback save-requested(int, int, int, bool);
     callback reset-defaults-requested();
     callback open-data-dir-requested();
     callback open-log-dir-requested();
@@ -156,7 +152,7 @@ export component SettingsDrawer inherits Rectangle {
                     spacing: 8px;
 
                     Text {
-                        text: root.title-text;
+                        text: "应用设置";
                         font-size: 16px;
                         font-weight: 700;
                         color: Palette.foreground;
@@ -174,7 +170,7 @@ export component SettingsDrawer inherits Rectangle {
                             padding-right: 10px;
 
                             Text {
-                                text: @tr("便携模式");
+                                text: "便携模式";
                                 font-size: 11px;
                                 font-weight: 700;
                                 color: root.dark ? #86EFAC : #15803D;
@@ -186,7 +182,7 @@ export component SettingsDrawer inherits Rectangle {
                     Rectangle { horizontal-stretch: 1; }
 
                     Button {
-                        text: @tr("关闭");
+                        text: "关闭";
                         clicked => {
                             root.close-requested();
                         }
@@ -216,15 +212,15 @@ export component SettingsDrawer inherits Rectangle {
                                     spacing: 8px;
                                     Text {
                                         horizontal-stretch: 1;
-                                        text: @tr("运行模式与存储位置");
+                                        text: "运行模式与存储位置";
                                         font-size: 13px;
                                         font-weight: 700;
                                         color: Palette.foreground;
                                     }
                                     Text {
                                         text: root.portable-mode
-                                            ? @tr("便携模式 (portable.flag)")
-                                            : @tr("标准模式 (%LocalAppData%)");
+                                            ? "便携模式 (portable.flag)"
+                                            : "标准模式 (%LocalAppData%)";
                                         font-size: 11.5px;
                                         font-weight: 600;
                                         color: root.portable-mode
@@ -235,8 +231,8 @@ export component SettingsDrawer inherits Rectangle {
 
                                 Text {
                                     text: root.portable-mode
-                                        ? @tr("检测到程序同目录存在 portable.flag，所有配置、缓存、日志与事务隔离区均收敛至本地 data 目录。")
-                                        : @tr("未检测到 portable.flag，配置、缓存、日志与事务隔离区保存在用户 LocalAppData 目录；在程序同目录放置空文件 portable.flag 即可切换为单目录便携版。");
+                                        ? "检测到程序同目录存在 portable.flag，所有配置、缓存、日志与事务隔离区均收敛至本地 data 目录。"
+                                        : "未检测到 portable.flag，配置、缓存、日志与事务隔离区保存在用户 LocalAppData 目录；在程序同目录放置空文件 portable.flag 即可切换为单目录便携版。";
                                     font-size: 11.5px;
                                     color: root.dark ? #9CA3AF : #6B7280;
                                     wrap: word-wrap;
@@ -246,7 +242,7 @@ export component SettingsDrawer inherits Rectangle {
                                     spacing: 8px;
                                     Text {
                                         width: 68px;
-                                        text: @tr("数据目录:");
+                                        text: "数据目录:";
                                         font-size: 11.5px;
                                         color: Palette.foreground;
                                         vertical-alignment: center;
@@ -273,13 +269,13 @@ export component SettingsDrawer inherits Rectangle {
                                         }
                                     }
                                     Button {
-                                        text: @tr("复制路径");
+                                        text: "复制路径";
                                         clicked => {
                                             root.copy-data-dir-requested(root.data-dir-text);
                                         }
                                     }
                                     Button {
-                                        text: @tr("打开目录");
+                                        text: "打开目录";
                                         clicked => {
                                             root.open-data-dir-requested();
                                         }
@@ -290,7 +286,7 @@ export component SettingsDrawer inherits Rectangle {
                                     spacing: 8px;
                                     Text {
                                         width: 68px;
-                                        text: @tr("日志目录:");
+                                        text: "日志目录:";
                                         font-size: 11.5px;
                                         color: Palette.foreground;
                                         vertical-alignment: center;
@@ -317,13 +313,13 @@ export component SettingsDrawer inherits Rectangle {
                                         }
                                     }
                                     Button {
-                                        text: @tr("复制路径");
+                                        text: "复制路径";
                                         clicked => {
                                             root.copy-data-dir-requested(root.log-dir-text);
                                         }
                                     }
                                     Button {
-                                        text: @tr("打开日志");
+                                        text: "打开日志";
                                         clicked => {
                                             root.open-log-dir-requested();
                                         }
@@ -332,7 +328,7 @@ export component SettingsDrawer inherits Rectangle {
                             }
                         }
 
-                        // 外观主题与语言
+                        // 外观主题
                         Rectangle {
                             border-radius: 6px;
                             border-width: 1px;
@@ -344,7 +340,7 @@ export component SettingsDrawer inherits Rectangle {
                                 spacing: 10px;
 
                                 Text {
-                                    text: @tr("外观主题与界面语言");
+                                    text: "外观主题";
                                     font-size: 13px;
                                     font-weight: 700;
                                     color: Palette.foreground;
@@ -354,13 +350,13 @@ export component SettingsDrawer inherits Rectangle {
                                     spacing: 10px;
                                     Text {
                                         width: 86px;
-                                        text: @tr("主题模式:");
+                                        text: "主题模式:";
                                         font-size: 12px;
                                         color: Palette.foreground;
                                         vertical-alignment: center;
                                     }
                                     SegmentedOption {
-                                        label: @tr("跟随系统");
+                                        label: "跟随系统";
                                         active: root.theme-index == 0;
                                         clicked => {
                                             root.theme-index = 0;
@@ -368,7 +364,7 @@ export component SettingsDrawer inherits Rectangle {
                                         }
                                     }
                                     SegmentedOption {
-                                        label: @tr("浅色模式");
+                                        label: "浅色模式";
                                         active: root.theme-index == 1;
                                         clicked => {
                                             root.theme-index = 1;
@@ -376,7 +372,7 @@ export component SettingsDrawer inherits Rectangle {
                                         }
                                     }
                                     SegmentedOption {
-                                        label: @tr("深色模式");
+                                        label: "深色模式";
                                         active: root.theme-index == 2;
                                         clicked => {
                                             root.theme-index = 2;
@@ -384,41 +380,6 @@ export component SettingsDrawer inherits Rectangle {
                                         }
                                     }
                                     Rectangle { horizontal-stretch: 1; }
-                                }
-
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        width: 86px;
-                                        text: @tr("界面语言:");
-                                        font-size: 12px;
-                                        color: Palette.foreground;
-                                        vertical-alignment: center;
-                                    }
-                                    SegmentedOption {
-                                        label: "简体中文 (zh-CN)";
-                                        active: root.language-index == 0;
-                                        clicked => {
-                                            root.language-index = 0;
-                                            root.language-preview(0);
-                                        }
-                                    }
-                                    SegmentedOption {
-                                        label: "English (en-US)";
-                                        active: root.language-index == 1;
-                                        clicked => {
-                                            root.language-index = 1;
-                                            root.language-preview(1);
-                                        }
-                                    }
-                                    Rectangle { horizontal-stretch: 1; }
-                                }
-
-                                Text {
-                                    text: @tr("多语言框架说明：设置页与配置持久化已支持 zh-CN / en-US 切换，UI 组件已集成 Slint @tr 国际化标记，可在后续版本直接挂载完整英文翻译包。");
-                                    font-size: 11px;
-                                    color: root.dark ? #9CA3AF : #6B7280;
-                                    wrap: word-wrap;
                                 }
                             }
                         }
@@ -435,7 +396,7 @@ export component SettingsDrawer inherits Rectangle {
                                 spacing: 10px;
 
                                 Text {
-                                    text: @tr("事务隔离区（撤销中心）保留策略");
+                                    text: "事务隔离区（撤销中心）保留策略";
                                     font-size: 13px;
                                     font-weight: 700;
                                     color: Palette.foreground;
@@ -445,7 +406,7 @@ export component SettingsDrawer inherits Rectangle {
                                     spacing: 8px;
                                     Text {
                                         width: 86px;
-                                        text: @tr("保留天数:");
+                                        text: "保留天数:";
                                         font-size: 12px;
                                         color: Palette.foreground;
                                         vertical-alignment: center;
@@ -499,7 +460,7 @@ export component SettingsDrawer inherits Rectangle {
                                     spacing: 8px;
                                     Text {
                                         width: 86px;
-                                        text: @tr("容量上限:");
+                                        text: "容量上限:";
                                         font-size: 12px;
                                         color: Palette.foreground;
                                         vertical-alignment: center;
@@ -550,7 +511,7 @@ export component SettingsDrawer inherits Rectangle {
                                 }
 
                                 Text {
-                                    text: @tr("保存后立即同步到撤销中心，超出保留期限或容量配额时自动清理最早的已完成事务。");
+                                    text: "保存后立即同步到撤销中心，超出保留期限或容量配额时自动清理最早的已完成事务。";
                                     font-size: 11px;
                                     color: root.dark ? #9CA3AF : #6B7280;
                                     wrap: word-wrap;
@@ -570,19 +531,19 @@ export component SettingsDrawer inherits Rectangle {
                                 spacing: 6px;
 
                                 Text {
-                                    text: @tr("安全防护与系统还原点");
+                                    text: "安全防护与系统还原点";
                                     font-size: 13px;
                                     font-weight: 700;
                                     color: Palette.foreground;
                                 }
 
                                 CheckBox {
-                                    text: @tr("批量卸载队列开始前自动异步创建 Windows 系统还原点");
+                                    text: "批量卸载队列开始前自动异步创建 Windows 系统还原点";
                                     checked <=> root.restore-point-before-batch;
                                 }
 
                                 Text {
-                                    text: @tr("说明：仅在后台异步调用 SRSetRestorePointW，若系统保护未开启或处于 Windows 24 小时冷却期将静默跳过，绝不阻塞卸载队列。");
+                                    text: "说明：仅在后台异步调用 SRSetRestorePointW，若系统保护未开启或处于 Windows 24 小时冷却期将静默跳过，绝不阻塞卸载队列。";
                                     font-size: 11px;
                                     color: root.dark ? #9CA3AF : #6B7280;
                                     wrap: word-wrap;
@@ -602,14 +563,14 @@ export component SettingsDrawer inherits Rectangle {
                                 spacing: 6px;
 
                                 Text {
-                                    text: @tr("资源管理器右键菜单集成（免提权 HKCU）");
+                                    text: "资源管理器右键菜单集成（免提权 HKCU）";
                                     font-size: 13px;
                                     font-weight: 700;
                                     color: Palette.foreground;
                                 }
 
                                 CheckBox {
-                                    text: @tr("添加到资源管理器右键菜单（解除占用）");
+                                    text: "添加到资源管理器右键菜单（解除占用）";
                                     checked <=> root.explorer-unlock-menu-enabled;
                                     toggled => {
                                         root.toggle-explorer-unlock-menu(self.checked);
@@ -617,7 +578,7 @@ export component SettingsDrawer inherits Rectangle {
                                 }
 
                                 CheckBox {
-                                    text: @tr("启用 Win11 新版一级右键菜单（Sparse Package，失败自动回退经典菜单）");
+                                    text: "启用 Win11 新版一级右键菜单（Sparse Package，失败自动回退经典菜单）";
                                     checked <=> root.win11-shell-menu-enabled;
                                     toggled => {
                                         root.toggle-win11-shell-menu(self.checked);
@@ -625,14 +586,14 @@ export component SettingsDrawer inherits Rectangle {
                                 }
 
                                 Text {
-                                    text: @tr("当前右键集成模式：") + root.win11-shell-menu-mode-text;
+                                    text: "当前右键集成模式：" + root.win11-shell-menu-mode-text;
                                     font-size: 11px;
                                     color: Palette.accent-background;
                                     wrap: word-wrap;
                                 }
 
                                 Text {
-                                    text: @tr("说明：经典菜单仅写入 HKCU\\Software\\Classes\\*\\shell\\FastUnlock（免管理员）；Win11 原生一级菜单通过 Sparse Package + uninstaller_shell.dll（unpackaged external location）提供「解除占用 / 使用 Fast Uninstaller 卸载」，开发阶段需先信任自签名测试证书，否则自动安全回退到经典 HKCU 菜单。");
+                                    text: "说明：经典菜单仅写入 HKCU\\Software\\Classes\\*\\shell\\FastUnlock（免管理员）；Win11 原生一级菜单通过 Sparse Package + uninstaller_shell.dll（unpackaged external location）提供「解除占用 / 使用 Fast Uninstaller 卸载」，开发阶段需先信任自签名测试证书，否则自动安全回退到经典 HKCU 菜单。";
                                     font-size: 11px;
                                     color: root.dark ? #9CA3AF : #6B7280;
                                     wrap: word-wrap;
@@ -652,14 +613,14 @@ export component SettingsDrawer inherits Rectangle {
                                 spacing: 6px;
 
                                 Text {
-                                    text: @tr("自启动后台监控（轻量托盘守护，默认关闭）");
+                                    text: "自启动后台监控（轻量托盘守护，默认关闭）";
                                     font-size: 13px;
                                     font-weight: 700;
                                     color: Palette.foreground;
                                 }
 
                                 CheckBox {
-                                    text: @tr("开启轻量托盘自启动监控（开机运行 --tray-monitor）");
+                                    text: "开启轻量托盘自启动监控（开机运行 --tray-monitor）";
                                     checked <=> root.startup-tray-monitor-enabled;
                                     toggled => {
                                         root.toggle-startup-tray-monitor(self.checked);
@@ -667,7 +628,7 @@ export component SettingsDrawer inherits Rectangle {
                                 }
 
                                 Text {
-                                    text: @tr("说明：开启后写入 HKCU\\...\\Run（FastUninstallerTrayMonitor），兼容 Windows StartupApproved 禁用且可从「启动项」页面关闭。托盘模式不加载主界面与软件列表，发现新增开机启动项时弹出气泡并提供「保留 / 立即禁用」。");
+                                    text: "说明：开启后写入 HKCU\\...\\Run（FastUninstallerTrayMonitor），兼容 Windows StartupApproved 禁用且可从「启动项」页面关闭。托盘模式不加载主界面与软件列表，发现新增开机启动项时弹出气泡并提供「保留 / 立即禁用」。";
                                     font-size: 11px;
                                     color: root.dark ? #9CA3AF : #6B7280;
                                     wrap: word-wrap;
@@ -687,14 +648,14 @@ export component SettingsDrawer inherits Rectangle {
                                 spacing: 8px;
 
                                 Text {
-                                    text: @tr("全盘 MFT 深度扫描与便携软件（Tier 2）");
+                                    text: "全盘 MFT 深度扫描与便携软件（Tier 2）";
                                     font-size: 13px;
                                     font-weight: 700;
                                     color: Palette.foreground;
                                 }
 
                                 CheckBox {
-                                    text: @tr("启用 NTFS MFT 全盘深度残留扫描（按需提权）");
+                                    text: "启用 NTFS MFT 全盘深度残留扫描（按需提权）";
                                     checked <=> root.mft-deep-scan-enabled;
                                     toggled => {
                                         root.toggle-mft-deep-scan(self.checked);
@@ -702,7 +663,7 @@ export component SettingsDrawer inherits Rectangle {
                                 }
 
                                 Text {
-                                    text: @tr("便携软件自定义扫描根目录（多个路径可用分号 ; 分隔，自动归类到「便携」页签）：");
+                                    text: "便携软件自定义扫描根目录（多个路径可用分号 ; 分隔，自动归类到「便携」页签）：";
                                     font-size: 11px;
                                     color: root.dark ? #9CA3AF : #6B7280;
                                     wrap: word-wrap;
@@ -714,11 +675,11 @@ export component SettingsDrawer inherits Rectangle {
                                     LineEdit {
                                         horizontal-stretch: 1;
                                         text <=> root.portable-scan-dirs-text;
-                                        placeholder-text: @tr("例如：D:\\Tools;E:\\Portable");
+                                        placeholder-text: "例如：D:\\Tools;E:\\Portable";
                                     }
 
                                     Button {
-                                        text: @tr("MFT 探索并重扫");
+                                        text: "MFT 探索并重扫";
                                         clicked => {
                                             root.scan-portable-with-mft-requested(root.portable-scan-dirs-text);
                                         }
@@ -726,7 +687,7 @@ export component SettingsDrawer inherits Rectangle {
                                 }
 
                                 Text {
-                                    text: @tr("说明：Tier 2 全盘 MFT 索引仅在扫描/探索期间于提权 Worker 内存按需驻留并在关闭时释放；命中残留一律交由安全引擎裁决，非 NTFS 卷或未提权时自动跳过。");
+                                    text: "说明：Tier 2 全盘 MFT 索引仅在扫描/探索期间于提权 Worker 内存按需驻留并在关闭时释放；命中残留一律交由安全引擎裁决，非 NTFS 卷或未提权时自动跳过。";
                                     font-size: 11px;
                                     color: root.dark ? #9CA3AF : #6B7280;
                                     wrap: word-wrap;
@@ -749,7 +710,7 @@ export component SettingsDrawer inherits Rectangle {
                     spacing: 8px;
 
                     Button {
-                        text: @tr("恢复默认");
+                        text: "恢复默认";
                         clicked => {
                             root.reset-defaults-requested();
                         }
@@ -758,19 +719,18 @@ export component SettingsDrawer inherits Rectangle {
                     Rectangle { horizontal-stretch: 1; }
 
                     Button {
-                        text: @tr("取消");
+                        text: "取消";
                         clicked => {
                             root.close-requested();
                         }
                     }
 
                     Button {
-                        text: @tr("保存并应用");
+                        text: "保存并应用";
                         primary: true;
                         clicked => {
                             root.save-requested(
                                 root.theme-index,
-                                root.language-index,
                                 root.retention-days,
                                 root.max-gb,
                                 root.restore-point-before-batch

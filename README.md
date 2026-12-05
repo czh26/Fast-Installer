@@ -27,7 +27,7 @@ crates/
 │     ├─ force_clean.rs     # 任意目录/可执行文件/快捷方式强制清理锚点定位
 │     ├─ ipc/               # 命名管道提权协议（postcard + SID/HMAC/Token 隔离）
 │     ├─ report.rs          # UTF-8 BOM CSV / JSON / 内嵌图标单文件离线 HTML 报告导出
-│     ├─ settings.rs        # 主题/语言/便携模式(portable.flag)/MFT与隔离区保留策略
+│     ├─ settings.rs        # 主题/便携模式(portable.flag)/MFT与隔离区保留策略
 │     ├─ logger.rs          # 10MB×5 轮转结构化操作日志
 │     └─ workflow.rs        # 完整卸载→等待进程树→扫残留→安全审计→隔离清理事务编排
 ├─ app/                     # 桌面 GUI、CLI 与专用子进程模式（uninstaller.exe）

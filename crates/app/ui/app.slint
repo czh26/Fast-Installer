@@ -530,11 +530,9 @@ export component AppWindow inherits Window {
     // ---- 便携模式与全局设置 ----
     in property <bool> portable-mode: false;
     in-out property <bool> settings-drawer-visible: false;
-    in property <string> settings-title-text: "应用设置";
     in property <string> settings-data-dir-text: "";
     in property <string> settings-log-dir-text: "";
     in-out property <int> settings-theme-index: 0;
-    in-out property <int> settings-language-index: 0;
     in-out property <int> settings-retention-days: 14;
     in-out property <int> settings-max-gb: 5;
     in-out property <bool> settings-restore-point-before-batch: false;
@@ -944,8 +942,7 @@ export component AppWindow inherits Window {
     callback export-execute-requested(int, bool);
     callback settings-open-requested();
     callback settings-theme-preview(int);
-    callback settings-language-preview(int);
-    callback settings-save-requested(int, int, int, int, bool);
+    callback settings-save-requested(int, int, int, bool);
     callback settings-reset-defaults-requested();
     callback settings-close-requested();
     callback settings-open-data-dir-requested();
@@ -3235,12 +3232,10 @@ export component AppWindow inherits Window {
     // 全局应用设置抽屉
     SettingsDrawer {
         visible-drawer: root.settings-drawer-visible;
-        title-text: root.settings-title-text;
         portable-mode: root.portable-mode;
         data-dir-text: root.settings-data-dir-text;
         log-dir-text: root.settings-log-dir-text;
         theme-index <=> root.settings-theme-index;
-        language-index <=> root.settings-language-index;
         retention-days <=> root.settings-retention-days;
         max-gb <=> root.settings-max-gb;
         restore-point-before-batch <=> root.settings-restore-point-before-batch;
@@ -3259,11 +3254,8 @@ export component AppWindow inherits Window {
         theme-preview(idx) => {
             root.settings-theme-preview(idx);
         }
-        language-preview(idx) => {
-            root.settings-language-preview(idx);
-        }
-        save-requested(theme-idx, lang-idx, days, gb, rp) => {
-            root.settings-save-requested(theme-idx, lang-idx, days, gb, rp);
+        save-requested(theme-idx, days, gb, rp) => {
+            root.settings-save-requested(theme-idx, days, gb, rp);
         }
         reset-defaults-requested => {
             root.settings-reset-defaults-requested();

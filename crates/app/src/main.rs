@@ -7,7 +7,6 @@ mod drag_drop;
 mod enrich_worker;
 mod force_clean_ui;
 mod hunter;
-mod i18n;
 mod startup_ui;
 mod trace_ui;
 mod tray_monitor;
@@ -38,7 +37,7 @@ use uninstaller_core::uninstall::{
     BatchItemStatus, BatchLockerPolicy, BatchQueueConfig, expand_env,
 };
 use uninstaller_core::{
-    AppCategory, AppFlags, AppLanguage, AppSettings, AppTheme, BrokenEntryError,
+    AppCategory, AppFlags, AppSettings, AppTheme, BrokenEntryError,
     CleanupExecutionResult, CleanupOptions, CommandSpec, DeleteMode, ExportFormat,
     FailedCleanupItem, HALF_YEAR_UNUSED_DAYS, InstalledApp, LeftoverItem, LeftoverKind,
     LeftoverLocation, LeftoverSession, Locker, LockerAppType, LogEntry, LogOutcome, LogStep,
@@ -224,7 +223,7 @@ struct State {
     window_chrome_reg: Option<Rc<window_chrome::WindowChromeRegistration>>,
     /// 主程序内部「查看占用并解锁」复用窗口句柄（保活以防止局部变量提前析构关闭窗口）。
     active_unlock_window: Option<unlock_ui::slint_ui::UnlockWindow>,
-    /// 持久化应用设置（主题、语言框架、隔离区保留策略、批量还原点）。
+    /// 持久化应用设置（主题、隔离区保留策略、批量还原点）。
     settings: AppSettings,
     /// P3-4A 全盘 MFT 深度扫描与便携扫描扩展设置。
     mft_settings: MftPortableSettings,
@@ -3931,9 +3930,7 @@ fn spawn_refresh_settings_integration_status(ui: &AppWindow, tray_monitor_settin
 }
 
 fn sync_settings_to_ui(ui: &AppWindow, settings: &AppSettings) {
-    ui.set_settings_title_text(i18n::settings_drawer_title(settings.language).into());
     ui.set_settings_theme_index(settings.theme.to_index());
-    ui.set_settings_language_index(settings.language.to_index());
     ui.set_settings_retention_days(settings.quarantine_retention_days as i32);
     ui.set_settings_max_gb(settings.quarantine_max_gb as i32);
     ui.set_settings_restore_point_before_batch(settings.create_restore_point_before_batch);
@@ -5628,7 +5625,7 @@ fn main() -> Result<(), slint::PlatformError> {
         spawn_export_report(&ui, format_idx, scope_all);
     });
 
-    // 设置抽屉（外观主题 / 语言框架 / 便携模式 / 隔离区保留策略 / 批量还原点）
+    // 设置抽屉（外观主题 / 便携模式 / 隔离区保留策略 / 批量还原点）
     let weak = ui.as_weak();
     ui.on_settings_open_requested(move || {
         let Some(ui) = weak.upgrade() else {
@@ -5657,30 +5654,18 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     let weak = ui.as_weak();
-    ui.on_settings_language_preview(move |lang_idx| {
-        let Some(ui) = weak.upgrade() else {
-            return;
-        };
-        let lang = AppLanguage::from_index(lang_idx);
-        ui.set_settings_title_text(i18n::settings_drawer_title(lang).into());
-        ui.set_settings_status_message(i18n::language_switch_notice(lang).into());
-    });
-
-    let weak = ui.as_weak();
     ui.on_settings_close_requested(move || {
         let Some(ui) = weak.upgrade() else {
             return;
         };
-        let (saved_theme, saved_lang, sys_dark, saved_mft) = with_state(|st| {
+        let (saved_theme, sys_dark, saved_mft) = with_state(|st| {
             (
                 st.settings.theme,
-                st.settings.language,
                 st.system_is_dark,
                 st.mft_settings.clone(),
             )
         });
         apply_theme_to_ui(&ui, saved_theme, sys_dark);
-        ui.set_settings_title_text(i18n::settings_drawer_title(saved_lang).into());
         sync_mft_settings_to_ui(&ui, &saved_mft);
     });
 
@@ -5699,7 +5684,7 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     let weak = ui.as_weak();
-    ui.on_settings_save_requested(move |theme_idx, lang_idx, days, gb, rp| {
+    ui.on_settings_save_requested(move |theme_idx, days, gb, rp| {
         let Some(ui) = weak.upgrade() else {
             return;
         };
@@ -5711,7 +5696,6 @@ fn main() -> Result<(), slint::PlatformError> {
         });
         let next_settings = AppSettings {
             theme: AppTheme::from_index(theme_idx),
-            language: AppLanguage::from_index(lang_idx),
             quarantine_retention_days: u64::try_from(days.max(1)).unwrap_or(14),
             quarantine_max_gb: u64::try_from(gb.max(1)).unwrap_or(5),
             create_restore_point_before_batch: rp,
@@ -5745,9 +5729,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 };
                 apply_undo_snapshot(&ui, &undo_snap);
 
-                let lang_note = i18n::language_switch_notice(next_settings.language);
                 let saved_msg = format!(
-                    "设置已保存（主题：{} · {lang_note} · 隔离区 {} 天 / {} GB · MFT {}）",
+                    "设置已保存（主题：{} · 隔离区 {} 天 / {} GB · MFT {}）",
                     next_settings.theme.label(),
                     next_settings.quarantine_retention_days,
                     next_settings.quarantine_max_gb,
