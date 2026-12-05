@@ -399,12 +399,27 @@ pub fn run_local_process_tree(
     }
 
     // 3) 以 `CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT` 创建挂起的根进程。
-    let cmd_line = build_command_line(&spec.file, &spec.params);
+    //    显式解析并传入 `lpApplicationName`（锚定绝对路径及常见 System32/PowerShell 系统宿主），
+    //    防止无引号空格路径引发的 `C:\Program.exe` 劫持与当前目录/PATH 二进制劫持。
+    let resolved_app_name = resolve_application_name_for_create_process(&spec.file);
+    let effective_file = resolved_app_name.as_deref().unwrap_or(&spec.file);
+    let cmd_line = build_command_line(effective_file, &spec.params);
     if cmd_line.contains('\0') {
         return Err(UninstallError::InvalidArgument(
             "命令行不能包含空字符 \\0".to_owned(),
         ));
     }
+    let app_name_h = resolved_app_name
+        .as_deref()
+        .filter(|p| {
+            // CreateProcessW 不允许将 `.bat`/`.cmd` 脚本直接作为 lpApplicationName（会返回 ERROR_BAD_EXE_FORMAT），
+            // 仅对二进制可执行文件显式传入 lpApplicationName；脚本仍由带引号的 lpCommandLine 启动。
+            !Path::new(p)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"))
+        })
+        .map(HSTRING::from);
     let mut cmd_buf: Vec<u16> = cmd_line.encode_utf16().chain(std::iter::once(0)).collect();
     let working_dir_h = spec
         .working_dir
@@ -419,11 +434,13 @@ pub fn run_local_process_tree(
     };
     let mut proc_info = PROCESS_INFORMATION::default();
 
-    // SAFETY: `cmd_buf` 为可写以 `\0` 结尾的 UTF-16 命令行缓冲区；`working_dir_h` 若存在则在调用期间保持存活；
+    // SAFETY: `app_name_h` 与 `working_dir_h` 若存在则在调用期间保持存活；`cmd_buf` 为可写以 `\0` 结尾的 UTF-16 缓冲区；
     // 返回的 `hProcess` 与 `hThread` 随后立即交由 `OwnedHandle` 托管关闭。
     if let Err(err) = unsafe {
         CreateProcessW(
-            PCWSTR::null(),
+            app_name_h
+                .as_ref()
+                .map_or(PCWSTR::null(), |h| PCWSTR(h.as_ptr())),
             Some(PWSTR(cmd_buf.as_mut_ptr())),
             None,
             None,
@@ -614,6 +631,42 @@ pub fn run_local_process_tree(
         install_dir_quiet: None,
         completion_status,
     })
+}
+
+fn resolve_application_name_for_create_process(raw_file: &str) -> Option<String> {
+    let trimmed = raw_file.trim().trim_matches('"').trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        return Some(trimmed.to_owned());
+    }
+    // 对无路径前缀的常见 Windows 系统二进制，显式锚定到 System32 / WindowsPowerShell 绝对路径。
+    if !trimmed.contains('\\') && !trimmed.contains('/') {
+        let lower = trimmed.to_ascii_lowercase();
+        let sys_root = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("windir"))?;
+        let sys32 = PathBuf::from(sys_root).join("System32");
+        let candidate = match lower.as_str() {
+            "msiexec" | "msiexec.exe" => sys32.join("msiexec.exe"),
+            "cmd" | "cmd.exe" => sys32.join("cmd.exe"),
+            "powershell" | "powershell.exe" => sys32
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe"),
+            "rundll32" | "rundll32.exe" => sys32.join("rundll32.exe"),
+            "regsvr32" | "regsvr32.exe" => sys32.join("regsvr32.exe"),
+            "reg" | "reg.exe" => sys32.join("reg.exe"),
+            "sc" | "sc.exe" => sys32.join("sc.exe"),
+            "schtasks" | "schtasks.exe" => sys32.join("schtasks.exe"),
+            "netsh" | "netsh.exe" => sys32.join("netsh.exe"),
+            _ => return None,
+        };
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
 }
 
 fn run_via_worker(

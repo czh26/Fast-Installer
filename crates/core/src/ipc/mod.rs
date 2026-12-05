@@ -25,21 +25,31 @@ pub use protocol::{
     RequestEnvelope, Response, ResponseEnvelope, UserContext,
 };
 
+use std::mem::size_of;
+use std::path::Path;
+
 use thiserror::Error;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NOT_ALL_ASSIGNED, HANDLE, WAIT_OBJECT_0,
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_ALL_ASSIGNED, HANDLE,
+    HLOCAL, LocalFree, WAIT_OBJECT_0,
 };
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{
-    AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_BACKUP_NAME,
-    SE_DEBUG_NAME, SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, TOKEN_ADJUST_PRIVILEGES,
-    TOKEN_PRIVILEGES, TOKEN_QUERY,
+    AdjustTokenPrivileges, GetTokenInformation, ImpersonateSelf, LUID_AND_ATTRIBUTES,
+    LookupPrivilegeValueW, RevertToSelf, SE_BACKUP_NAME, SE_DEBUG_NAME, SE_PRIVILEGE_ENABLED,
+    SE_RESTORE_NAME, SecurityImpersonation, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    TOKEN_USER, TokenUser,
 };
 use windows::Win32::Storage::FileSystem::DELETE;
-use windows::Win32::System::Threading::{
-    GetCurrentProcess, INFINITE, OpenProcess, OpenProcessToken, PROCESS_SYNCHRONIZE,
-    WaitForSingleObject,
+use windows::Win32::System::Services::{
+    OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW, SC_MANAGER_CONNECT,
+    SERVICE_BOOT_START, SERVICE_ERROR_SEVERE, SERVICE_QUERY_CONFIG, SERVICE_SYSTEM_START,
 };
-use windows::core::{Error as WinError, PCWSTR};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThread, INFINITE, OpenProcess, OpenProcessToken, OpenThreadToken,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+};
+use windows::core::{Error as WinError, HSTRING, PCWSTR, PWSTR};
 use windows_registry::{Key, LOCAL_MACHINE, USERS};
 
 /// IPC 与提权 Worker 相关错误。
@@ -230,6 +240,177 @@ pub(crate) fn enable_single_privilege(
         });
     }
     Ok(())
+}
+
+/// 线程级按需瞬时特权 RAII 守卫。
+///
+/// 通过 `ImpersonateSelf(SecurityImpersonation)` 创建当前线程模拟令牌并仅在该线程令牌上启用所需特权，
+/// 离开作用域时立即 `RevertToSelf()` 还原。这样进程主令牌始终保持特权禁用状态，
+/// `RunProcessAndWait` 通过 `CreateProcessW` 拉起的第三方卸载器绝不会继承 `SeDebug`/`SeRestore`/`SeBackup` 特权。
+pub struct ScopedThreadPrivilege {
+    impersonating: bool,
+}
+
+impl ScopedThreadPrivilege {
+    /// 仅在当前线程上临时启用指定单个特权（离开作用域自动撤销）。
+    pub fn enable(label: &'static str, priv_name: PCWSTR) -> Result<Self, IpcError> {
+        // SAFETY: `ImpersonateSelf` 基于当前进程主令牌复制线程级模拟令牌，无外部指针风险。
+        unsafe {
+            ImpersonateSelf(SecurityImpersonation)
+                .map_err(|e| IpcError::from_win32_error("ImpersonateSelf", e))?;
+        }
+        let guard = Self {
+            impersonating: true,
+        };
+
+        let mut raw_token = HANDLE::default();
+        // SAFETY: `GetCurrentThread()` 为伪句柄，使用 `open_as_self = true` 打开当前线程模拟令牌。
+        let open_res = unsafe {
+            OpenThreadToken(
+                GetCurrentThread(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                true,
+                &mut raw_token,
+            )
+        };
+        if let Err(err) = open_res {
+            drop(guard);
+            return Err(IpcError::from_win32_error("OpenThreadToken", err));
+        }
+        let Some(token) = OwnedHandle::from_raw(raw_token) else {
+            drop(guard);
+            return Err(IpcError::Win32 {
+                context: "OpenThreadToken",
+                code: 0,
+                message: "返回无效线程令牌句柄".to_owned(),
+            });
+        };
+
+        let mut luid = windows::Win32::Foundation::LUID::default();
+        // SAFETY: `priv_name` 为 `'static` 宽字符常量，`luid` 指向有效栈内存。
+        if let Err(err) = unsafe { LookupPrivilegeValueW(PCWSTR::null(), priv_name, &mut luid) } {
+            drop(guard);
+            return Err(IpcError::from_win32_error("LookupPrivilegeValueW", err));
+        }
+
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        // SAFETY: `token` 为当前线程有效模拟令牌句柄，`tp` 为单元素合法结构。
+        if let Err(err) =
+            unsafe { AdjustTokenPrivileges(token.raw(), false, Some(&tp), 0, None, None) }
+        {
+            drop(guard);
+            return Err(IpcError::from_win32_error("AdjustTokenPrivileges", err));
+        }
+        let last = WinError::from_thread();
+        if last.code() == ERROR_NOT_ALL_ASSIGNED.to_hresult() {
+            drop(guard);
+            return Err(IpcError::Win32 {
+                context: label,
+                code: ERROR_NOT_ALL_ASSIGNED.0,
+                message: format!("当前线程令牌未持有或未能分配特权 {label}"),
+            });
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for ScopedThreadPrivilege {
+    fn drop(&mut self) {
+        if self.impersonating {
+            // SAFETY: 撤销当前线程的 `ImpersonateSelf` 模拟令牌，恢复进程默认无激活特权状态。
+            unsafe {
+                let _ = RevertToSelf();
+            }
+            self.impersonating = false;
+        }
+    }
+}
+
+/// 查询指定进程（如桌面父进程）主令牌对应的用户 SID 字符串，用于提权 Worker 锁定合法桌面用户身份，
+/// 防止请求信封伪造 `S-1-5-18`（SYSTEM）或其他用户 SID 跨账户篡改 `HKEY_USERS`。
+pub fn query_process_user_sid(pid: u32) -> Result<String, IpcError> {
+    if pid == 0 {
+        return Err(IpcError::InvalidArgument(
+            "目标进程 PID 不能为 0".to_owned(),
+        ));
+    }
+    // SAFETY: 仅申请 `PROCESS_QUERY_LIMITED_INFORMATION`，句柄交由 `OwnedHandle` 托管。
+    let raw_proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+        .map_err(|e| IpcError::from_win32_error("OpenProcess(QueryUserSid)", e))?;
+    let proc_handle = OwnedHandle::from_raw(raw_proc).ok_or_else(|| IpcError::Win32 {
+        context: "OpenProcess(QueryUserSid)",
+        code: 0,
+        message: "返回无效进程句柄".to_owned(),
+    })?;
+
+    let mut raw_token = HANDLE::default();
+    // SAFETY: `proc_handle` 有效，`raw_token` 交由 `OwnedHandle` 托管。
+    unsafe {
+        OpenProcessToken(proc_handle.raw(), TOKEN_QUERY, &mut raw_token)
+            .map_err(|e| IpcError::from_win32_error("OpenProcessToken(Parent)", e))?;
+    }
+    let token = OwnedHandle::from_raw(raw_token).ok_or_else(|| IpcError::Win32 {
+        context: "OpenProcessToken(Parent)",
+        code: 0,
+        message: "返回无效父进程令牌句柄".to_owned(),
+    })?;
+
+    let mut needed = 0u32;
+    // SAFETY: 首次查询所需缓冲区大小。
+    let first = unsafe { GetTokenInformation(token.raw(), TokenUser, None, 0, &mut needed) };
+    if let Err(err) = first
+        && err.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult()
+    {
+        return Err(IpcError::from_win32_error("GetTokenInformation(size)", err));
+    }
+    if (needed as usize) < size_of::<TOKEN_USER>() {
+        return Err(IpcError::UserContextCapture(format!(
+            "父进程 TokenUser 缓冲区长度异常：{needed}"
+        )));
+    }
+    let mut buf = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+    // SAFETY: `buf` 容量与对齐满足 `TOKEN_USER`。
+    unsafe {
+        GetTokenInformation(
+            token.raw(),
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+        .map_err(|e| IpcError::from_win32_error("GetTokenInformation(TokenUser)", e))?;
+    }
+    // SAFETY: `buf` 头部为有效的 `TOKEN_USER`。
+    let token_user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+    let mut raw_sid = PWSTR::null();
+    // SAFETY: `token_user.User.Sid` 有效，返回内存立即由局部 RAII 释放。
+    unsafe {
+        ConvertSidToStringSidW(token_user.User.Sid, &mut raw_sid)
+            .map_err(|e| IpcError::from_win32_error("ConvertSidToStringSidW(Parent)", e))?;
+    }
+    struct LocalSidGuard(PWSTR);
+    impl Drop for LocalSidGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` 由 `ConvertSidToStringSidW` 分配。
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(self.0.0.cast())));
+                }
+            }
+        }
+    }
+    let sid_guard = LocalSidGuard(raw_sid);
+    // SAFETY: `sid_guard.0` 为以 `\0` 结尾的有效 UTF-16 字符串。
+    let sid = unsafe { sid_guard.0.to_string() }
+        .map_err(|e| IpcError::UserContextCapture(format!("父进程 SID 解码失败：{e}")))?;
+    pipe::validate_sid_str(&sid)?;
+    Ok(sid)
 }
 
 /// 启动父进程退出监视线程：使用 `OpenProcess(SYNCHRONIZE, ...)` 等待父进程结束。
@@ -487,7 +668,8 @@ pub(crate) fn validate_and_normalize_reg_value_parent(
     let norm = segments.join("\\");
     let lower = norm.to_ascii_lowercase();
 
-    // 允许操作 Run / RunOnce / SharedDLLs / MUICache / AppCompatFlags / OpenWithProgids / `.ext` 默认值等受保护容器键内的单个值，但仍拒绝系统关键或底层内核分支。
+    // 允许操作 Run / RunOnce / SharedDLLs / MUICache / AppCompatFlags / OpenWithProgids / 非核心 `.ext` 默认值等容器键内的单个值，
+    // 但严禁修改 `.exe`/`.bat`/`.cmd`/`.reg`/`.msi`/`.lnk` 等核心扩展名默认值，且仍拒绝系统关键分支。
     let lower_unwrapped = lower.replace("\\wow6432node\\", "\\");
     let is_open_with_progids = lower.ends_with("\\openwithprogids")
         && (lower_unwrapped.starts_with("software\\classes\\.")
@@ -496,7 +678,11 @@ pub(crate) fn validate_and_normalize_reg_value_parent(
             ));
     let is_classes_dot_ext_self = lower_unwrapped
         .strip_prefix("software\\classes\\")
-        .is_some_and(|rest| rest.starts_with('.') && !rest.contains('\\'));
+        .is_some_and(|rest| {
+            rest.starts_with('.')
+                && !rest.contains('\\')
+                && !crate::safety::whitelist::is_protected_system_extension(rest)
+        });
     let is_upgrade_code_leaf = lower_unwrapped
         .strip_prefix("software\\classes\\installer\\upgradecodes\\")
         .is_some_and(|rest| rest.len() == 32 && rest.bytes().all(|b| b.is_ascii_hexdigit()));
@@ -627,15 +813,48 @@ fn is_protected_registry_path(hive: RegistryHive, lower: &str) -> bool {
         }
     }
 
+    // 禁止整键删除任何受保护的系统内置 ProgID（如 batfile/cmdfile/regfile/txtfile/inffile/mscfile/exefile/lnkfile 等）
+    if let Some(classes_rel) = lower_unwrapped.strip_prefix("software\\classes\\")
+        && !classes_rel.starts_with('.')
+        && !classes_rel.contains('\\')
+        && crate::safety::whitelist::is_protected_builtin_progid(classes_rel)
+    {
+        return true;
+    }
+
     const COMMON_PROTECTED_PREFIXES: &[&str] = &[
         "software\\microsoft\\windows nt",
         "software\\microsoft\\windows defender",
         "software\\microsoft\\.netframework",
+        "software\\microsoft\\net framework setup",
+        "software\\microsoft\\windows\\currentversion\\sidebyside",
+        "software\\microsoft\\windows\\currentversion\\component based servicing",
+        "software\\microsoft\\cryptography",
+        "software\\microsoft\\systemcertificates",
+        "software\\policies",
+        "software\\classes\\exefile",
+        "software\\classes\\lnkfile",
+        "software\\classes\\batfile",
+        "software\\classes\\cmdfile",
+        "software\\classes\\regfile",
+        "software\\classes\\inffile",
+        "software\\classes\\mscfile",
+        "software\\classes\\folder\\shell\\open",
+        "software\\classes\\folder\\shell\\explore",
+        "software\\classes\\folder\\shell\\opennewtab",
+        "software\\classes\\folder\\shell\\opennewwindow",
+        "software\\classes\\folder\\shell\\opennewprocess",
+        "software\\classes\\folder\\shell\\pintohome",
+        "software\\classes\\directory\\background\\shellex\\contextmenuhandlers\\new",
+        "software\\classes\\allfilesystemobjects\\shellex\\contextmenuhandlers\\sendto",
+        "software\\classes\\*\\shellex\\contextmenuhandlers\\open with",
     ];
-    if COMMON_PROTECTED_PREFIXES
-        .iter()
-        .any(|p| lower == *p || lower.starts_with(&format!("{p}\\")))
-    {
+    if COMMON_PROTECTED_PREFIXES.iter().any(|p| {
+        lower == *p
+            || lower.starts_with(&format!("{p}\\"))
+            || lower_unwrapped == *p
+            || lower_unwrapped.starts_with(&format!("{p}\\"))
+    }) {
         return true;
     }
 
@@ -676,52 +895,167 @@ pub(crate) fn validate_and_normalize_service_name(
             "非法的 Windows 服务名：{raw_service_name}"
         )));
     }
-    const CRITICAL_SERVICES: &[&str] = &[
-        "wuauserv",
-        "bits",
-        "eventlog",
-        "rpcss",
-        "rpceptmapper",
-        "dcomlaunch",
-        "lsm",
-        "plugplay",
-        "power",
-        "dhcp",
-        "dnscache",
-        "lanmanserver",
-        "lanmanworkstation",
-        "netlogon",
-        "samss",
-        "schedule",
-        "winmgmt",
-        "wscsvc",
-        "windefend",
-        "mpssvc",
-        "bfe",
-        "trustedinstaller",
-        "cryptsvc",
-        "w32time",
-        "audiosrv",
-        "audioendpointbuilder",
-        "sppsvc",
-        "themes",
-        "tcpip",
-        "afd",
-        "ntfs",
-        "disk",
-        "volmgr",
-        "partmgr",
-        "mountmgr",
-        "pci",
-        "acpi",
-    ];
-    if CRITICAL_SERVICES.contains(&trimmed.to_ascii_lowercase().as_str()) {
+    if crate::safety::whitelist::is_critical_windows_service(trimmed) {
         return Err(IpcError::ProtectedTarget(format!(
-            "禁止备份删除系统关键服务：{trimmed}"
+            "禁止操作受保护的系统关键服务或驱动：{trimmed}"
         )));
     }
     let key_path = format!(r"SYSTEM\CurrentControlSet\Services\{trimmed}");
     Ok((trimmed.to_owned(), key_path))
+}
+
+/// 提权 Worker 服务端针对服务删除 / 启动类型调整的实时 SCM 纵深校验：
+/// 1. 拒绝所有内置关键系统服务与引导/加密/存储/输入驱动名；
+/// 2. 实时通过 `QueryServiceConfigW` 核查目标服务的真实配置：
+///    - 拒绝 `SERVICE_BOOT_START (0)`、`SERVICE_SYSTEM_START (1)` 与 `dwErrorControl >= SERVICE_ERROR_SEVERE (2)`；
+///    - 当 `allow_drivers == false` 时拒绝全部内核/文件系统驱动；
+///    - 解析 `lpBinaryPathName`（及 `svchost` 的 `Parameters\ServiceDll`），凡落入 `%SystemRoot%` 子树或命中
+///      `CoreWhitelist` 的系统服务/驱动一律拒绝操作。
+pub(crate) fn validate_service_mutation_allowed(
+    raw_service_name: &str,
+    allow_drivers: bool,
+) -> Result<(String, String), IpcError> {
+    let (clean, key_path) = validate_and_normalize_service_name(raw_service_name)?;
+
+    // SAFETY: 仅请求只读 SCM 句柄与 `SERVICE_QUERY_CONFIG`，不修改任何系统状态。
+    let Ok(raw_scm) =
+        (unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) })
+    else {
+        return Ok((clean, key_path));
+    };
+    let Some(scm) = crate::leftovers::services::ScHandleGuard::from_handle(raw_scm) else {
+        return Ok((clean, key_path));
+    };
+    let svc_h = HSTRING::from(clean.as_str());
+    // SAFETY: `scm` 有效，`svc_h` 为有效宽字符串。
+    let Ok(raw_svc) = (unsafe { OpenServiceW(scm.raw(), &svc_h, SERVICE_QUERY_CONFIG) }) else {
+        return Ok((clean, key_path));
+    };
+    let Some(svc) = crate::leftovers::services::ScHandleGuard::from_handle(raw_svc) else {
+        return Ok((clean, key_path));
+    };
+
+    let mut needed = 0u32;
+    // SAFETY: 首次探测所需缓冲区字节数。
+    let _ = unsafe { QueryServiceConfigW(svc.raw(), None, 0, &mut needed) };
+    if needed < size_of::<QUERY_SERVICE_CONFIGW>() as u32 {
+        return Ok((clean, key_path));
+    }
+    let mut buf = vec![0u64; (needed as usize).div_ceil(size_of::<u64>())];
+    let cfg_ptr = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+    // SAFETY: `buf` 对齐且容量充足。
+    if unsafe { QueryServiceConfigW(svc.raw(), Some(cfg_ptr), needed, &mut needed) }.is_err() {
+        return Ok((clean, key_path));
+    }
+    // SAFETY: `QueryServiceConfigW` 成功写入了完整配置结构。
+    let cfg = unsafe { &*cfg_ptr };
+    let svc_type = cfg.dwServiceType.0;
+    let start_type = cfg.dwStartType;
+    let err_ctrl = cfg.dwErrorControl;
+    let is_driver = crate::leftovers::services::is_driver_service_type(svc_type);
+
+    if start_type == SERVICE_BOOT_START || start_type == SERVICE_SYSTEM_START {
+        return Err(IpcError::ProtectedTarget(format!(
+            "禁止操作 Boot/System 级启动服务或驱动：{clean}（StartType={}）",
+            start_type.0
+        )));
+    }
+    if err_ctrl.0 >= SERVICE_ERROR_SEVERE.0 {
+        return Err(IpcError::ProtectedTarget(format!(
+            "禁止操作严重/关键错误控制级别的系统服务或驱动：{clean}（ErrorControl={}）",
+            err_ctrl.0
+        )));
+    }
+    if is_driver && !allow_drivers {
+        return Err(IpcError::ProtectedTarget(format!(
+            "禁止通过启动项管理修改内核/文件系统驱动启动类型：{clean}"
+        )));
+    }
+
+    let raw_bin = crate::leftovers::services::pwstr_to_string(cfg.lpBinaryPathName);
+    let sys_root = crate::leftovers::services::default_system_root();
+    if let Some(parsed) = crate::leftovers::services::parse_service_image_path(&raw_bin, &sys_root)
+    {
+        let target_bin = if parsed.is_svchost {
+            crate::leftovers::services::resolve_svchost_service_dll(&clean, &sys_root)
+                .unwrap_or(parsed.executable_path)
+        } else {
+            parsed.executable_path
+        };
+        let blacklist = crate::safety::KnownFoldersBlacklist::capture_current();
+        let whitelist = crate::safety::CoreWhitelist::new_builtin();
+        if let Err(err) =
+            crate::safety::verify_path_against_guards(&target_bin, &blacklist, &whitelist)
+        {
+            return Err(IpcError::ProtectedTarget(format!(
+                "服务 \"{clean}\" 的二进制映像受系统保护（{}），禁止修改或删除",
+                err
+            )));
+        }
+    }
+
+    Ok((clean, key_path))
+}
+
+/// 校验提权 Worker 写入备份产物（`.hiv`/`.reg`/`.json`）或隔离移动目标路径是否严格位于受控隔离区目录内，
+/// 防止通过恶意路径覆写或删改 `System32`、`Program Files` 或用户文档。
+pub(crate) fn validate_quarantine_managed_path(
+    user_ctx: &UserContext,
+    raw_path: &str,
+) -> Result<crate::safety::NormalizedPath, IpcError> {
+    let blacklist = crate::safety::KnownFoldersBlacklist::from_user_context(user_ctx);
+    let whitelist = crate::safety::CoreWhitelist::new_builtin();
+    let norm =
+        crate::safety::verify_path_against_guards(Path::new(raw_path), &blacklist, &whitelist)
+            .map_err(|e| IpcError::ProtectedTarget(format!("隔离区路径未通过安全校验：{e}")))?;
+
+    let mut allowed_roots: Vec<crate::safety::NormalizedPath> = Vec::new();
+    if let Ok(r) = crate::safety::normalize_path(&crate::quarantine::default_quarantine_root()) {
+        allowed_roots.push(r);
+    }
+    if let Ok(r) = crate::safety::normalize_path(&crate::cache::data_dir()) {
+        allowed_roots.push(r);
+    }
+    if !user_ctx.local_appdata.trim().is_empty()
+        && let Ok(r) = crate::safety::normalize_path(
+            &Path::new(user_ctx.local_appdata.trim()).join("FastUninstaller"),
+        )
+    {
+        allowed_roots.push(r);
+    }
+    if allowed_roots
+        .iter()
+        .any(|root| norm.starts_with_components(root))
+    {
+        return Ok(norm);
+    }
+
+    // 允许同卷隐藏隔离目录 `<Volume>:\.FastUninstallerQuarantine\<tx_id>\<entry>...`
+    let comps = norm.components();
+    if comps.len() >= 4
+        && crate::safety::ordinal_eq(&comps[1], crate::quarantine::tx::SOURCE_VOLUME_HIDDEN_DIR)
+    {
+        return Ok(norm);
+    }
+
+    // 仅在调试/测试构建下允许位于 `%TEMP%\...\Quarantine\` 或 `%TEMP%\...\reg_backup\` 内的隔离沙箱路径；
+    // Release 生产构建绝不放宽至任意临时目录或同名目录。
+    #[cfg(debug_assertions)]
+    if let Ok(temp_norm) = crate::safety::normalize_path(&std::env::temp_dir())
+        && norm.starts_with_components(&temp_norm)
+        && comps.iter().skip(temp_norm.components().len()).any(|c| {
+            crate::safety::ordinal_eq(c, "Quarantine")
+                || crate::safety::ordinal_eq(c, "reg_backup")
+                || crate::safety::ordinal_eq(c, crate::quarantine::tx::SOURCE_VOLUME_HIDDEN_DIR)
+        })
+    {
+        return Ok(norm);
+    }
+
+    Err(IpcError::ProtectedTarget(format!(
+        "禁止提权 Worker 将隔离/备份文件读写到受控隔离区目录之外：{}",
+        norm.as_str()
+    )))
 }
 
 /// 专用于 `ModifyEnvPath` 校验允许操作的环境变量注册表位置。
@@ -895,12 +1229,19 @@ mod tests {
         let user_ctx = UserContext::capture_current().expect("采集用户上下文失败");
 
         // 1) UnlockCloseHandle / UnlockEndProcess 绝不可触碰 System PID 4 或 csrss.exe
-        let err_sys_handle =
-            worker_exec_unlock_close_handle(4, 0x10, false).expect_err("必须拒绝关闭 PID 4 的句柄");
+        let err_sys_handle = worker_exec_unlock_close_handle(4, 0, 0x10, None, false)
+            .expect_err("必须拒绝关闭 PID 4 的句柄");
         assert!(matches!(err_sys_handle, IpcError::ProtectedTarget(_)));
 
-        let err_sys_end =
-            worker_exec_unlock_end_process(4, 0, true, false).expect_err("必须拒绝强杀 PID 4");
+        let err_sys_end = worker_exec_unlock_end_process(
+            4,
+            0,
+            crate::unlock::LockerAppType::Unknown,
+            None,
+            true,
+            false,
+        )
+        .expect_err("必须拒绝强杀 PID 4");
         assert!(matches!(err_sys_end, IpcError::ProtectedTarget(_)));
 
         // 2) UnlockRenameOnReboot / UnlockMoveOrRename 拒绝受保护目录并支持 dry_run

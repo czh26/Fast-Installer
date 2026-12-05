@@ -58,6 +58,15 @@ const CRITICAL_SYSTEM_EXE_NAMES: &[&str] = &[
     "winlogon.exe",
     "fontdrvhost.exe",
     "dwm.exe",
+    "svchost.exe",
+    "lsm.exe",
+    "sihost.exe",
+    "lsaiso.exe",
+    "taskhostw.exe",
+    "searchindexer.exe",
+    "spoolsv.exe",
+    "trustedinstaller.exe",
+    "tiworker.exe",
 ];
 
 /// 文件占用探测与解除过程中的错误类型。
@@ -279,11 +288,36 @@ pub fn is_critical_system_process(pid: u32, name: &str, exe_path: Option<&str>) 
     }
 
     let name_lower = name.trim().to_ascii_lowercase();
-    if name_lower == "system" || name_lower == "registry" {
+    if matches!(
+        name_lower.as_str(),
+        "system" | "registry" | "memcompression" | "secure system" | "vmmem"
+    ) {
         return true;
     }
     let file_only = name_lower.rsplit(['\\', '/']).next().unwrap_or(&name_lower);
     CRITICAL_SYSTEM_EXE_NAMES.contains(&file_only)
+}
+
+/// 判断目标进程是否为真实的 Windows 资源管理器（`%SystemRoot%\explorer.exe`）。
+///
+/// 防止将 `C:\Temp\explorer.exe` 等非系统路径伪造进程误判为系统外壳，
+/// 同时当进程映像路径不可读时按文件名回退保护真实 `explorer.exe`。
+pub fn is_system_explorer_process(pid: u32, name: &str, exe_path: Option<&str>) -> bool {
+    if pid == 0 || pid == 4 {
+        return false;
+    }
+
+    if let Some(raw_path) = exe_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = normalize_win_path_for_system_check(raw_path);
+        if normalized.contains('\\') {
+            let expected = format!(r"{}\explorer.exe", windows_root_dir_lower());
+            return normalized == expected;
+        }
+    }
+
+    let name_lower = name.trim().to_ascii_lowercase();
+    let file_only = name_lower.rsplit(['\\', '/']).next().unwrap_or(&name_lower);
+    file_only == "explorer.exe"
 }
 
 /// 探测占用指定文件或目录的进程与服务列表（通道 A：Restart Manager）。

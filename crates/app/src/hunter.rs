@@ -31,7 +31,8 @@
 
 #![allow(dead_code)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::{OsString, c_void};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStringExt;
@@ -42,10 +43,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use uninstaller_core::ipc::ElevatedClient;
-use uninstaller_core::model::InstalledApp;
+use uninstaller_core::model::{AppFlags, InstalledApp};
 use uninstaller_core::{
-    EndProcessOutcome, LockerAppType, ProcessEndTarget, UnlockError, end_process,
-    ensure_process_action_allowed, is_critical_system_process,
+    CoreWhitelist, EndProcessOutcome, LockerAppType, ProcessEndTarget, UnlockError, end_process,
+    ensure_process_action_allowed, is_critical_system_process, normalize_path,
 };
 use windows::Win32::Foundation::{
     COLORREF, CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, HANDLE, HINSTANCE, HWND,
@@ -147,11 +148,92 @@ const TASKBAR_TRAY_CLASSES: &[&str] = &[
     "traybutton",
 ];
 
+const PROTECTED_WINDOWS_HOST_EXES: &[&str] = &[
+    "applicationframehost.exe",
+    "ctfmon.exe",
+    "textinputhost.exe",
+    "sihost.exe",
+    "startmenuexperiencehost.exe",
+    "shellexperiencehost.exe",
+    "searchhost.exe",
+    "searchapp.exe",
+    "systemsettings.exe",
+    "securityhealthsystray.exe",
+    "securityhealthhost.exe",
+    "runtimebroker.exe",
+    "lockapp.exe",
+    "dllhost.exe",
+    "conhost.exe",
+    "openconsole.exe",
+    "searchindexer.exe",
+    "svchost.exe",
+    "taskhostw.exe",
+];
+
+const TOOLHELP_CACHE_TTL: Duration = Duration::from_millis(500);
+
 static OVERLAY_CLASS_SEQ: AtomicU64 = AtomicU64::new(1);
+static HUNTER_PICK_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct HunterSessionActiveGuard;
+
+impl HunterSessionActiveGuard {
+    fn try_acquire() -> Result<Self, String> {
+        if HUNTER_PICK_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err("猎人模式拾取器已在运行中，请先完成或取消当前拾取".to_owned());
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for HunterSessionActiveGuard {
+    fn drop(&mut self) {
+        HUNTER_PICK_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+fn is_protected_windows_host_exe(exe_path: &Path) -> bool {
+    let raw = exe_path.to_string_lossy();
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    if let Ok(norm) = normalize_path(Path::new(trimmed)) {
+        let wl = CoreWhitelist::new_builtin();
+        if wl.check_path(&norm).is_some() {
+            return true;
+        }
+    }
+
+    let normalized = trimmed
+        .replace('/', "\\")
+        .strip_prefix(r"\\?\")
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    let sys_root = std::env::var("SystemRoot")
+        .unwrap_or_else(|_| r"C:\Windows".to_owned())
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    let sys_prefix = format!("{sys_root}\\");
+    if !normalized.starts_with(&sys_prefix) {
+        return false;
+    }
+    let rel = &normalized[sys_prefix.len()..];
+    if rel.starts_with(r"systemapps\") || rel.starts_with(r"immersivecontrolpanel\") {
+        return true;
+    }
+    let file_name = normalized.rsplit('\\').next().unwrap_or("");
+    PROTECTED_WINDOWS_HOST_EXES.contains(&file_name)
+}
 
 thread_local! {
     static ACTIVE_HOOK_CAPTURE_HWND: Cell<isize> = const { Cell::new(0) };
     static HOVER_POST_PENDING: Cell<bool> = const { Cell::new(false) };
+    static TOOLHELP_NAME_CACHE: RefCell<Option<(Instant, HashMap<u32, String>)>> = const { RefCell::new(None) };
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -247,6 +329,9 @@ pub enum HunterPickStatus {
         exe_path: PathBuf,
         window_title: String,
         instruction: UiLocateInstruction,
+        /// 命中的软件是否为受保护的系统组件/不可移除组件/白名单核心软件（若是则禁用卸载与结束进程）。
+        is_protected_system_app: bool,
+        protected_reason: Option<String>,
     },
     /// 未命中已安装列表，引导进入强制清理此程序所在目录。
     UnmatchedForceClean {
@@ -596,7 +681,8 @@ pub fn classify_hunter_target_with_title(
 
     let exe_str = exe_path.to_string_lossy();
     let exe_opt = (!exe_str.trim().is_empty()).then_some(exe_str.as_ref());
-    if is_critical_system_process(pid, exe_name, exe_opt) {
+    if is_critical_system_process(pid, exe_name, exe_opt) || is_protected_windows_host_exe(exe_path)
+    {
         return HunterPickStatus::CriticalProcessBlocked {
             pid,
             exe_path: exe_path.to_path_buf(),
@@ -611,12 +697,31 @@ pub fn classify_hunter_target_with_title(
     }
 
     match dispatch_locate_path(exe_path, apps) {
-        DropLocateAction::LocateExistingApp(instruction) => HunterPickStatus::MatchedApp {
-            pid,
-            exe_path: exe_path.to_path_buf(),
-            window_title: window_title.to_owned(),
-            instruction,
-        },
+        DropLocateAction::LocateExistingApp(instruction) => {
+            let protected_reason = apps.get(instruction.app_index).and_then(|app| {
+                if app.flags.contains(AppFlags::SYSTEM_COMPONENT)
+                    || app.flags.contains(AppFlags::NO_REMOVE)
+                    || app.flags.contains(AppFlags::UPDATE_OR_HOTFIX)
+                {
+                    return Some(format!(
+                        "「{}」属于系统组件、系统更新或受系统保护条目，已禁用猎人模式一键卸载与结束进程",
+                        app.name
+                    ));
+                }
+                CoreWhitelist::new_builtin()
+                    .check_app_metadata(app)
+                    .map(|hit| hit.reason)
+            });
+            let is_protected_system_app = protected_reason.is_some();
+            HunterPickStatus::MatchedApp {
+                pid,
+                exe_path: exe_path.to_path_buf(),
+                window_title: window_title.to_owned(),
+                instruction,
+                is_protected_system_app,
+                protected_reason,
+            }
+        }
         DropLocateAction::PromptForceClean(prefill) => HunterPickStatus::UnmatchedForceClean {
             pid,
             exe_path: exe_path.to_path_buf(),
@@ -746,7 +851,8 @@ pub fn end_hunter_target_process_with_options(
 
     let exe_str = exe_path.to_string_lossy();
     let exe_opt = (!exe_str.trim().is_empty()).then_some(exe_str.as_ref());
-    if is_critical_system_process(pid, exe_name, exe_opt) {
+    if is_critical_system_process(pid, exe_name, exe_opt) || is_protected_windows_host_exe(exe_path)
+    {
         return Err(UnlockError::CriticalSystemProcessProtected {
             pid,
             name: exe_name.to_owned(),
@@ -755,6 +861,17 @@ pub fn end_hunter_target_process_with_options(
 
     // 二次实时进程与 PPL 校验，防止传入伪造路径绕过对真实 explorer / 系统关键进程的保护。
     let safety_info = ensure_process_action_allowed(pid, Some(exe_name), exe_opt)?;
+    if safety_info
+        .exe_path
+        .as_deref()
+        .map(Path::new)
+        .is_some_and(is_protected_windows_host_exe)
+    {
+        return Err(UnlockError::CriticalSystemProcessProtected {
+            pid,
+            name: safety_info.name,
+        });
+    }
     if safety_info.name.eq_ignore_ascii_case("explorer.exe")
         || safety_info
             .exe_path
@@ -1071,13 +1188,15 @@ impl HunterController {
                 exe_path,
                 window_title,
                 instruction,
+                is_protected_system_app,
+                protected_reason,
             } => {
                 let dir = exe_path
                     .parent()
                     .map(Path::to_path_buf)
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or_else(|| instruction.matched_dir.clone());
-                self.target_pid = Some(pid);
+                self.target_pid = (!is_protected_system_app).then_some(pid);
                 self.target_exe_path = Some(exe_path.clone());
                 self.target_dir_path = Some(dir.clone());
                 self.matched_instruction = Some(instruction.clone());
@@ -1086,9 +1205,13 @@ impl HunterController {
                     dialog_open: true,
                     is_picking: false,
                     result_kind: HUNTER_KIND_MATCHED_APP,
-                    badge_text: "已定位已安装软件".to_owned(),
+                    badge_text: if is_protected_system_app {
+                        "系统受保护组件".to_owned()
+                    } else {
+                        "已定位已安装软件".to_owned()
+                    },
                     title_text: instruction.app_name.clone(),
-                    status_message: instruction.status_message.clone(),
+                    status_message: protected_reason.unwrap_or(instruction.status_message),
                     pid: i32::try_from(pid).unwrap_or(i32::MAX),
                     exe_path: exe_path.display().to_string(),
                     target_dir: dir.display().to_string(),
@@ -1100,10 +1223,10 @@ impl HunterController {
                     ),
                     matched_app_name: instruction.app_name.clone(),
                     matched_app_index: instruction.app_id,
-                    can_locate_and_uninstall: true,
+                    can_locate_and_uninstall: !is_protected_system_app,
                     can_force_clean: false,
                     can_open_dir: !dir.as_os_str().is_empty(),
-                    can_end_process: pid != 0,
+                    can_end_process: pid != 0 && !is_protected_system_app,
                     ..Default::default()
                 };
             }
@@ -1344,40 +1467,49 @@ fn lookup_process_name_toolhelp(target_pid: u32) -> Option<String> {
     if target_pid == 4 {
         return Some("System".to_owned());
     }
-    // SAFETY: 创建进程快照，句柄交由 `OwnedWin32Handle` 自动关闭。
-    let raw_snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
-    let snap = OwnedWin32Handle::from_raw(raw_snap)?;
-
-    let mut entry = PROCESSENTRY32W {
-        dwSize: size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `snap.0` 为有效快照句柄且 `entry.dwSize` 已正确初始化。
-    if unsafe { Process32FirstW(snap.0, &raw mut entry) }.is_err() {
-        return None;
-    }
-
-    loop {
-        if entry.th32ProcessID == target_pid {
-            let end = entry
-                .szExeFile
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(entry.szExeFile.len());
-            let name = String::from_utf16_lossy(&entry.szExeFile[..end])
-                .trim()
-                .to_owned();
-            if !name.is_empty() {
-                return Some(name);
+    TOOLHELP_NAME_CACHE.with(|cache_cell| {
+        let mut cache = cache_cell.borrow_mut();
+        let needs_refresh = match cache.as_ref() {
+            Some((ts, _)) => ts.elapsed() >= TOOLHELP_CACHE_TTL,
+            None => true,
+        };
+        if needs_refresh {
+            let mut map = HashMap::new();
+            // SAFETY: 创建进程快照，句柄交由 `OwnedWin32Handle` 自动关闭。
+            if let Ok(raw_snap) = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
+                && let Some(snap) = OwnedWin32Handle::from_raw(raw_snap)
+            {
+                let mut entry = PROCESSENTRY32W {
+                    dwSize: size_of::<PROCESSENTRY32W>() as u32,
+                    ..Default::default()
+                };
+                // SAFETY: `snap.0` 为有效快照句柄且 `entry.dwSize` 已正确初始化。
+                if unsafe { Process32FirstW(snap.0, &raw mut entry) }.is_ok() {
+                    loop {
+                        let end = entry
+                            .szExeFile
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(entry.szExeFile.len());
+                        let name = String::from_utf16_lossy(&entry.szExeFile[..end])
+                            .trim()
+                            .to_owned();
+                        if !name.is_empty() {
+                            map.insert(entry.th32ProcessID, name);
+                        }
+                        // SAFETY: 枚举下一条系统进程记录。
+                        if unsafe { Process32NextW(snap.0, &raw mut entry) }.is_err() {
+                            break;
+                        }
+                    }
+                }
             }
-            return None;
+            *cache = Some((Instant::now(), map));
         }
-        // SAFETY: 枚举下一条系统进程记录。
-        if unsafe { Process32NextW(snap.0, &raw mut entry) }.is_err() {
-            break;
-        }
-    }
-    None
+        cache
+            .as_ref()
+            .and_then(|(_, map)| map.get(&target_pid).cloned())
+    })
 }
 
 fn is_application_frame_host_exe(path: &Path) -> bool {
@@ -1720,6 +1852,7 @@ fn run_overlay_picker_session<F>(
 where
     F: FnOnce(isize),
 {
+    let _active_guard = HunterSessionActiveGuard::try_acquire()?;
     // SAFETY: `GetSystemMetrics` 为无前置条件的只读屏幕尺寸查询。
     let (vx, vy, vw, vh) = unsafe {
         (
@@ -2014,7 +2147,11 @@ fn build_hover_hud_content(
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned());
     let is_explorer = exe_name.eq_ignore_ascii_case("explorer.exe");
-    let is_critical = is_critical_system_process(info.pid, exe_name, exe_str.as_deref());
+    let is_critical = is_critical_system_process(info.pid, exe_name, exe_str.as_deref())
+        || info
+            .exe_path
+            .as_deref()
+            .is_some_and(is_protected_windows_host_exe);
 
     let tone = if is_explorer || is_critical {
         HoverVisualTone::Blocked
@@ -2134,18 +2271,18 @@ unsafe extern "system" fn low_level_mouse_hook(
             let target_raw = ACTIVE_HOOK_CAPTURE_HWND.with(Cell::get);
             if target_raw != 0 {
                 let target = HWND(target_raw as *mut c_void);
-                let post_msg = match msg {
+                let (post_msg, consume_event) = match msg {
                     WM_MOUSEMOVE => {
                         if HOVER_POST_PENDING.with(|p| p.replace(true)) {
-                            None
+                            (None, false)
                         } else {
-                            Some(WM_HUNTER_HOVER)
+                            (Some(WM_HUNTER_HOVER), false)
                         }
                     }
-                    WM_LBUTTONDOWN => Some(WM_HUNTER_LBUTTONDOWN),
-                    WM_LBUTTONUP => Some(WM_HUNTER_LBUTTONUP),
-                    WM_RBUTTONDOWN | WM_RBUTTONUP => Some(WM_HUNTER_CANCEL),
-                    _ => None,
+                    WM_LBUTTONDOWN => (Some(WM_HUNTER_LBUTTONDOWN), true),
+                    WM_LBUTTONUP => (Some(WM_HUNTER_LBUTTONUP), true),
+                    WM_RBUTTONDOWN | WM_RBUTTONUP => (Some(WM_HUNTER_CANCEL), true),
+                    _ => (None, false),
                 };
                 if let Some(custom_msg) = post_msg {
                     // SAFETY: 异步投递屏幕坐标（实际逻辑中仍会再调 `GetCursorPos` 保证 DPI 一致）。
@@ -2162,6 +2299,10 @@ unsafe extern "system" fn low_level_mouse_hook(
                             HOVER_POST_PENDING.with(|p| p.set(false));
                         }
                     }
+                }
+                if consume_event {
+                    // 吞掉左/右键点击，防止覆层隐藏瞬间发生点击穿透误触底层软件按钮。
+                    return LRESULT(1);
                 }
             }
         }

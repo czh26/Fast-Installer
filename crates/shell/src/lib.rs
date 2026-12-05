@@ -33,8 +33,8 @@ use guard::test_hooks::maybe_trigger_test_panic;
 use guard::{ffi_guard, ffi_guard_result};
 use launch::{
     alloc_co_task_wide, build_locate_command_line, build_unlock_command_lines,
-    extract_paths_from_shell_item_array, format_icon_location, resolve_uninstaller_exe_path,
-    spawn_uninstaller_async,
+    extract_paths_from_shell_item_array, format_icon_location, has_filesystem_item_fast,
+    resolve_uninstaller_exe_path, spawn_uninstaller_async,
 };
 
 /// 根菜单 `IExplorerCommand` CLSID：`{9F4C6A2E-7D1B-4E92-A8C3-5B4A91E0F401}`。
@@ -247,13 +247,19 @@ impl IExplorerCommand_Impl for ExplorerCommand_Impl {
         })
     }
 
-    fn GetState(&self, psiitemarray: Ref<IShellItemArray>, _foktobeslow: BOOL) -> Result<u32> {
+    fn GetState(&self, psiitemarray: Ref<IShellItemArray>, foktobeslow: BOOL) -> Result<u32> {
         ffi_guard_result(|| {
             maybe_trigger_test_panic("IExplorerCommand::GetState");
-            if let Some(arr) = psiitemarray.as_ref()
-                && extract_paths_from_shell_item_array(Some(arr), Some(1))?.is_empty()
-            {
-                return Ok(ECS_HIDDEN.0 as u32);
+            if let Some(arr) = psiitemarray.as_ref() {
+                if !foktobeslow.as_bool() {
+                    if !has_filesystem_item_fast(Some(arr))? {
+                        return Ok(ECS_HIDDEN.0 as u32);
+                    }
+                    return Ok(ECS_ENABLED.0 as u32);
+                }
+                if extract_paths_from_shell_item_array(Some(arr), Some(1))?.is_empty() {
+                    return Ok(ECS_HIDDEN.0 as u32);
+                }
             }
             Ok(ECS_ENABLED.0 as u32)
         })

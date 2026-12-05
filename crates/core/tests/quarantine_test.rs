@@ -579,7 +579,7 @@ fn test_2_registry_backup_restore_and_reg_exe_import_all_types() {
     assert_eq!(skip_res.skipped_count, 1);
     assert_eq!(skip_res.restored_count, 1); // 单值不冲突已还原
 
-    // 使用 Overwrite 还原整棵键
+    // 使用 Overwrite 非破坏性合并还原整棵键：保留后新建的兄弟值 ConflictMarker，并精确还原所有备份键值
     let ow_res = restore_all_in(
         &q_root,
         &report.manifest.tx_id,
@@ -592,7 +592,18 @@ fn test_2_registry_backup_restore_and_reg_exe_import_all_types() {
     )
     .unwrap();
     assert_eq!(ow_res.tx_status, TxStatus::RolledBack);
-    assert_eq!(snapshot_hkcu_values(&rel), expected_root_vals);
+    let restored_root_vals = snapshot_hkcu_values(&rel);
+    for (k, v) in &expected_root_vals {
+        assert_eq!(
+            restored_root_vals.get(k),
+            Some(v),
+            "合并还原应精确恢复备份注册表值：{k}"
+        );
+    }
+    assert!(
+        restored_root_vals.contains_key("ConflictMarker"),
+        "Overwrite 合并还原不得抹除卸载后新写入的无关兄弟注册表值"
+    );
     assert_eq!(snapshot_hkcu_values(&child_rel), expected_child_vals);
 
     // 关键验证：清空原测试键后，通过 Windows 原生 reg.exe import 导入 .reg 文件并逐类型逐字节核对！
@@ -1137,7 +1148,9 @@ fn partial_restore_shred_dry_run_and_worker_helpers() {
     let user_ctx = UserContext::capture_current().unwrap();
     let reg_guard = TestRegGuard::new("worker_ops");
     let worker_rel = reg_guard.rel_path();
-    let hive_out = temp.path.join("worker_probe.hiv");
+    let reg_backup_dir = temp.path.join("reg_backup");
+    fs::create_dir_all(&reg_backup_dir).unwrap();
+    let hive_out = reg_backup_dir.join("worker_probe.hiv");
 
     let w_hive_dry = worker_exec_backup_reg_hive(
         &user_ctx,

@@ -153,10 +153,12 @@ fn scan_firewall_com(install_dir: &Path) -> Result<Vec<LeftoverItem>, String> {
         if name.trim().is_empty() {
             continue;
         }
-        // SAFETY: 读取防火墙规则方向与动作枚举值。
-        let (dir_raw, act_raw) = unsafe { (rule.Direction(), rule.Action()) };
+        // SAFETY: 读取防火墙规则方向、动作与协议号。
+        let (dir_raw, act_raw, proto_raw) =
+            unsafe { (rule.Direction(), rule.Action(), rule.Protocol()) };
         let dir_label = direction_label(dir_raw.unwrap_or(NET_FW_RULE_DIR_IN));
         let act_label = action_label(act_raw.unwrap_or(NET_FW_ACTION_ALLOW));
+        let protocol = proto_raw.ok();
 
         items.push(make_leftover_item(
             LeftoverKind::FirewallRule,
@@ -165,6 +167,7 @@ fn scan_firewall_com(install_dir: &Path) -> Result<Vec<LeftoverItem>, String> {
                 direction: dir_label.to_owned(),
                 action: act_label.to_owned(),
                 application_name: app_raw.clone(),
+                protocol,
             },
             0,
             vec![Evidence::FirewallRuleInInstallDir {
@@ -212,11 +215,13 @@ fn action_label(act: NET_FW_ACTION) -> &'static str {
     }
 }
 
-/// 备份防火墙规则全部属性并从 Windows 防火墙移除（无权限时按需经 Worker 执行）。
+/// 备份防火墙规则全部属性并从 Windows 防火墙精确移除单条匹配规则（无权限时按需经 Worker 执行）。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn backup_and_delete_firewall_rule(
     rule_name: &str,
     application_name: &str,
     direction: &str,
+    protocol: Option<i32>,
     backup_dir: &Path,
     stem: &str,
     should_backup: bool,
@@ -232,6 +237,7 @@ pub(crate) fn backup_and_delete_firewall_rule(
         rule_name,
         application_name,
         direction,
+        protocol,
         should_backup,
     ) {
         Ok(opt_snap) => write_fw_snapshot_opt(backup_dir, stem, opt_snap),
@@ -246,6 +252,7 @@ pub(crate) fn backup_and_delete_firewall_rule(
                     rule_name: rule_name.to_owned(),
                     application_name: application_name.to_owned(),
                     direction: direction.to_owned(),
+                    protocol,
                     dry_run: false,
                 })
                 .map_err(crate::quarantine::map_ipc_err)?;
@@ -295,11 +302,16 @@ fn write_fw_snapshot_opt(
     Ok(Some(path))
 }
 
-/// 本地备份防火墙规则属性并删除（返回 `Ok(None)` 表示规则已不存在）。
+/// 本地备份防火墙规则属性并精确移除匹配的唯一规则实例（返回 `Ok(None)` 表示精确匹配规则已不存在）。
+///
+/// 由于 `INetFwRules::Remove(name)` 仅按名称删除集合中排在首位的规则（同名不同应用会误删其它在装软件），
+/// 本函数先枚举定位精确匹配 `Name + ApplicationName + Direction + Protocol` 的单条 COM 对象，
+/// 将其临时改名为唯一随机名后再调用 `Remove(&temp_name)`，确保 100% 不伤及同名其它规则。
 pub fn backup_and_delete_firewall_rule_local(
     rule_name: &str,
     application_name: &str,
     direction: &str,
+    protocol: Option<i32>,
     capture_snapshot: bool,
 ) -> Result<Option<FirewallRuleSnapshot>, QuarantineError> {
     let (_com, _policy, rules) = open_fw_rules().map_err(|e| QuarantineError::Win32 {
@@ -308,37 +320,72 @@ pub fn backup_and_delete_firewall_rule_local(
         message: e,
     })?;
 
+    let matched_rule =
+        find_matching_rule_object(&rules, rule_name, application_name, direction, protocol)?;
+    let Some(rule) = matched_rule else {
+        return Ok(None);
+    };
+
     let snapshot = if capture_snapshot {
-        find_matching_rule_snapshot(&rules, rule_name, application_name, direction)?
+        Some(capture_rule_snapshot(&rule))
     } else {
         None
     };
 
-    let name_bstr = BSTR::from(rule_name);
-    // SAFETY: 调用 `INetFwRules::Remove` 删除指定名称的规则。
-    match unsafe { rules.Remove(&name_bstr) } {
-        Ok(()) => Ok(snapshot),
-        Err(err) if is_fw_not_found(err.code().0 as u32) => Ok(None),
-        Err(err) if is_fw_access_denied(err.code().0 as u32) => {
-            Err(QuarantineError::AccessDenied {
+    // 先对该精确 COM 规则实例改名为一次性唯一标识再删除，杜绝误删其它软件的同名规则。
+    let unique_tmp_name = format!(
+        "__FU_DEL_{}_{}",
+        std::process::id(),
+        crate::quarantine::random_hex(8)
+    );
+    let tmp_bstr = BSTR::from(unique_tmp_name.as_str());
+    let orig_bstr = BSTR::from(rule_name);
+
+    // SAFETY: `rule` 为有效 `INetFwRule` 对象，通过 `SetName` 赋予唯一临时名称。
+    if let Err(err) = unsafe { rule.SetName(&tmp_bstr) } {
+        if is_fw_access_denied(err.code().0 as u32) {
+            return Err(QuarantineError::AccessDenied {
                 path: PathBuf::from(rule_name),
                 message: err.message(),
-            })
+            });
         }
-        Err(err) => Err(QuarantineError::from_win32_error(
-            "INetFwRules::Remove",
+        return Err(QuarantineError::from_win32_error(
+            "INetFwRule::SetName(temp)",
             err,
-        )),
+        ));
+    }
+
+    // SAFETY: 调用 `INetFwRules::Remove` 仅删除已改名的唯一目标实例。
+    match unsafe { rules.Remove(&tmp_bstr) } {
+        Ok(()) => Ok(snapshot),
+        Err(err) if is_fw_not_found(err.code().0 as u32) => Ok(None),
+        Err(err) => {
+            // 删除失败时尽力恢复原始规则名，不留下临时名残骸
+            // SAFETY: 恢复原始名称。
+            let _ = unsafe { rule.SetName(&orig_bstr) };
+            if is_fw_access_denied(err.code().0 as u32) {
+                Err(QuarantineError::AccessDenied {
+                    path: PathBuf::from(rule_name),
+                    message: err.message(),
+                })
+            } else {
+                Err(QuarantineError::from_win32_error(
+                    "INetFwRules::Remove",
+                    err,
+                ))
+            }
+        }
     }
 }
 
-fn find_matching_rule_snapshot(
+fn find_matching_rule_object(
     rules: &INetFwRules,
     rule_name: &str,
     application_name: &str,
     direction: &str,
-) -> Result<Option<FirewallRuleSnapshot>, QuarantineError> {
-    // 优先通过枚举精确匹配 Name + ApplicationName + Direction（避免重名规则取错快照）
+    protocol: Option<i32>,
+) -> Result<Option<INetFwRule>, QuarantineError> {
+    // 严格通过枚举精确匹配 Name + ApplicationName + Direction + Protocol（避免重名规则错删）
     // SAFETY: 读取 `INetFwRules` COM 集合的只读枚举器接口。
     if let Ok(unk) = unsafe { rules._NewEnum() }
         && let Ok(enum_var) = unk.cast::<IEnumVARIANT>()
@@ -364,23 +411,31 @@ fn find_matching_rule_snapshot(
             if cur_name != rule_name {
                 continue;
             }
-            // SAFETY: 读取防火墙规则的只读 `ApplicationName` 与 `Direction` 属性。
-            let (app_res, dir_res) = unsafe { (rule.ApplicationName(), rule.Direction()) };
+            // SAFETY: 读取防火墙规则的只读 `ApplicationName`、`Direction` 与 `Protocol` 属性。
+            let (app_res, dir_res, proto_res) =
+                unsafe { (rule.ApplicationName(), rule.Direction(), rule.Protocol()) };
             let cur_app = app_res.map(|b| bstr_to_string(&b)).unwrap_or_default();
             let cur_dir = direction_label(dir_res.unwrap_or(NET_FW_RULE_DIR_IN));
-            if (application_name.is_empty() || cur_app.eq_ignore_ascii_case(application_name))
-                && (direction.is_empty() || cur_dir == direction)
-            {
-                return Ok(Some(capture_rule_snapshot(&rule)));
+            let cur_proto = proto_res.ok();
+            let app_ok =
+                application_name.is_empty() || cur_app.eq_ignore_ascii_case(application_name);
+            let dir_ok = direction.is_empty() || cur_dir == direction;
+            let proto_ok = protocol.is_none() || cur_proto == protocol;
+            if app_ok && dir_ok && proto_ok {
+                return Ok(Some(rule));
             }
         }
+        return Ok(None);
     }
 
-    // 回退使用 Item(name)
+    // 仅在集合不支持枚举且未指定特定 ApplicationName 时才允许回退 `Item(name)`
+    if !application_name.is_empty() {
+        return Ok(None);
+    }
     let name_bstr = BSTR::from(rule_name);
     // SAFETY: 按名称查找单条规则。
     match unsafe { rules.Item(&name_bstr) } {
-        Ok(rule) => Ok(Some(capture_rule_snapshot(&rule))),
+        Ok(rule) => Ok(Some(rule)),
         Err(err) if is_fw_not_found(err.code().0 as u32) => Ok(None),
         Err(err) => Err(QuarantineError::from_win32_error("INetFwRules::Item", err)),
     }

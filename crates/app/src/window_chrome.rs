@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWM_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::Controls::MARGINS;
@@ -225,12 +225,7 @@ impl WindowChromeRegistration {
                 None,
             );
             if cmd.0 != 0 {
-                let _ = PostMessageW(
-                    Some(hwnd),
-                    WM_SYSCOMMAND,
-                    WPARAM(cmd.0 as usize),
-                    LPARAM(0),
-                );
+                let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(cmd.0 as usize), LPARAM(0));
             }
         }
     }
@@ -362,11 +357,9 @@ where
     // SAFETY: 仅追加标准顶层可缩放窗口样式位。
     unsafe {
         let cur_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        let required = (WS_CAPTION.0
-            | WS_THICKFRAME.0
-            | WS_SYSMENU.0
-            | WS_MINIMIZEBOX.0
-            | WS_MAXIMIZEBOX.0) as isize;
+        let required =
+            (WS_CAPTION.0 | WS_THICKFRAME.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0)
+                as isize;
         if (cur_style & required) != required {
             let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, cur_style | required);
         }
@@ -556,7 +549,10 @@ mod tests {
             bottom: 870,
         };
         assert_eq!(compute_resize_hit_test(rect, 101, 51, 96), Some(HTTOPLEFT));
-        assert_eq!(compute_resize_hit_test(rect, 1479, 51, 96), Some(HTTOPRIGHT));
+        assert_eq!(
+            compute_resize_hit_test(rect, 1479, 51, 96),
+            Some(HTTOPRIGHT)
+        );
         assert_eq!(
             compute_resize_hit_test(rect, 101, 868, 96),
             Some(HTBOTTOMLEFT)

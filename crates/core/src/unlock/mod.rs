@@ -23,18 +23,22 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ipc::IpcError;
 use crate::ipc::client::ElevatedClient;
 use crate::ipc::protocol::{Request, Response, UserContext};
+use crate::ipc::{IpcError, ScopedThreadPrivilege};
 use crate::quarantine::reg_hive::is_current_process_elevated;
-use crate::safety::{KnownFoldersBlacklist, normalize_path};
+use crate::safety::{
+    CoreWhitelist, KnownFoldersBlacklist, normalize_path, verify_path_against_guards,
+};
+use windows::Win32::Security::SE_DEBUG_NAME;
 
 pub use actions::{
     CloseHandleOutcome, END_PROCESS_GRACEFUL_TIMEOUT, EndProcessOutcome, HandleCloseTarget,
     PostUnlockAction, ProcessEndTarget, ProcessSafetyInfo, RebootRenameOutcome,
     RestartExplorerOutcome, UnlockThenOutcome, UnlockThenRequest, close_handle, close_handle_local,
-    close_handle_with_hint, delete_on_reboot, end_process, ensure_process_action_allowed,
-    rename_on_reboot, restart_explorer, unlock_then, unlock_then_with_blacklist,
+    close_handle_local_verified, close_handle_verified, close_handle_with_hint, delete_on_reboot,
+    end_process, ensure_process_action_allowed, rename_on_reboot, restart_explorer, unlock_then,
+    unlock_then_with_blacklist,
 };
 pub use context_menu::{
     CONTEXT_MENU_LABEL, CONTEXT_MENU_VERB, ContextMenuStatus, DEFAULT_CLASSES_ROOT,
@@ -60,7 +64,8 @@ pub use multi_select::{
 };
 pub use rm::{
     Locker, LockerAppType, MAX_RM_DIR_DEPTH, MAX_RM_FILES, ShutdownFailure, ShutdownReport,
-    UnlockError, find_lockers, is_critical_system_process, shutdown_lockers,
+    UnlockError, find_lockers, is_critical_system_process, is_system_explorer_process,
+    shutdown_lockers,
 };
 
 /// 关键系统进程在界面上展示的统一不可操作提示原因。
@@ -418,6 +423,7 @@ pub fn worker_exec_unlock_deep_probe(
     paths: &[String],
     skip_pids: &[u32],
 ) -> Result<Response, IpcError> {
+    let _debug_priv = ScopedThreadPrivilege::enable("SeDebugPrivilege", SE_DEBUG_NAME).ok();
     let path_bufs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
     let res = probe_deep_local(&path_bufs, skip_pids).map_err(unlock_err_to_ipc)?;
     Ok(Response::UnlockDeepProbeResult {
@@ -428,15 +434,21 @@ pub fn worker_exec_unlock_deep_probe(
 /// 供提权 Worker 处理 [`Request::UnlockCloseHandle`]。
 pub fn worker_exec_unlock_close_handle(
     pid: u32,
+    creation_time: u64,
     handle_value: u64,
+    expected_path: Option<&str>,
     dry_run: bool,
 ) -> Result<Response, IpcError> {
-    let outcome = if dry_run {
-        close_handle_with_hint(pid, handle_value, None, None, true, None)
-            .map_err(unlock_err_to_ipc)?
-    } else {
-        close_handle_local(pid, handle_value).map_err(unlock_err_to_ipc)?
+    let _debug_priv = ScopedThreadPrivilege::enable("SeDebugPrivilege", SE_DEBUG_NAME).ok();
+    let target = HandleCloseTarget {
+        pid,
+        creation_time,
+        handle_value,
+        process_name: None,
+        exe_path: None,
+        expected_path: expected_path.map(str::to_owned),
     };
+    let outcome = close_handle_verified(&target, dry_run, None).map_err(unlock_err_to_ipc)?;
     Ok(Response::UnlockActionResult {
         succeeded: outcome.closed,
         dry_run: outcome.dry_run,
@@ -448,16 +460,19 @@ pub fn worker_exec_unlock_close_handle(
 pub fn worker_exec_unlock_end_process(
     pid: u32,
     creation_time: u64,
+    app_type: LockerAppType,
+    service_short_name: Option<&str>,
     force_kill: bool,
     dry_run: bool,
 ) -> Result<Response, IpcError> {
+    let _debug_priv = ScopedThreadPrivilege::enable("SeDebugPrivilege", SE_DEBUG_NAME).ok();
     let target = ProcessEndTarget {
         pid,
         creation_time,
         process_name: format!("PID {pid}"),
         exe_path: None,
-        app_type: LockerAppType::Unknown,
-        service_short_name: None,
+        app_type,
+        service_short_name: service_short_name.map(str::to_owned),
     };
     let outcome = end_process(&target, force_kill, dry_run, None).map_err(unlock_err_to_ipc)?;
     Ok(Response::UnlockEndProcessResult {
@@ -483,20 +498,11 @@ pub fn worker_exec_unlock_rename_on_reboot(
     let to_norm =
         normalize_path(Path::new(to_path)).map_err(|e| IpcError::InvalidArgument(e.to_string()))?;
     let blacklist = KnownFoldersBlacklist::from_user_context(user_ctx);
-    if let Some(hit) = blacklist.check_path(&from_norm) {
-        return Err(IpcError::ProtectedTarget(format!(
-            "禁止对受保护目录安排重启重命名（{}）：{}",
-            hit.label,
-            from_norm.as_str()
-        )));
-    }
-    if let Some(hit) = blacklist.check_path(&to_norm) {
-        return Err(IpcError::ProtectedTarget(format!(
-            "禁止将重启重命名目标设为受保护目录（{}）：{}",
-            hit.label,
-            to_norm.as_str()
-        )));
-    }
+    let whitelist = CoreWhitelist::new_builtin();
+    verify_path_against_guards(from_norm.as_path(), &blacklist, &whitelist)
+        .map_err(|e| IpcError::ProtectedTarget(e.to_string()))?;
+    verify_path_against_guards(to_norm.as_path(), &blacklist, &whitelist)
+        .map_err(|e| IpcError::ProtectedTarget(e.to_string()))?;
     if dry_run {
         return Ok(Response::UnlockActionResult {
             succeeded: false,
@@ -534,20 +540,11 @@ pub fn worker_exec_unlock_move_or_rename(
     let to_norm =
         normalize_path(Path::new(to_path)).map_err(|e| IpcError::InvalidArgument(e.to_string()))?;
     let blacklist = KnownFoldersBlacklist::from_user_context(user_ctx);
-    if let Some(hit) = blacklist.check_path(&from_norm) {
-        return Err(IpcError::ProtectedTarget(format!(
-            "禁止提权移动受保护目录（{}）：{}",
-            hit.label,
-            from_norm.as_str()
-        )));
-    }
-    if let Some(hit) = blacklist.check_path(&to_norm) {
-        return Err(IpcError::ProtectedTarget(format!(
-            "禁止提权移动至受保护目录（{}）：{}",
-            hit.label,
-            to_norm.as_str()
-        )));
-    }
+    let whitelist = CoreWhitelist::new_builtin();
+    verify_path_against_guards(from_norm.as_path(), &blacklist, &whitelist)
+        .map_err(|e| IpcError::ProtectedTarget(e.to_string()))?;
+    verify_path_against_guards(to_norm.as_path(), &blacklist, &whitelist)
+        .map_err(|e| IpcError::ProtectedTarget(e.to_string()))?;
     if dry_run {
         return Ok(Response::UnlockMoveResult {
             succeeded: false,
@@ -592,8 +589,17 @@ pub fn worker_exec_unlock_move_or_rename(
 }
 
 /// 供提权 Worker 处理 [`Request::UnlockRestartExplorer`]。
+///
+/// 提权 Worker 禁止真实重启 `explorer.exe`（避免以管理员令牌拉起桌面外壳造成系统级权限提升）；
+/// 仅保留 `dry_run = true` 的只读探针能力，真实重启必须在普通用户权限主进程中执行。
 pub fn worker_exec_unlock_restart_explorer(dry_run: bool) -> Result<Response, IpcError> {
-    let out = restart_explorer(dry_run).map_err(unlock_err_to_ipc)?;
+    if !dry_run {
+        return Err(IpcError::ProtectedTarget(
+            "禁止在提权 Worker 中重启资源管理器，以免拉起高权限 explorer.exe；请在普通用户权限桌面进程中执行"
+                .to_owned(),
+        ));
+    }
+    let out = restart_explorer(true).map_err(unlock_err_to_ipc)?;
     Ok(Response::UnlockActionResult {
         succeeded: out.restarted,
         dry_run: out.dry_run,

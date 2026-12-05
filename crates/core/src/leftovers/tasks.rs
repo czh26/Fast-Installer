@@ -64,7 +64,9 @@ pub(crate) enum TaskRestoreOutcome {
     Conflict { target: String, detail: String },
 }
 
-/// 拆分任务完整路径为 `(folder_path, task_name)`。
+/// 拆分并规范化计划任务完整路径为 `(folder_path, task_name)`。
+///
+/// 严格拒绝空路径、`\0` 以及包含 `.` / `..` 路径穿越段或多余空段的输入。
 pub fn split_task_path(task_path: &str) -> Result<(String, String), QuarantineError> {
     let trimmed = task_path.trim().replace('/', "\\");
     if trimmed.is_empty() || trimmed == "\\" || trimmed.contains('\0') {
@@ -72,25 +74,42 @@ pub fn split_task_path(task_path: &str) -> Result<(String, String), QuarantineEr
             "非法的计划任务路径：{task_path}"
         )));
     }
-    let normalized = if trimmed.starts_with('\\') {
-        trimmed
-    } else {
-        format!("\\{trimmed}")
-    };
-    let (parent, name) = normalized.rsplit_once('\\').ok_or_else(|| {
-        QuarantineError::InvalidArgument(format!("非法的计划任务路径：{task_path}"))
-    })?;
-    if name.trim().is_empty() || name == "." || name == ".." {
+    let stripped = trimmed.trim_start_matches('\\');
+    if stripped.is_empty() || stripped.ends_with('\\') {
         return Err(QuarantineError::InvalidArgument(format!(
-            "非法的计划任务名称：{task_path}"
+            "非法的计划任务路径：{task_path}"
         )));
     }
-    let folder = if parent.is_empty() {
+    let segments: Vec<&str> = stripped.split('\\').collect();
+    if segments
+        .iter()
+        .any(|s| s.trim().is_empty() || *s == "." || *s == "..")
+    {
+        return Err(QuarantineError::InvalidArgument(format!(
+            "计划任务路径包含非法或穿越片段：{task_path}"
+        )));
+    }
+    let name = segments.last().copied().unwrap_or_default().to_owned();
+    let folder = if segments.len() == 1 {
         "\\".to_owned()
     } else {
-        parent.to_owned()
+        format!("\\{}", segments[..segments.len() - 1].join("\\"))
     };
-    Ok((folder, name.to_owned()))
+    Ok((folder, name))
+}
+
+/// 判断规范化后的计划任务目录是否属于 Windows 受保护系统任务命名空间（`\Microsoft\Windows`、`\Microsoft\Windows Defender`、`\Microsoft\WindowsUpdate` 等及其所有子目录）。
+pub fn is_protected_system_task_folder(norm_folder: &str) -> bool {
+    let lower = norm_folder.trim().to_ascii_lowercase();
+    const PROTECTED_PREFIXES: &[&str] = &[
+        r"\microsoft\windows",
+        r"\microsoft\windows defender",
+        r"\microsoft\windowsupdate",
+        r"\microsoft\windows media sharing",
+    ];
+    PROTECTED_PREFIXES
+        .iter()
+        .any(|p| lower == *p || lower.starts_with(&format!(r"{p}\")))
 }
 
 /// 判断单条 `Exec` 动作（`Path`、`Arguments`、`WorkingDirectory`）是否指向目标安装目录。

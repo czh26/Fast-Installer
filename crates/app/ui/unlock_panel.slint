@@ -388,7 +388,7 @@ export component UnlockPanel inherits Rectangle {
                 spacing: 4px;
 
                 if root.has-critical-locker : Text {
-                    text: "⚠ 检测到系统关键进程占用（🔒 灰色条目）：禁止强制关闭句柄或结束进程，请优先使用「安排重启后删除」。";
+                    text: "⚠ 检测到系统关键进程占用（🔒 灰色条目）：禁止强制关闭句柄或结束进程；若确认为非系统残留文件，可谨慎使用「安排重启后删除」。";
                     font-size: 12px;
                     font-weight: 600;
                     color: root.dark ? #FCA5A5 : #B91C1C;

@@ -24,6 +24,7 @@ use crate::ipc::IpcError;
 use crate::ipc::client::ElevatedClient;
 use crate::ipc::protocol::{RegistryHive, RegistryView, Request, Response};
 use crate::model::{AppFlags, InstalledApp, Scope};
+use crate::safety::CoreWhitelist;
 use crate::uninstall::expand_env;
 
 /// 创建子进程时隐藏控制台窗口（`CREATE_NO_WINDOW`）。
@@ -112,6 +113,22 @@ struct RegistryTarget {
 /// 1. `app.flags` 包含 [`AppFlags::BROKEN_UNINSTALLER`]；
 /// 2. `app.install_location` 去除首尾空白后为空，或在磁盘上不存在（包含去引号及展开环境变量后的路径检查）。
 pub fn check_broken_entry_eligible(app: &InstalledApp) -> Result<(), BrokenEntryError> {
+    if app.flags.contains(AppFlags::SYSTEM_COMPONENT)
+        || app.flags.contains(AppFlags::UPDATE_OR_HOTFIX)
+        || app.flags.contains(AppFlags::NO_REMOVE)
+    {
+        return Err(BrokenEntryError::Ineligible(
+            "该条目属于系统组件、系统更新或标记为禁止移除的条目，严禁作为失效条目删除".to_owned(),
+        ));
+    }
+
+    if let Some(hit) = CoreWhitelist::new_builtin().check_app_metadata(app) {
+        return Err(BrokenEntryError::Ineligible(format!(
+            "该条目命中核心保护白名单，禁止直接删除注册表项：{}",
+            hit.reason
+        )));
+    }
+
     if !app.flags.contains(AppFlags::BROKEN_UNINSTALLER) {
         let reason = if app.is_msi || app.flags.contains(AppFlags::WINDOWS_INSTALLER) {
             "该条目属于 Windows Installer (MSI) 安装包，不适用失效条目直接清理"
@@ -127,6 +144,11 @@ pub fn check_broken_entry_eligible(app: &InstalledApp) -> Result<(), BrokenEntry
     if !raw_loc.is_empty() {
         let unquoted = raw_loc.trim_matches('"').trim();
         let expanded = expand_env(unquoted);
+        if is_unmounted_drive_path(&expanded) {
+            return Err(BrokenEntryError::Ineligible(format!(
+                "安装目录 \"{raw_loc}\" 所在磁盘卷当前未挂载或未解锁（可能是外接盘/BitLocker），禁止按失效条目删除"
+            )));
+        }
         let exists = Path::new(raw_loc).exists()
             || (!unquoted.is_empty() && Path::new(unquoted).exists())
             || (!expanded.is_empty() && Path::new(&expanded).exists());
@@ -137,7 +159,76 @@ pub fn check_broken_entry_eligible(app: &InstalledApp) -> Result<(), BrokenEntry
         }
     }
 
+    // 若 DisplayIcon 仍指向磁盘上存在的非系统目录可执行/图标文件，说明软件本体大概率仍在
+    let raw_icon = app.display_icon.trim();
+    if !raw_icon.is_empty() {
+        let icon_file = strip_icon_index_and_quotes(raw_icon);
+        let expanded_icon = expand_env(&icon_file);
+        if !expanded_icon.is_empty() {
+            if is_unmounted_drive_path(&expanded_icon) {
+                return Err(BrokenEntryError::Ineligible(format!(
+                    "图标路径 \"{raw_icon}\" 所在磁盘卷当前未挂载或未解锁，禁止按失效条目删除"
+                )));
+            }
+            let icon_path = Path::new(&expanded_icon);
+            if icon_path.is_file() && !is_under_system_root(icon_path) {
+                return Err(BrokenEntryError::Ineligible(format!(
+                    "主程序/图标文件 \"{expanded_icon}\" 仍存在于磁盘上，禁止直接删除注册表项"
+                )));
+            }
+        }
+    }
+
     Ok(())
+}
+
+fn is_unmounted_drive_path(raw: &str) -> bool {
+    let clean = raw.trim().trim_matches('"').replace('/', "\\");
+    let stripped = clean.strip_prefix(r"\\?\").unwrap_or(&clean);
+    let b = stripped.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let root = format!("{}:\\", b[0] as char);
+        return !Path::new(&root).exists();
+    }
+    false
+}
+
+fn strip_icon_index_and_quotes(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('"')
+        && let Some(end) = rest.find('"')
+    {
+        return rest[..end].trim().to_owned();
+    }
+    if let Some((head, tail)) = trimmed.rsplit_once(',') {
+        let t = tail.trim();
+        if !t.is_empty()
+            && t.strip_prefix('-')
+                .unwrap_or(t)
+                .chars()
+                .all(|c| c.is_ascii_digit())
+        {
+            return head.trim().trim_matches('"').to_owned();
+        }
+    }
+    trimmed.trim_matches('"').to_owned()
+}
+
+fn is_under_system_root(path: &Path) -> bool {
+    let sys_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let p_lc = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let s_lc = sys_root
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    p_lc == s_lc || p_lc.starts_with(&format!(r"{s_lc}\"))
 }
 
 /// 将 `InstalledApp` 的注册表位置格式化为 `regedit.exe` 的 `LastKey` 格式。
@@ -374,7 +465,13 @@ fn export_registry_key(
         fs::create_dir_all(parent)?;
     }
 
-    let mut cmd = Command::new("reg.exe");
+    let reg_exe = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(|root| PathBuf::from(root).join("System32").join("reg.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("reg.exe"));
+
+    let mut cmd = Command::new(reg_exe);
     cmd.arg("export")
         .arg(&target.export_key)
         .arg(backup_file)

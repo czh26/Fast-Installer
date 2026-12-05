@@ -21,19 +21,19 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
-use uninstaller_core::ipc::{ElevatedClient, Request, Response, UserContext};
+use uninstaller_core::ipc::{ElevatedClient, UserContext};
 use uninstaller_core::quarantine::{DeleteMode, RebootDeleteOutcome};
 use uninstaller_core::{
     CRITICAL_PROCESS_UI_REASON, ContextMenuStatus, DeepProbeResult, HandleCloseTarget,
     LockSourceKind, LockerAppType, MULTI_SELECT_MERGE_WINDOW, MultiSelectPipeListener,
     PostUnlockAction, PrimaryInstanceGuard, ProcessEndTarget, SingleInstanceRole, UnifiedLockEntry,
     UnifiedProbeReport, UnlockError, UnlockThenRequest, acquire_single_instance_role,
-    close_handle_with_hint, default_multi_select_names, delete_on_reboot, end_process,
-    forward_paths_to_primary, merge_probe_reports, merge_target_paths, normalize_target_path_buf,
-    probe_deep_via_worker_or_local, probe_fast_rm_lockers, query_explorer_context_menu_status,
-    query_explorer_context_menu_status_at, register_explorer_context_menu,
-    register_explorer_context_menu_at, restart_explorer, unlock_then,
-    unregister_explorer_context_menu, unregister_explorer_context_menu_at,
+    close_handle_verified, default_multi_select_names, delete_on_reboot, end_process,
+    forward_paths_to_primary, is_system_explorer_process, merge_probe_reports, merge_target_paths,
+    normalize_target_path_buf, probe_deep_via_worker_or_local, probe_fast_rm_lockers,
+    query_explorer_context_menu_status, query_explorer_context_menu_status_at,
+    register_explorer_context_menu, register_explorer_context_menu_at, restart_explorer,
+    unlock_then, unregister_explorer_context_menu, unregister_explorer_context_menu_at,
 };
 
 /// 由 `crates/app/ui/unlock_window.slint` 编译生成的独立轻量 Slint 窗口模块。
@@ -70,6 +70,14 @@ pub struct UnlockRowView {
     pub is_explorer: bool,
 }
 
+const EXPLORER_UI_PROTECTED_REASON: &str =
+    "Windows 资源管理器禁止直接结束或强关句柄，请点击下方「重启资源管理器」";
+
+fn is_explorer_lock_entry(entry: &UnifiedLockEntry) -> bool {
+    entry.app_type == LockerAppType::Explorer
+        || is_system_explorer_process(entry.pid, &entry.process_name, entry.exe_path.as_deref())
+}
+
 impl UnlockRowView {
     /// 从核心层 [`UnifiedLockEntry`] 构造 UI 行视图。
     pub fn from_entry(entry: &UnifiedLockEntry) -> Self {
@@ -82,8 +90,7 @@ impl UnlockRowView {
             LockSourceKind::RestartManager => (LOCK_KIND_RESTART_MANAGER, String::new()),
         };
 
-        let is_explorer = entry.app_type == LockerAppType::Explorer
-            || entry.process_name.eq_ignore_ascii_case("explorer.exe");
+        let is_explorer = is_explorer_lock_entry(entry);
 
         Self {
             entry_id: entry.entry_id.clone(),
@@ -94,14 +101,18 @@ impl UnlockRowView {
             lock_kind_code,
             handle_hex,
             locked_file: entry.locked_file.clone(),
-            can_close_handle: entry.kind.is_file_handle() && !entry.is_critical_system,
-            can_end_process: !entry.is_critical_system,
+            can_close_handle: entry.kind.is_file_handle()
+                && !entry.is_critical_system
+                && !is_explorer,
+            can_end_process: !entry.is_critical_system && !is_explorer,
             is_critical: entry.is_critical_system,
             critical_reason: if entry.is_critical_system {
                 entry
                     .critical_reason
                     .clone()
                     .unwrap_or_else(|| CRITICAL_PROCESS_UI_REASON.to_owned())
+            } else if is_explorer {
+                EXPLORER_UI_PROTECTED_REASON.to_owned()
             } else {
                 String::new()
             },
@@ -136,6 +147,7 @@ pub enum PendingConfirmAction {
     CloseHandle {
         entry_id: String,
         pid: u32,
+        creation_time: u64,
         handle_value: u64,
         process_name: String,
         exe_path: Option<String>,
@@ -165,6 +177,8 @@ pub enum PendingConfirmAction {
         processes: Vec<ProcessEndTarget>,
         force_kill: bool,
     },
+    /// 登记系统重启后永久删除（写入 `PendingFileRenameOperations`，不可撤销，需显式二次确认）。
+    DeleteOnReboot { paths: Vec<PathBuf> },
     /// 重启资源管理器 `explorer.exe`。
     RestartExplorer,
 }
@@ -307,6 +321,30 @@ impl PendingConfirmAction {
                     ),
                     button_label: "解锁并移动".to_owned(),
                     danger: false,
+                }
+            }
+            Self::DeleteOnReboot { paths } => {
+                let preview = paths
+                    .iter()
+                    .take(3)
+                    .map(|p| format!("• {}", p.display()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let more = if paths.len() > 3 {
+                    format!("\n… 以及另外 {} 个目标", paths.len() - 3)
+                } else {
+                    String::new()
+                };
+                ConfirmDialogSpec {
+                    title: "⚠ 不可逆高风险确认：安排重启后永久删除".to_owned(),
+                    message: format!(
+                        "即将向 Windows 启动会话管理器登记重启后删除（共 {} 个目标）：\n{preview}{more}\n\n\
+                         警告：该操作将在下次开机进入桌面之前直接永久删除文件，**不会**经过事务隔离区或回收站，删除后无法撤销！\n\
+                         请务必确认上述路径不是系统核心文件、驱动程序或个人重要数据（且非空目录不支持直接登记）。确定继续吗？",
+                        paths.len()
+                    ),
+                    button_label: "确认登记重启删除".to_owned(),
+                    danger: true,
                 }
             }
             Self::RestartExplorer => ConfirmDialogSpec {
@@ -506,7 +544,7 @@ impl UnlockController {
         self.report.entries.iter().find(|e| e.entry_id == entry_id)
     }
 
-    /// 准备单行「解锁 / 关闭句柄」确认动作（遇到系统关键进程或非句柄类型直接拒绝）。
+    /// 准备单行「解锁 / 关闭句柄」确认动作（遇到系统关键进程、资源管理器或非句柄类型直接拒绝）。
     pub fn request_close_handle(&mut self, entry_id: &str) -> Result<PendingConfirmAction, String> {
         let entry = self
             .find_entry(entry_id)
@@ -517,6 +555,9 @@ impl UnlockController {
                 .clone()
                 .unwrap_or_else(|| CRITICAL_PROCESS_UI_REASON.to_owned()));
         }
+        if is_explorer_lock_entry(entry) {
+            return Err(EXPLORER_UI_PROTECTED_REASON.to_owned());
+        }
         let LockSourceKind::FileHandle { handle_value, .. } = entry.kind else {
             return Err(format!(
                 "该记录属于「{}」，不能通过关闭句柄解除，请使用「结束进程」或先深度扫描文件句柄",
@@ -526,6 +567,7 @@ impl UnlockController {
         let action = PendingConfirmAction::CloseHandle {
             entry_id: entry.entry_id.clone(),
             pid: entry.pid,
+            creation_time: entry.creation_time,
             handle_value,
             process_name: entry.process_name.clone(),
             exe_path: entry.exe_path.clone(),
@@ -535,7 +577,7 @@ impl UnlockController {
         Ok(action)
     }
 
-    /// 准备单行「结束进程」动作（系统关键进程直接拒绝，普通进程先尝试平滑退出）。
+    /// 准备单行「结束进程」动作（系统关键进程与资源管理器直接拒绝，普通进程先尝试平滑退出）。
     pub fn request_end_process(&mut self, entry_id: &str) -> Result<PendingConfirmAction, String> {
         let entry = self
             .find_entry(entry_id)
@@ -546,6 +588,9 @@ impl UnlockController {
                 .clone()
                 .unwrap_or_else(|| CRITICAL_PROCESS_UI_REASON.to_owned()));
         }
+        if is_explorer_lock_entry(entry) {
+            return Err(EXPLORER_UI_PROTECTED_REASON.to_owned());
+        }
         let target = entry_to_process_end_target(entry);
         Ok(PendingConfirmAction::EndProcess {
             target,
@@ -553,22 +598,24 @@ impl UnlockController {
         })
     }
 
-    /// 收集当前所有可安全解除的非关键句柄与进程（自动跳过受保护系统关键进程）。
+    /// 收集当前所有可安全解除的非关键句柄与进程（自动跳过受保护系统关键进程与 `explorer.exe`）。
     pub fn build_close_all_targets(&self) -> (Vec<HandleCloseTarget>, Vec<ProcessEndTarget>) {
         let mut handles = Vec::new();
         let mut processes = Vec::new();
         let mut seen_pids = HashSet::new();
 
         for entry in &self.report.entries {
-            if entry.is_critical_system {
+            if entry.is_critical_system || is_explorer_lock_entry(entry) {
                 continue;
             }
             if let LockSourceKind::FileHandle { handle_value, .. } = entry.kind {
                 handles.push(HandleCloseTarget {
                     pid: entry.pid,
+                    creation_time: entry.creation_time,
                     handle_value,
                     process_name: Some(entry.process_name.clone()),
                     exe_path: entry.exe_path.clone(),
+                    expected_path: Some(entry.locked_file.clone()),
                 });
             } else if seen_pids.insert(entry.pid) {
                 processes.push(entry_to_process_end_target(entry));
@@ -581,8 +628,13 @@ impl UnlockController {
     pub fn request_close_all(&mut self) -> Result<PendingConfirmAction, String> {
         let (handles, processes) = self.build_close_all_targets();
         if handles.is_empty() && processes.is_empty() {
-            let msg = if self.report.entries.iter().any(|e| e.is_critical_system) {
-                "当前仅检测到受保护的系统关键进程占用，禁止关闭句柄或结束进程；请使用「安排重启后删除」"
+            let msg = if self.report.entries.iter().any(is_explorer_lock_entry)
+                && !self.report.entries.iter().any(|e| e.is_critical_system)
+            {
+                "当前仅检测到 Windows 资源管理器（explorer.exe）占用，请使用「重启资源管理器」安全释放"
+                    .to_owned()
+            } else if self.report.entries.iter().any(|e| e.is_critical_system) {
+                "当前仅检测到受保护的系统关键进程占用，禁止关闭句柄或结束进程；若确认为非系统残留文件，可谨慎使用「安排重启后删除」"
                     .to_owned()
             } else {
                 "当前没有可关闭的非关键句柄或占用进程".to_owned()
@@ -628,6 +680,18 @@ impl UnlockController {
             handles,
             processes,
             force_kill: false,
+        };
+        self.pending_confirm = Some(action.clone());
+        Ok(action)
+    }
+
+    /// 准备「安排重启后删除」高危不可逆确认弹层。
+    pub fn request_delete_on_reboot(&mut self) -> Result<PendingConfirmAction, String> {
+        if self.target_paths.is_empty() {
+            return Err("没有可安排重启后删除的目标路径".to_owned());
+        }
+        let action = PendingConfirmAction::DeleteOnReboot {
+            paths: self.target_paths.clone(),
         };
         self.pending_confirm = Some(action.clone());
         Ok(action)
@@ -841,31 +905,36 @@ pub fn execute_unlock_action(
     match action {
         PendingConfirmAction::CloseHandle {
             pid,
+            creation_time,
             handle_value,
             process_name,
             exe_path,
+            locked_file,
             ..
-        } => match close_handle_with_hint(
-            pid,
-            handle_value,
-            Some(&process_name),
-            exe_path.as_deref(),
-            dry_run,
-            client,
-        ) {
-            Ok(out) => UnlockActionExecution {
-                succeeded: out.closed || out.dry_run,
-                needs_force_confirmation: None,
-                should_rescan: out.closed,
-                message: out.message,
-            },
-            Err(err) => UnlockActionExecution {
-                succeeded: false,
-                needs_force_confirmation: None,
-                should_rescan: false,
-                message: err.to_string(),
-            },
-        },
+        } => {
+            let target = HandleCloseTarget {
+                pid,
+                creation_time,
+                handle_value,
+                process_name: Some(process_name),
+                exe_path,
+                expected_path: (!locked_file.trim().is_empty()).then_some(locked_file),
+            };
+            match close_handle_verified(&target, dry_run, client) {
+                Ok(out) => UnlockActionExecution {
+                    succeeded: out.closed || out.dry_run,
+                    needs_force_confirmation: None,
+                    should_rescan: out.closed,
+                    message: out.message,
+                },
+                Err(err) => UnlockActionExecution {
+                    succeeded: false,
+                    needs_force_confirmation: None,
+                    should_rescan: false,
+                    message: err.to_string(),
+                },
+            }
+        }
         PendingConfirmAction::EndProcess { target, force_kill } => {
             match end_process(&target, force_kill, dry_run, client) {
                 Ok(out) => {
@@ -903,14 +972,7 @@ pub fn execute_unlock_action(
             let mut errors = Vec::new();
 
             for h in &handles {
-                match close_handle_with_hint(
-                    h.pid,
-                    h.handle_value,
-                    h.process_name.as_deref(),
-                    h.exe_path.as_deref(),
-                    dry_run,
-                    client,
-                ) {
+                match close_handle_verified(h, dry_run, client) {
                     Ok(out) if out.closed || out.dry_run => closed_handles += 1,
                     Ok(out) => errors.push(out.message),
                     Err(err) => errors.push(err.to_string()),
@@ -1001,6 +1063,9 @@ pub fn execute_unlock_action(
                 client,
             )
         }
+        PendingConfirmAction::DeleteOnReboot { paths } => {
+            execute_delete_on_reboot_batch(&paths, dry_run, client)
+        }
         PendingConfirmAction::RestartExplorer => match restart_explorer(dry_run) {
             Ok(out) => UnlockActionExecution {
                 succeeded: out.restarted || out.dry_run,
@@ -1008,45 +1073,12 @@ pub fn execute_unlock_action(
                 should_rescan: out.restarted,
                 message: out.message,
             },
-            Err(err) => {
-                if let Some(c) = client
-                    && !dry_run
-                    && matches!(
-                        err,
-                        UnlockError::ElevationRequired(_) | UnlockError::Win32 { .. }
-                    )
-                {
-                    match c.call(Request::UnlockRestartExplorer { dry_run: false }) {
-                        Ok(Response::UnlockActionResult {
-                            succeeded, message, ..
-                        }) => UnlockActionExecution {
-                            succeeded,
-                            needs_force_confirmation: None,
-                            should_rescan: succeeded,
-                            message,
-                        },
-                        Ok(other) => UnlockActionExecution {
-                            succeeded: false,
-                            needs_force_confirmation: None,
-                            should_rescan: false,
-                            message: format!("Worker 返回非预期重启资源管理器响应：{other:?}"),
-                        },
-                        Err(ipc_err) => UnlockActionExecution {
-                            succeeded: false,
-                            needs_force_confirmation: None,
-                            should_rescan: false,
-                            message: ipc_err.to_string(),
-                        },
-                    }
-                } else {
-                    UnlockActionExecution {
-                        succeeded: false,
-                        needs_force_confirmation: None,
-                        should_rescan: false,
-                        message: err.to_string(),
-                    }
-                }
-            }
+            Err(err) => UnlockActionExecution {
+                succeeded: false,
+                needs_force_confirmation: None,
+                should_rescan: false,
+                message: err.to_string(),
+            },
         },
     }
 }
@@ -1673,37 +1705,19 @@ fn wire_unlock_window_callbacks(
         });
     }
 
-    // 「安排重启后删除」
+    // 「安排重启后删除」（弹出不可逆高风险二次确认，绝不点击即写入 PendingFileRenameOperations）
     {
         let weak = window.as_weak();
         let ctrl = Arc::clone(controller);
-        let cli = Arc::clone(client);
         window.on_delete_on_reboot_requested(move || {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            let paths = {
-                let mut c = ctrl.lock().unwrap_or_else(|e| e.into_inner());
-                c.set_action_busy(
-                    true,
-                    Some("正在登记重启后删除（PendingFileRenameOperations）…".to_owned()),
-                );
-                apply_snapshot_to_window(&ui, &c.snapshot());
-                c.target_paths().to_vec()
-            };
-            let weak_cb = ui.as_weak();
-            let ctrl_cb = Arc::clone(&ctrl);
-            let cli_bg = Arc::clone(&cli);
-            thread::spawn(move || {
-                let res = execute_delete_on_reboot_batch(&paths, false, Some(cli_bg.as_ref()));
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(u) = weak_cb.upgrade() {
-                        let mut c = ctrl_cb.lock().unwrap_or_else(|e| e.into_inner());
-                        c.apply_action_result(&res);
-                        apply_snapshot_to_window(&u, &c.snapshot());
-                    }
-                });
-            });
+            let mut c = ctrl.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = c.request_delete_on_reboot() {
+                c.apply_scan_error(err);
+            }
+            apply_snapshot_to_window(&ui, &c.snapshot());
         });
     }
 

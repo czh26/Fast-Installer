@@ -537,10 +537,11 @@ fn execute_pending_items_in_manifest(
                 should_backup,
                 worker_client,
             )
-            .map(|(snap_path, reg_art, _marked_reboot)| {
+            .map(|(snap_path, reg_art, marked_reboot)| {
                 manifest.items[idx].quarantine_path = snap_path;
                 manifest.items[idx].reg_backup = reg_art;
                 manifest.items[idx].external_quarantine = false;
+                manifest.items[idx].pending_reboot = marked_reboot;
             }),
             LeftoverLocation::ScheduledTask { task_path, .. } => {
                 crate::leftovers::tasks::backup_and_delete_task(
@@ -559,11 +560,13 @@ fn execute_pending_items_in_manifest(
                 name,
                 direction,
                 application_name,
+                protocol,
                 ..
             } => crate::leftovers::firewall::backup_and_delete_firewall_rule(
                 &name,
                 &application_name,
                 &direction,
+                protocol,
                 &reg_dir,
                 &item_stem,
                 should_backup,
@@ -774,6 +777,12 @@ pub fn resume_pending_transaction_in(
 
     fs::create_dir_all(to_win32_long_path(&tx_dir.join(FILES_BACKUP_DIR_NAME)))?;
     fs::create_dir_all(to_win32_long_path(&tx_dir.join(REG_BACKUP_DIR_NAME)))?;
+
+    // 恢复执行崩溃遗留的 Pending 事务前，对每一项 Pending 条目重新运行硬黑名单/核心白名单/系统对象二次校验，
+    // 防止磁盘 manifest.json 被外部篡改或过期后绕过 SafetyApproved 执行危险删除。
+    revalidate_pending_manifest_items(&mut manifest);
+    write_manifest_atomic(&tx_dir, &manifest)?;
+
     execute_pending_items_in_manifest(&tx_dir, &mut manifest, opts, client)?;
 
     let succeeded_count = manifest
@@ -1297,6 +1306,11 @@ pub fn purge_in(root: &Path, tx_id: &str) -> Result<u64, QuarantineError> {
             if item.external_quarantine
                 && let Some(q_path) = &item.quarantine_path
             {
+                // 严格校验外部隔离负载路径必须位于 `<Drive>:\.FastUninstallerQuarantine\<tx_id>\...` 内，
+                // 彻底防止 manifest.json 被篡改后诱导 `purge` 删除系统或用户任意文件。
+                if !is_valid_external_quarantine_payload(q_path, tx_id) {
+                    continue;
+                }
                 freed = freed.saturating_add(measure_path_bytes(q_path));
                 let _ = delete_path_recursive(q_path);
                 if let Some(parent) = q_path.parent()
@@ -1322,6 +1336,118 @@ pub fn purge_in(root: &Path, tx_id: &str) -> Result<u64, QuarantineError> {
 
     delete_path_recursive(&tx_dir)?;
     Ok(freed)
+}
+
+fn revalidate_pending_manifest_items(manifest: &mut TxManifest) {
+    let blacklist = crate::safety::KnownFoldersBlacklist::from_user_context(&manifest.user_ctx);
+    let whitelist = crate::safety::CoreWhitelist::new_builtin();
+
+    for item in &mut manifest.items {
+        if item.status != ItemExecStatus::Pending {
+            continue;
+        }
+        let violation: Option<String> = match &item.location {
+            LeftoverLocation::Path(p) => {
+                crate::safety::verify_path_against_guards(p, &blacklist, &whitelist)
+                    .err()
+                    .map(|e| e.to_string())
+            }
+            LeftoverLocation::Registry {
+                hive,
+                key_path,
+                value_name,
+                ..
+            } => {
+                if value_name.is_none() {
+                    whitelist
+                        .check_registry(*hive, key_path)
+                        .map(|hit| hit.reason)
+                } else {
+                    None
+                }
+            }
+            LeftoverLocation::Service { name, .. } => {
+                crate::ipc::validate_service_mutation_allowed(name, true)
+                    .err()
+                    .map(|e| e.to_string())
+            }
+            LeftoverLocation::ScheduledTask { task_path, .. } => {
+                match crate::leftovers::tasks::split_task_path(task_path) {
+                    Ok((folder, _)) => {
+                        if crate::leftovers::tasks::is_protected_system_task_folder(&folder) {
+                            Some(format!("受保护系统计划任务目录：{folder}"))
+                        } else {
+                            None
+                        }
+                    }
+                    Err(e) => Some(e.to_string()),
+                }
+            }
+            LeftoverLocation::FirewallRule {
+                name,
+                application_name,
+                ..
+            } => {
+                if let Some(hit) = whitelist.check_name_keyword(name) {
+                    Some(hit.reason)
+                } else if !application_name.trim().is_empty() {
+                    let expanded = crate::uninstall::expand_env(application_name.trim());
+                    crate::safety::verify_path_against_guards(
+                        Path::new(&expanded),
+                        &blacklist,
+                        &whitelist,
+                    )
+                    .err()
+                    .map(|e| e.to_string())
+                } else {
+                    None
+                }
+            }
+            LeftoverLocation::EnvPathSegment { segment, .. } => {
+                let expanded = crate::uninstall::expand_env(segment.trim());
+                crate::safety::verify_path_against_guards(
+                    Path::new(&expanded),
+                    &blacklist,
+                    &whitelist,
+                )
+                .err()
+                .map(|e| e.to_string())
+            }
+            LeftoverLocation::SharedDllRef { .. } => None,
+        };
+
+        if let Some(reason) = violation {
+            item.status = ItemExecStatus::Failed;
+            item.error_message = Some(format!("恢复 Pending 事务前二次安全校验已拦截：{reason}"));
+        }
+    }
+}
+
+/// 严格校验外部隔离区负载路径是否位于 `<Drive>:\.FastUninstallerQuarantine\<tx_id>\<entry>` 下且不含路径穿越。
+fn is_valid_external_quarantine_payload(q_path: &Path, tx_id: &str) -> bool {
+    let Ok(norm) = crate::safety::normalize_path(q_path) else {
+        return false;
+    };
+    let comps = norm.components();
+    // 期望分量结构: ["X:", ".FastUninstallerQuarantine", "<tx_id>", "<entry>", ...]
+    if comps.len() < 4 {
+        return false;
+    }
+    let drive_ok = comps[0].len() == 2
+        && comps[0].as_bytes()[0].is_ascii_alphabetic()
+        && comps[0].as_bytes()[1] == b':';
+    if !drive_ok {
+        return false;
+    }
+    if !comps[1].eq_ignore_ascii_case(SOURCE_VOLUME_HIDDEN_DIR) {
+        return false;
+    }
+    if !comps[2].eq_ignore_ascii_case(tx_id) {
+        return false;
+    }
+    // 确认 q_path 自身不是重解析点且 .FastUninstallerQuarantine 目录本身也不是重解析点
+    let hidden_root = PathBuf::from(format!("{}\\{}", comps[0], comps[1]));
+    !fs::symlink_metadata(&hidden_root).is_ok_and(|m| m.file_type().is_symlink())
 }
 
 /// 统计默认隔离区当前占用的总磁盘字节数。

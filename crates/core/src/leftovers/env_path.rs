@@ -349,15 +349,25 @@ pub fn match_env_path_segment(raw_segment: &str, terms: &MatchTerms) -> Option<V
         && !is_unsafe_substring_anchor(install_dir)
         && is_path_equal_or_under(&norm_seg, install_dir)
     {
+        // 若分段包含用户自定义的间接环境变量（如 `%JAVA_HOME%\bin`、`%NVM_SYMLINK%`），
+        // 该变量可能被多版本管理工具或其它版本复用，不得给高置信度默认勾选。
+        if contains_custom_env_var(cleaned) {
+            return Some(vec![Evidence::NameMatchesAppName {
+                matched_term: raw_segment.to_owned(),
+            }]);
+        }
         return Some(vec![Evidence::EnvPathPointsToInstallDir {
             segment: raw_segment.to_owned(),
             missing_on_disk: !norm_seg.exists(),
         }]);
     }
 
-    // 2. 路径已不存在（且没有未解析的 %VAR% 占位符）且路径分量命中软件强特征词
+    // 2. 路径已不存在（且驱动器根已挂载、无未解析 %VAR% 占位符）且路径分量命中软件强特征词
+    // 注意：此类仅凭名称猜测的缺失路径段不再附带 EnvPathPointsToInstallDir，避免默认勾选误删。
     if !expanded_trimmed.contains('%')
+        && !contains_custom_env_var(cleaned)
         && looks_absolute_win_path_buf(&norm_seg)
+        && drive_root_exists(&norm_seg)
         && !norm_seg.exists()
     {
         for comp in norm_seg.components() {
@@ -367,29 +377,65 @@ pub fn match_env_path_segment(raw_segment: &str, terms: &MatchTerms) -> Option<V
             let s = os.to_string_lossy();
             let hit = match_name_against_terms(&s, terms);
             if let Some(app_term) = hit.app_term {
-                return Some(vec![
-                    Evidence::EnvPathPointsToInstallDir {
-                        segment: raw_segment.to_owned(),
-                        missing_on_disk: true,
-                    },
-                    Evidence::NameMatchesAppName {
-                        matched_term: app_term,
-                    },
-                ]);
+                return Some(vec![Evidence::NameMatchesAppName {
+                    matched_term: app_term,
+                }]);
             }
             if let Some(exe) = hit.exe_name {
-                return Some(vec![
-                    Evidence::EnvPathPointsToInstallDir {
-                        segment: raw_segment.to_owned(),
-                        missing_on_disk: true,
-                    },
-                    Evidence::ExecutableNameMatch { exe_name: exe },
-                ]);
+                return Some(vec![Evidence::ExecutableNameMatch { exe_name: exe }]);
             }
         }
     }
 
     None
+}
+
+fn contains_custom_env_var(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(rel_end) = raw[i + 1..].find('%')
+        {
+            let var_name = &raw[i + 1..i + 1 + rel_end];
+            if !var_name.is_empty() {
+                let lower = var_name.to_ascii_lowercase();
+                let is_standard_os_dir = matches!(
+                    lower.as_str(),
+                    "systemroot"
+                        | "windir"
+                        | "programfiles"
+                        | "programfiles(x86)"
+                        | "programw6432"
+                        | "localappdata"
+                        | "appdata"
+                        | "userprofile"
+                        | "programdata"
+                        | "systemdrive"
+                        | "homedrive"
+                        | "homepath"
+                );
+                if !is_standard_os_dir {
+                    return true;
+                }
+            }
+            i += rel_end + 2;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn drive_root_exists(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let root = format!("{}:\\", b[0] as char);
+        return Path::new(&root).exists();
+    }
+    // UNC 路径在离线状态下同样无法证明已删除，保守返回 false
+    false
 }
 
 fn looks_absolute_win_path_buf(path: &Path) -> bool {

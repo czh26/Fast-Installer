@@ -34,6 +34,7 @@ component LeftoverGroupHeader inherits Rectangle {
     in property <int> count;
     in property <color> badge-color;
     in property <bool> show-select-actions: false;
+    in property <bool> show-select-all: true;
     in property <bool> show-collapse-toggle: false;
     in-out property <bool> expanded: true;
     callback select-all();
@@ -71,7 +72,7 @@ component LeftoverGroupHeader inherits Rectangle {
 
         if root.show-select-actions && root.count > 0 : HorizontalLayout {
             spacing: 6px;
-            Button {
+            if root.show-select-all : Button {
                 text: "全选";
                 clicked => {
                     root.select-all();
@@ -590,12 +591,13 @@ export component LeftoverDialog inherits Rectangle {
                                     open-location(loc) => { root.open-location(loc); }
                                 }
 
-                                // 2. 🛡️ 个人数据（强制不勾选，带醒目警告）
+                                // 2. 🛡️ 个人数据（强制不勾选，带醒目警告；禁止一键全选）
                                 if root.personal-rows.length > 0 : LeftoverGroupHeader {
                                     title: "🛡️ 个人数据 / 存档 / 用户配置（强制默认不勾选）";
                                     count: root.personal-rows.length;
                                     badge-color: #3B82F6;
                                     show-select-actions: !root.preview-mode;
+                                    show-select-all: false;
                                     select-all => { root.toggle-group(1, true); }
                                     select-none => { root.toggle-group(1, false); }
                                 }
@@ -641,12 +643,13 @@ export component LeftoverDialog inherits Rectangle {
                                     open-location(loc) => { root.open-location(loc); }
                                 }
 
-                                // 4. 🔴 低置信度（默认折叠）
+                                // 4. 🔴 低置信度（默认折叠，禁止一键全选以免批量勾选驱动/弱匹配项）
                                 if root.low-rows.length > 0 : LeftoverGroupHeader {
                                     title: "🔴 低置信度（弱关键词命中，默认折叠）";
                                     count: root.low-rows.length;
                                     badge-color: #EF4444;
                                     show-select-actions: !root.preview-mode && root.show-low-confidence;
+                                    show-select-all: false;
                                     show-collapse-toggle: true;
                                     expanded <=> root.show-low-confidence;
                                     select-all => { root.toggle-group(3, true); }

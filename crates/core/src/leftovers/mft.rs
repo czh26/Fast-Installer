@@ -79,6 +79,10 @@ const WIN32_DRIVE_REMOTE: u32 = 4;
 /// 默认路径向上追溯最大深度（防循环引用或畸形深目录）。
 pub const DEFAULT_MAX_PATH_DEPTH: usize = 256;
 
+/// 全盘 MFT 内存索引单次会话软上限（1500 万条节点约占 ~1 GiB 堆内存），
+/// 超出时自动截断并降级至常规热点扫描，防止超大盘/海量小文件场景引发 Worker OOM。
+pub const MAX_MFT_INDEX_ENTRIES: usize = 15_000_000;
+
 /// `FSCTL_ENUM_USN_DATA` 单次 IOCTL 输出缓冲区大小（256 KiB）。
 const MFT_ENUM_BUFFER_BYTES: usize = 256 * 1024;
 
@@ -404,6 +408,9 @@ impl CompactMftIndex {
         file_attributes: u32,
         name: &str,
     ) -> Result<u32, MftError> {
+        if self.entries.len() >= MAX_MFT_INDEX_ENTRIES {
+            return Err(MftError::NodeLimitExceeded(self.entries.len()));
+        }
         let name_bytes = name.as_bytes();
         let node_idx = u32::try_from(self.entries.len())
             .map_err(|_| MftError::NodeLimitExceeded(self.entries.len()))?;
@@ -442,6 +449,9 @@ impl CompactMftIndex {
         file_attributes: u32,
         name_utf16: &[u16],
     ) -> Result<u32, MftError> {
+        if self.entries.len() >= MAX_MFT_INDEX_ENTRIES {
+            return Err(MftError::NodeLimitExceeded(self.entries.len()));
+        }
         let node_idx = u32::try_from(self.entries.len())
             .map_err(|_| MftError::NodeLimitExceeded(self.entries.len()))?;
         let start_offset = self.name_arena.len();
@@ -917,6 +927,9 @@ impl CompactMftIndex {
         file_attributes: u32,
         name: &str,
     ) -> Result<u32, MftError> {
+        if self.entries.len() >= MAX_MFT_INDEX_ENTRIES {
+            return Err(MftError::NodeLimitExceeded(self.entries.len()));
+        }
         let node_idx = u32::try_from(self.entries.len())
             .map_err(|_| MftError::NodeLimitExceeded(self.entries.len()))?;
         let name_bytes = name.as_bytes();
@@ -2015,6 +2028,19 @@ fn ingest_single_ntfs_volume(
                     break;
                 }
                 start_frn = next_start_frn;
+            }
+            Err(MftError::NodeLimitExceeded(n)) => {
+                return VolumeMftStatus {
+                    drive: drv.drive.clone(),
+                    filesystem: drv.filesystem.clone(),
+                    skipped_reason: Some(format!(
+                        "卷 {} 达到 MFT 内存索引节点上限（{n} >= {MAX_MFT_INDEX_ENTRIES}），已安全截断并降级至常规热点扫描",
+                        drv.drive
+                    )),
+                    indexed_count,
+                    next_usn,
+                    journal_id,
+                };
             }
             Err(err) => {
                 return VolumeMftStatus {

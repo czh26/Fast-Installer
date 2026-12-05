@@ -7,6 +7,7 @@
 //! - 解析 `Package::Logo()` 及 `AppxManifest.xml` 清单图标并适配 MRT `.scale-*`/`.targetsize-*` 路径；
 //! - 提供 `uninstall_uwp_package(package_full_name, dry_run)` 包装 `RemovePackageAsync`（支持 dry-run 与进度回传）。
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -17,12 +18,99 @@ use windows::Win32::Foundation::{FILETIME, RPC_E_CHANGED_MODE};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::core::HSTRING;
 use windows_future::AsyncOperationProgressHandler;
+use windows_registry::LOCAL_MACHINE;
 
 use crate::enrich::resolve_msix_logo_path;
 use crate::model::{AppFlags, InstalledApp, Scope, SourceKind};
 use crate::registry::filetime_to_local_date;
 
 use super::SourceError;
+
+/// 受保护的 Windows 关键系统 UWP / MSIX 包名前缀（全小写）。
+const CRITICAL_SYSTEM_UWP_PREFIXES: &[&str] = &[
+    "microsoft.windowsstore",
+    "microsoft.storepurchaseapp",
+    "microsoft.sechealthui",
+    "microsoft.desktopappinstaller",
+    "microsoft.ui.xaml",
+    "microsoft.vclibs",
+    "microsoft.windowsappruntime",
+    "microsoftwindows.client.",
+    "microsoft.windows.shellexperiencehost",
+    "microsoft.windows.startmenuexperiencehost",
+    "microsoft.windows.search",
+    "microsoft.windows.cloudexperiencehost",
+    "microsoft.windows.oobenetworkcaptiveportal",
+    "microsoft.windows.oobenetworkconnectionflow",
+    "microsoft.windows.peopleexperiencehost",
+    "microsoft.windows.sechealthui",
+    "microsoft.windows.assignedaccesslockapp",
+    "microsoft.windows.contentdeliverymanager",
+    "microsoft.windows.capturepicker",
+    "microsoft.windows.pinningconfirmationdialog",
+    "microsoft.aad.brokerplugin",
+    "microsoft.accountscontrol",
+    "microsoft.creddialoghost",
+    "microsoft.lockapp",
+    "microsoft.bioenrollment",
+    "microsoft.ecapp",
+    "microsoft.win32webviewhost",
+    "windows.immersivecontrolpanel",
+];
+
+/// 判断 UWP `PackageFullName` / `PackageFamilyName` 是否属于关键受保护系统包。
+pub fn is_protected_uwp_package_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let pkg_base = lower.split('_').next().unwrap_or(&lower);
+    CRITICAL_SYSTEM_UWP_PREFIXES.iter().any(|prefix| {
+        if prefix.ends_with('.') {
+            pkg_base.starts_with(prefix)
+        } else {
+            pkg_base == *prefix || pkg_base.starts_with(&format!("{prefix}."))
+        }
+    })
+}
+
+fn collect_inbox_appx_package_names() -> HashSet<String> {
+    let mut set = HashSet::new();
+    let Ok(key) = LOCAL_MACHINE
+        .options()
+        .read()
+        .open(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\InboxApplications")
+    else {
+        return set;
+    };
+    let Ok(subkeys) = key.keys() else {
+        return set;
+    };
+    for sub in subkeys.take(512) {
+        let lower = sub.trim().to_ascii_lowercase();
+        if !lower.is_empty() {
+            if let Some(base) = lower.split('_').next()
+                && !base.is_empty()
+            {
+                set.insert(base.to_owned());
+            }
+            set.insert(lower);
+        }
+    }
+    set
+}
+
+fn is_inbox_appx_package(full_name: &str, inbox: &HashSet<String>) -> bool {
+    let lower = full_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if inbox.contains(&lower) {
+        return true;
+    }
+    let base = lower.split('_').next().unwrap_or(&lower);
+    inbox.contains(base)
+}
 
 /// UWP / MSIX 包扫描结果。
 #[derive(Debug, Clone)]
@@ -99,9 +187,10 @@ pub fn scan_uwp_apps() -> Result<UwpScanResult, SourceError> {
             message: e.to_string(),
         })?;
 
+    let inbox_pkgs = collect_inbox_appx_package_names();
     let mut apps = Vec::new();
     for pkg in packages {
-        if let Some(app) = read_uwp_package(&pkg) {
+        if let Some(app) = read_uwp_package(&pkg, &inbox_pkgs) {
             apps.push(app);
         }
     }
@@ -113,8 +202,9 @@ pub fn scan_uwp_apps() -> Result<UwpScanResult, SourceError> {
     })
 }
 
-fn read_uwp_package(pkg: &Package) -> Option<InstalledApp> {
-    if pkg.IsFramework().unwrap_or(false) || pkg.IsResourcePackage().unwrap_or(false) {
+fn read_uwp_package(pkg: &Package, inbox_pkgs: &HashSet<String>) -> Option<InstalledApp> {
+    // Fail-closed：属性读取失败时默认按 Framework/Resource 跳过，防止错误放行系统运行时依赖包
+    if pkg.IsFramework().unwrap_or(true) || pkg.IsResourcePackage().unwrap_or(true) {
         return None;
     }
 
@@ -133,9 +223,13 @@ fn read_uwp_package(pkg: &Package) -> Option<InstalledApp> {
         .map(|v| format!("{}.{}.{}.{}", v.Major, v.Minor, v.Build, v.Revision))
         .unwrap_or_default();
 
-    let sig_kind = pkg.SignatureKind().unwrap_or(PackageSignatureKind::None);
+    // Fail-closed：无法读取 SignatureKind 时按 System 系统签名处理，禁止误卸系统组件
+    let sig_kind = pkg.SignatureKind().unwrap_or(PackageSignatureKind::System);
     let is_bundle = pkg.IsBundle().unwrap_or(false);
-    let is_system = sig_kind == PackageSignatureKind::System;
+    let is_system = sig_kind == PackageSignatureKind::System
+        || is_protected_uwp_package_name(&full_name)
+        || is_protected_uwp_package_name(&family_name)
+        || is_inbox_appx_package(&full_name, inbox_pkgs);
 
     let install_location = pkg
         .InstalledPath()
@@ -455,6 +549,11 @@ where
             "UWP PackageFullName 不能为空".to_owned(),
         ));
     }
+    if is_protected_uwp_package_name(full_name) {
+        return Err(SourceError::InvalidArgument(format!(
+            "拒绝卸载受保护的 Windows 核心系统 UWP 组件：{full_name}"
+        )));
+    }
 
     if dry_run {
         if let Some(cb) = on_progress {
@@ -475,6 +574,27 @@ where
         context: "PackageManager::new",
         message: e.to_string(),
     })?;
+
+    // 真实移除前再次实时核验包签名与属性，防止通过 CLI/构造数据绕过前端拦截删除系统/框架/Inbox 组件
+    let inbox_pkgs = collect_inbox_appx_package_names();
+    if is_inbox_appx_package(full_name, &inbox_pkgs) {
+        return Err(SourceError::InvalidArgument(format!(
+            "拒绝卸载 Windows 内置系统预装应用（InboxApplications）：{full_name}"
+        )));
+    }
+    if let Ok(pkg) =
+        pm.FindPackageByUserSecurityIdPackageFullName(&HSTRING::new(), &HSTRING::from(full_name))
+    {
+        let is_fw = pkg.IsFramework().unwrap_or(true);
+        let is_res = pkg.IsResourcePackage().unwrap_or(true);
+        let sig = pkg.SignatureKind().unwrap_or(PackageSignatureKind::System);
+        if is_fw || is_res || sig == PackageSignatureKind::System {
+            return Err(SourceError::InvalidArgument(format!(
+                "拒绝卸载系统签名/框架/资源类 UWP 包：{full_name}"
+            )));
+        }
+    }
+
     let op = pm
         .RemovePackageAsync(&HSTRING::from(full_name))
         .map_err(|e| SourceError::WinRt {

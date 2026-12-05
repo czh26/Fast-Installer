@@ -9,6 +9,7 @@
 //! 5. **防绕过约束**：[`SafetyApproved<T>`] 内部字段私有，仅本模块在 `verdict.allowed == true` 时构造，
 //!    供 P1-5 事务隔离区强类型消费，从编译期杜绝未经安全校验的直接删除。
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
@@ -16,6 +17,11 @@ use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE, USERS};
 
 use crate::ipc::protocol::{RegistryHive, RegistryView, UserContext};
 use crate::leftovers::files::enumerate_dir;
+use crate::leftovers::services::{
+    collect_all_registered_driver_binaries, collect_pnp_class_filter_drivers,
+    query_service_boot_risk,
+};
+use crate::leftovers::tasks::{is_protected_system_task_folder, split_task_path};
 use crate::leftovers::{
     MatchTerms, RegistryRootOverride, ScanContext, match_name_against_terms, match_terms,
     publisher_matches_name, term_matches_name,
@@ -23,13 +29,15 @@ use crate::leftovers::{
 use crate::model::{
     Confidence, DataNature, Evidence, InstalledApp, LeftoverItem, LeftoverKind, LeftoverLocation,
 };
+use crate::uninstall::expand_env;
 
 use super::SafetyError;
 use super::path_guard::{
     KnownFoldersBlacklist, NormalizedPath, detect_mixed_install_dir, normalize_path, ordinal_eq,
+    verify_path_against_guards,
 };
 use super::path_trie::PathPrefixTrie;
-use super::whitelist::CoreWhitelist;
+use super::whitelist::{CoreWhitelist, is_critical_windows_service};
 
 /// 检查目录下是否含个人数据文件时的最大递归深度。
 const PERSONAL_SCAN_MAX_DEPTH: usize = 3;
@@ -40,9 +48,15 @@ const PERSONAL_SCAN_MAX_ENTRIES: usize = 256;
 /// 注册表父子键安全校验时单次最多读取的子键/值数量。
 const REG_SIBLING_INSPECT_LIMIT: usize = 128;
 
-/// 属于个人数据或用户工作成果的文件扩展名（全小写，含前导点）。
+/// 属于个人数据或用户工作成果的文件扩展名（全小写，含前导点；在任意目录下扫描均归为个人数据）。
 const PERSONAL_DATA_EXTENSIONS: &[&str] = &[
-    ".sav", ".db", ".sqlite", ".sqlite3", ".psd", ".docx", ".xlsx",
+    ".sav", ".db", ".sqlite", ".sqlite3", ".psd", ".docx", ".xlsx", ".pptx", ".doc", ".xls",
+];
+
+/// 在非安装目录/非程序数据区的散落文件场景下，进一步视为个人文档/媒体/归档/源码的文件扩展名。
+const EXTENDED_USER_FILE_EXTENSIONS: &[&str] = &[
+    ".pdf", ".txt", ".md", ".zip", ".7z", ".rar", ".jpg", ".jpeg", ".png", ".mp4", ".mov", ".rs",
+    ".py", ".c", ".cpp", ".h", ".ts", ".js",
 ];
 
 /// 个人数据相关目录名完整词元（全小写）。
@@ -301,6 +315,10 @@ pub struct SafetyContext {
     pub is_elevated: bool,
     /// 单测用注册表根路径覆盖（生产环境为 `None`）。
     pub registry_roots_override: Option<Vec<RegistryRootOverride>>,
+    /// 已在 SCM 中注册的内核/文件系统驱动二进制路径（全小写）-> 服务名，防止孤立删除仍在用的 `.sys` 文件或目录。
+    pub registered_driver_binaries: HashMap<String, String>,
+    /// 注册在 `Control\Class\*\UpperFilters` 或 `LowerFilters` 的 PnP 过滤驱动名（全小写）。
+    pub pnp_filter_drivers: HashSet<String>,
 }
 
 impl SafetyContext {
@@ -312,6 +330,14 @@ impl SafetyContext {
         let self_refs = [target_app];
         let trie = PathPrefixTrie::build(&scan_ctx.installed_apps, &self_refs, &blacklist);
         let other_apps = filter_other_apps(&scan_ctx.installed_apps, &self_refs);
+        let (registered_driver_binaries, pnp_filter_drivers) = if scan_ctx.scan_system_objects {
+            (
+                collect_all_registered_driver_binaries(),
+                collect_pnp_class_filter_drivers(),
+            )
+        } else {
+            (HashMap::new(), HashSet::new())
+        };
 
         Self {
             target_app: target_app.clone(),
@@ -324,6 +350,8 @@ impl SafetyContext {
             user_ctx: scan_ctx.user_ctx.clone(),
             is_elevated: scan_ctx.is_elevated,
             registry_roots_override: scan_ctx.registry_roots_override.clone(),
+            registered_driver_binaries,
+            pnp_filter_drivers,
         }
     }
 
@@ -358,6 +386,8 @@ impl SafetyContext {
             user_ctx,
             is_elevated: false,
             registry_roots_override: None,
+            registered_driver_binaries: HashMap::new(),
+            pnp_filter_drivers: HashSet::new(),
         }
     }
 
@@ -383,7 +413,20 @@ impl SafetyContext {
             user_ctx: UserContext::default(),
             is_elevated: false,
             registry_roots_override: None,
+            registered_driver_binaries: HashMap::new(),
+            pnp_filter_drivers: HashSet::new(),
         }
+    }
+
+    /// 注入活动驱动二进制与 PnP 过滤驱动状态（用于测试或预加载复用）。
+    pub fn with_driver_guard_state(
+        mut self,
+        registered_driver_binaries: HashMap<String, String>,
+        pnp_filter_drivers: HashSet<String>,
+    ) -> Self {
+        self.registered_driver_binaries = registered_driver_binaries;
+        self.pnp_filter_drivers = pnp_filter_drivers;
+        self
     }
 
     /// 替换核心白名单配置。
@@ -551,6 +594,51 @@ pub fn evaluate_item(item: &LeftoverItem, ctx: &SafetyContext) -> Verdict {
             if name.trim().is_empty() || binary_path.trim().is_empty() {
                 allowed = false;
                 reasons.push("服务名称或可执行路径为空".to_owned());
+            } else {
+                let name_lc = name.trim().to_ascii_lowercase();
+                if is_critical_windows_service(name) {
+                    allowed = false;
+                    danger_warning = true;
+                    reasons.push(format!(
+                        "服务 \"{name}\" 属于 Windows 核心系统服务或关键驱动，硬性禁止删除"
+                    ));
+                }
+                if ctx.pnp_filter_drivers.contains(&name_lc) {
+                    allowed = false;
+                    danger_warning = true;
+                    reasons.push(format!(
+                        "驱动服务 \"{name}\" 仍注册在设备类 UpperFilters/LowerFilters 过滤链中，删除会导致设备失灵或蓝屏（BSOD），已硬性阻止"
+                    ));
+                }
+                if let Some((start_type, error_control)) = query_service_boot_risk(name)
+                    && (start_type <= 1 || error_control >= 2)
+                {
+                    allowed = false;
+                    danger_warning = true;
+                    reasons.push(format!(
+                        "服务 \"{name}\" 为启动关键驱动/服务（StartType={start_type}, ErrorControl={error_control}），删除会导致系统无法启动或蓝屏，已硬性阻止"
+                    ));
+                }
+                if let Ok(norm_bin) = normalize_path(Path::new(binary_path.trim())) {
+                    if let Err(err) = verify_path_against_guards(
+                        norm_bin.as_path(),
+                        &ctx.blacklist,
+                        &ctx.whitelist,
+                    ) {
+                        allowed = false;
+                        reasons.push(format!("服务可执行路径命中系统保护：{err}"));
+                    }
+                    if let Some(conflict) = ctx
+                        .trie
+                        .ancestor_owner_conflict(norm_bin.as_path(), valid_install_dir.as_ref())
+                    {
+                        allowed = false;
+                        reasons.push(format!(
+                            "服务程序位于其他已安装软件（{}）的专属目录内，禁止误删",
+                            conflict.conflicting_apps.join("、")
+                        ));
+                    }
+                }
             }
             if *is_driver || *service_type == 1 || *service_type == 2 {
                 danger_warning = true;
@@ -565,6 +653,21 @@ pub fn evaluate_item(item: &LeftoverItem, ctx: &SafetyContext) -> Verdict {
             if trimmed.is_empty() || !trimmed.starts_with('\\') {
                 allowed = false;
                 reasons.push(format!("计划任务路径非法：{task_path}"));
+            } else {
+                match split_task_path(trimmed) {
+                    Ok((folder, _)) => {
+                        if is_protected_system_task_folder(&folder) {
+                            allowed = false;
+                            reasons.push(format!(
+                                "计划任务位于受保护的 Windows 系统命名空间（{folder}），禁止删除"
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        allowed = false;
+                        reasons.push(err.to_string());
+                    }
+                }
             }
         }
         LeftoverLocation::FirewallRule {
@@ -575,6 +678,28 @@ pub fn evaluate_item(item: &LeftoverItem, ctx: &SafetyContext) -> Verdict {
             if name.trim().is_empty() || application_name.trim().is_empty() {
                 allowed = false;
                 reasons.push("防火墙规则名称或关联程序路径为空".to_owned());
+            } else {
+                let expanded_app = expand_env(application_name.trim());
+                if let Ok(norm_app) = normalize_path(Path::new(expanded_app.trim())) {
+                    if let Err(err) = verify_path_against_guards(
+                        norm_app.as_path(),
+                        &ctx.blacklist,
+                        &ctx.whitelist,
+                    ) {
+                        allowed = false;
+                        reasons.push(format!("防火墙规则关联程序命中系统保护：{err}"));
+                    }
+                    if let Some(conflict) = ctx
+                        .trie
+                        .ancestor_owner_conflict(norm_app.as_path(), valid_install_dir.as_ref())
+                    {
+                        allowed = false;
+                        reasons.push(format!(
+                            "防火墙规则关联程序位于其他已安装软件（{}）目录内，禁止误删",
+                            conflict.conflicting_apps.join("、")
+                        ));
+                    }
+                }
             }
         }
         LeftoverLocation::EnvPathSegment {
@@ -589,6 +714,34 @@ pub fn evaluate_item(item: &LeftoverItem, ctx: &SafetyContext) -> Verdict {
             {
                 allowed = false;
                 reasons.push("环境变量 PATH 分段定位信息不完整".to_owned());
+            } else {
+                let expanded_seg = expand_env(segment.trim().trim_matches('"').trim());
+                if let Ok(norm_seg) = normalize_path(Path::new(expanded_seg.trim())) {
+                    if let Err(err) = verify_path_against_guards(
+                        norm_seg.as_path(),
+                        &ctx.blacklist,
+                        &ctx.whitelist,
+                    ) {
+                        allowed = false;
+                        reasons.push(format!("PATH 环境变量分段命中受保护系统路径：{err}"));
+                    }
+                    if let Some(conflict) = ctx.trie.conflicts(norm_seg.as_path()) {
+                        allowed = false;
+                        reasons.push(format!(
+                            "PATH 环境变量分段归属其他已安装软件（{}），禁止移除",
+                            conflict.conflicting_apps.join("、")
+                        ));
+                    } else if let Some(owner_conflict) = ctx
+                        .trie
+                        .ancestor_owner_conflict(norm_seg.as_path(), valid_install_dir.as_ref())
+                    {
+                        allowed = false;
+                        reasons.push(format!(
+                            "PATH 环境变量分段位于其他已安装软件（{}）目录内，禁止移除",
+                            owner_conflict.conflicting_apps.join("、")
+                        ));
+                    }
+                }
             }
         }
         LeftoverLocation::SharedDllRef {
@@ -678,19 +831,9 @@ pub fn approve_user_selected_unlock_target(
     is_dir: bool,
     size_bytes: u64,
 ) -> Result<SafetyApproved<LeftoverItem>, SafetyError> {
-    let norm = normalize_path(target_path)?;
     let blacklist = KnownFoldersBlacklist::capture_current();
-    if let Some(hit) = blacklist.check_path(&norm) {
-        return Err(SafetyError::RejectedByPolicy(format!(
-            "安全策略禁止对系统/用户受保护目录执行删除（{}）：{}",
-            hit.label,
-            norm.as_str()
-        )));
-    }
     let whitelist = CoreWhitelist::new_builtin();
-    if let Some(hit) = whitelist.check_path(&norm) {
-        return Err(SafetyError::RejectedByPolicy(hit.reason));
-    }
+    let norm = verify_path_against_guards(target_path, &blacklist, &whitelist)?;
 
     let item = LeftoverItem {
         id: "unlock_target_0".to_owned(),
@@ -785,16 +928,35 @@ fn evaluate_path_safety(
         }
     };
 
-    if let Some(hit) = ctx.blacklist.check_path(&norm) {
+    if let Err(err) = verify_path_against_guards(raw_path, &ctx.blacklist, &ctx.whitelist) {
         *allowed = false;
-        reasons.push(format!(
-            "命中系统/用户核心目录硬黑名单（{}）：{}",
-            hit.label,
-            norm.as_str()
-        ));
+        reasons.push(err.to_string());
     }
 
     let is_dir_item = item.kind == LeftoverKind::Dir || norm.as_path().is_dir();
+
+    // 活动内核/文件系统驱动二进制文件联动保护：防止在驱动服务仍处于注册状态时单独删除其 `.sys` 文件或所在目录导致 BSOD
+    if !ctx.registered_driver_binaries.is_empty() {
+        let norm_lc = norm.as_str().trim_end_matches('\\').to_ascii_lowercase();
+        if let Some(svc_name) = ctx.registered_driver_binaries.get(&norm_lc) {
+            *allowed = false;
+            reasons.push(format!(
+                "文件仍被已注册的内核/文件系统驱动服务 \"{svc_name}\" 引用，禁止在卸载驱动服务前直接删除驱动文件"
+            ));
+        } else if is_dir_item {
+            let prefix = format!(r"{norm_lc}\");
+            if let Some((drv_path, svc_name)) = ctx
+                .registered_driver_binaries
+                .iter()
+                .find(|(p, _)| p.starts_with(&prefix))
+            {
+                *allowed = false;
+                reasons.push(format!(
+                    "目录内包含仍被已注册驱动服务 \"{svc_name}\" 引用的驱动文件（{drv_path}），禁止整目录删除"
+                ));
+            }
+        }
+    }
 
     if is_dir_item {
         if let Some(conflict) = ctx.trie.conflicts(norm.as_path()) {
@@ -828,6 +990,22 @@ fn evaluate_path_safety(
                 *allowed = false;
                 reasons.push(format!(
                     "目录 \"{leaf}\" 属于同厂商公共父目录，其下可能包含同厂商其他软件文件，禁止整目录删除"
+                ));
+            }
+
+            let is_direct_install_ev = item.evidence.iter().any(|e| {
+                matches!(
+                    e,
+                    Evidence::PathEqualsInstallLocation | Evidence::PathUnderInstallLocation
+                )
+            });
+            if !is_direct_install_ev
+                && !name_belongs_to_target_app(leaf, &ctx.target_terms)
+                && let Some(other_name) = find_matching_other_app(leaf, &ctx.other_apps)
+            {
+                *allowed = false;
+                reasons.push(format!(
+                    "目录 \"{leaf}\" 名称匹配其他已安装软件（{other_name}），禁止误删"
                 ));
             }
         }
@@ -1163,11 +1341,18 @@ fn check_registry_sibling_subtree(
     let is_publisher_key =
         only_publisher_evidence || matches_publisher_only(leaf, &ctx.target_terms);
 
-    // 1) 上下文同厂商已安装软件检查
+    // 1) 上下文同厂商已安装软件检查 + 叶子名直接命中其他在装软件检查
     if is_publisher_key && ctx.has_other_app_with_publisher(leaf) {
         *allowed = false;
         reasons.push(format!(
             "系统中仍有发布者为 \"{leaf}\" 的其他已安装软件，禁止删除同厂商注册表父键：{clean_key}"
+        ));
+    } else if !name_belongs_to_target_app(leaf, &ctx.target_terms)
+        && let Some(other_name) = find_matching_other_app(leaf, &ctx.other_apps)
+    {
+        *allowed = false;
+        reasons.push(format!(
+            "注册表键 \"{leaf}\" 名称匹配其他已安装软件（{other_name}），禁止误删：{clean_key}"
         ));
     }
 
@@ -1396,6 +1581,69 @@ fn classify_data_nature(item: &LeftoverItem, ctx: &SafetyContext) -> (DataNature
         );
     }
 
+    // 1.5) 用户个人文件夹（Downloads / Pictures / Videos / Music，以及 Desktop 中的非快捷方式文件/目录）
+    let is_shortcut_file = item.kind == LeftoverKind::Shortcut
+        || norm.as_path().extension().is_some_and(|e| {
+            let el = e.to_string_lossy().to_ascii_lowercase();
+            el == "lnk" || el == "url"
+        });
+    for (dir_str, label) in [
+        (ctx.user_ctx.downloads.as_str(), "下载 (Downloads)"),
+        (ctx.user_ctx.pictures.as_str(), "图片 (Pictures)"),
+        (ctx.user_ctx.music.as_str(), "音乐 (Music)"),
+        (ctx.user_ctx.videos.as_str(), "视频 (Videos)"),
+    ] {
+        let t = dir_str.trim();
+        if !t.is_empty()
+            && let Ok(p_norm) = normalize_path(Path::new(t))
+            && norm.starts_with_components(&p_norm)
+        {
+            return (
+                DataNature::PersonalData,
+                Some(format!(
+                    "位于用户个人目录「{label}」下，归类为个人数据并强制默认不勾选"
+                )),
+            );
+        }
+    }
+    if !is_shortcut_file {
+        let desk = ctx.user_ctx.desktop.trim();
+        if !desk.is_empty()
+            && let Ok(d_norm) = normalize_path(Path::new(desk))
+            && norm.starts_with_components(&d_norm)
+        {
+            return (
+                DataNature::PersonalData,
+                Some(
+                    "位于用户桌面（非快捷方式文件/目录），归类为个人数据并强制默认不勾选"
+                        .to_owned(),
+                ),
+            );
+        }
+    }
+    if !under_program_files {
+        for (idx, comp) in comps.iter().enumerate() {
+            let under_users_or_onedrive = idx >= 2
+                && comps[..idx].iter().any(|c| {
+                    ordinal_eq(c, "Users") || c.to_ascii_lowercase().starts_with("onedrive")
+                });
+            if under_users_or_onedrive
+                && (ordinal_eq(comp, "Downloads")
+                    || ordinal_eq(comp, "Pictures")
+                    || ordinal_eq(comp, "Music")
+                    || ordinal_eq(comp, "Videos")
+                    || (!is_shortcut_file && ordinal_eq(comp, "Desktop")))
+            {
+                return (
+                    DataNature::PersonalData,
+                    Some(format!(
+                        "位于用户个人目录 \"{comp}\" 下，归类为个人数据并强制默认不勾选"
+                    )),
+                );
+            }
+        }
+    }
+
     // 2) 命中 Saved Games / My Games / WeChat Files / Tencent Files / 浏览器 User Data & Profiles / IDE 配置
     for (idx, comp) in comps.iter().enumerate() {
         let lower = comp.to_ascii_lowercase();
@@ -1432,13 +1680,35 @@ fn classify_data_nature(item: &LeftoverItem, ctx: &SafetyContext) -> (DataNature
         }
     }
 
-    // 4) 个人数据文件集合（.sav / .db / .sqlite / .sqlite3 / .psd / .docx / .xlsx）
+    // 4) 个人数据文件集合（.sav / .db / .sqlite / .sqlite3 / .psd / .docx / .xlsx / .pptx / .doc / .xls）
     if item.kind == LeftoverKind::File {
         if let Some(ext) = personal_extension_match(norm.as_path()) {
             return (
                 DataNature::PersonalData,
                 Some(format!(
                     "文件属于个人数据/数据库/文档类型（{ext}），强制默认不勾选"
+                )),
+            );
+        }
+        // 非安装目录且非 AppData/ProgramData/Temp 下的常见文档、媒体、归档与源码文件也归类为个人数据
+        let in_app_storage = under_program_files
+            || comps.iter().any(|c| {
+                ordinal_eq(c, "AppData")
+                    || ordinal_eq(c, "ProgramData")
+                    || ordinal_eq(c, "Temp")
+                    || ordinal_eq(c, "Windows")
+            })
+            || ctx
+                .target_terms
+                .normalized_install_location
+                .as_ref()
+                .and_then(|d| normalize_path(d).ok())
+                .is_some_and(|inst| norm.starts_with_components(&inst));
+        if !in_app_storage && let Some(ext) = extended_user_extension_match(norm.as_path()) {
+            return (
+                DataNature::PersonalData,
+                Some(format!(
+                    "位于程序目录之外的用户文档/媒体/归档/源码文件（{ext}），归类为个人数据并强制默认不勾选"
                 )),
             );
         }
@@ -1513,6 +1783,15 @@ fn personal_extension_match(path: &Path) -> Option<&'static str> {
         .find(|ext| lower.ends_with(ext))
 }
 
+fn extended_user_extension_match(path: &Path) -> Option<&'static str> {
+    let file_name = path.file_name()?.to_str()?;
+    let lower = file_name.to_ascii_lowercase();
+    EXTENDED_USER_FILE_EXTENSIONS
+        .iter()
+        .copied()
+        .find(|ext| lower.ends_with(ext))
+}
+
 fn dir_contains_personal_data_files(root: &Path) -> Option<String> {
     if !root.is_dir() {
         return None;
@@ -1570,7 +1849,14 @@ fn classify_confidence(
     //    - ExecutableNameMatch（排除跨软件冲突或混装目录）
     for ev in &item.evidence {
         match ev {
-            Evidence::TracedInstall { .. } | Evidence::UninstallKeySelf => return Confidence::High,
+            Evidence::UninstallKeySelf => return Confidence::High,
+            Evidence::TracedInstall { .. } => {
+                // 取消 TracedInstall 无条件 High 直通：仅当被追踪项与目标安装目录或强特征词匹配时才给 High，
+                // 安装窗口期误捕获的无关后台文件自动降级，避免默认勾选误删。
+                if traced_item_matches_target(item, ctx, valid_install_dir) {
+                    return Confidence::High;
+                }
+            }
             Evidence::PathEqualsInstallLocation | Evidence::PathUnderInstallLocation => {
                 if install_valid {
                     return Confidence::High;
@@ -1632,6 +1918,61 @@ fn classify_confidence(
 
     // 3) 仅弱词根/缩写模糊命中或无效安装目录路径残留 -> Low
     Confidence::Low
+}
+
+fn traced_item_matches_target(
+    item: &LeftoverItem,
+    ctx: &SafetyContext,
+    valid_install_dir: Option<&NormalizedPath>,
+) -> bool {
+    match &item.location {
+        LeftoverLocation::Path(p) => {
+            if let Ok(norm) = normalize_path(p) {
+                if let Some(inst) = valid_install_dir
+                    && norm.starts_with_components(inst)
+                {
+                    return true;
+                }
+                for comp in norm.components() {
+                    let hit = match_name_against_terms(comp, &ctx.target_terms);
+                    if hit.app_term.is_some() || hit.exe_name.is_some() {
+                        return true;
+                    }
+                }
+                if let Some(stem) = norm.as_path().file_stem().and_then(|s| s.to_str()) {
+                    let hit = match_name_against_terms(stem, &ctx.target_terms);
+                    if hit.app_term.is_some() || hit.exe_name.is_some() {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        LeftoverLocation::Registry {
+            key_path,
+            value_name,
+            ..
+        } => {
+            let key_name = ctx.target_app.key_name.trim();
+            for seg in key_path.trim_matches('\\').split('\\') {
+                if !key_name.is_empty() && ordinal_eq(seg, key_name) {
+                    return true;
+                }
+                let hit = match_name_against_terms(seg, &ctx.target_terms);
+                if hit.app_term.is_some() || hit.exe_name.is_some() {
+                    return true;
+                }
+            }
+            if let Some(val) = value_name {
+                let hit = match_name_against_terms(val, &ctx.target_terms);
+                if hit.app_term.is_some() || hit.exe_name.is_some() {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 fn is_exclusive_exe_match(item: &LeftoverItem, ctx: &SafetyContext) -> bool {
@@ -1787,18 +2128,18 @@ fn filter_other_apps(
 }
 
 fn is_same_app_identity(a: &InstalledApp, b: &InstalledApp) -> bool {
+    if a.source_kind != b.source_kind {
+        return false;
+    }
     let ar = a.registry_path.trim();
     let br = b.registry_path.trim();
-    if !ar.is_empty() && !br.is_empty() {
-        return ordinal_eq(ar, br);
+    if !ar.is_empty() || !br.is_empty() {
+        return !ar.is_empty() && !br.is_empty() && ordinal_eq(ar, br);
     }
     let ak = a.key_name.trim();
     let bk = b.key_name.trim();
     if !ak.is_empty() && !bk.is_empty() && ordinal_eq(ak, bk) {
-        return match (a.scope, b.scope) {
-            (Some(sa), Some(sb)) => sa == sb,
-            _ => true,
-        };
+        return a.scope == b.scope;
     }
     false
 }
@@ -3222,7 +3563,11 @@ mod tests {
         let v_wv = evaluate_item(&webview_item, &ctx);
         assert!(!v_wv.allowed, "WebView2 必须被核心白名单阻断");
         assert!(!v_wv.default_checked);
-        assert_eq!(v_wv.confidence, Confidence::High);
+        assert_eq!(
+            v_wv.confidence,
+            Confidence::Low,
+            "无关的 TracedInstall 项不再无条件升为 High"
+        );
 
         let vcrt_item = LeftoverItem {
             id: "vcrt".into(),

@@ -86,6 +86,134 @@ pub const CONTEXT_MENU_ALLOWED_CONTAINERS: &[(&str, ContextMenuKind, &str)] = &[
 pub const SHELL_EXTENSIONS_BLOCKED_KEY: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked";
 
+/// 当前用户级 COM Shell 扩展禁用注册表键（`HKCU`）。
+pub const HKCU_SHELL_EXTENSIONS_BLOCKED_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked";
+
+/// 受保护的 Windows 内建核心静态右键菜单路径（相对 `Software\Classes\`，全小写）。
+const PROTECTED_SYSTEM_STATIC_MENU_PATHS: &[&str] = &[
+    r"folder\shell\open",
+    r"folder\shell\explore",
+    r"folder\shell\opennewtab",
+    r"folder\shell\opennewwindow",
+    r"folder\shell\opennewprocess",
+    r"folder\shell\pintohome",
+    r"*\shell\pintohomefile",
+    r"*\shell\removeproperties",
+    r"drive\shell\find",
+    r"drive\shell\pintohome",
+    r"drive\shell\manage-bde",
+    r"drive\shell\encrypt-bde",
+    r"drive\shell\unlock-bde",
+    r"drive\shell\format",
+    r"directory\shell\find",
+    r"directory\shell\cmd",
+    r"directory\shell\powershell",
+];
+
+/// 受保护的 Windows 内建核心 COM 右键菜单处理器 CLSID（全小写，含花括号）。
+const PROTECTED_SYSTEM_COM_HANDLER_CLSIDS: &[&str] = &[
+    "{d969a300-e7ff-11d0-a93b-00a0c90f2719}", // New (新建)
+    "{7ba4c740-9e81-11cf-99d3-00aa004ae837}", // SendTo (发送到)
+    "{09799afb-ad67-11d1-abcd-00c04fc30936}", // Open With (打开方式)
+    "{f3d06e7c-1e45-4a26-847e-f9fcdee59be0}", // CopyAsPathMenu (复制文件地址)
+    "{f81e9010-6ea4-11ce-a7ff-00aa003ca9f6}", // Sharing (共享)
+    "{90aa3a4e-1cba-4233-b8bb-535773d48449}", // TaskbarPin (固定到任务栏)
+    "{a2a9545d-a0c2-42b4-9708-a0b2badd77c8}", // StartMenuPin (固定到开始菜单)
+    "{c2f03a33-21f5-47fa-b4bb-156362a2f239}", // ModernSharing
+];
+
+/// 受保护的 Windows 内建 COM Handler 键名（位于 `shellex\ContextMenuHandlers\` 下，全小写）。
+const PROTECTED_SYSTEM_COM_HANDLER_NAMES: &[&str] = &[
+    "new",
+    "sendto",
+    "open with",
+    "copyaspathmenu",
+    "sharing",
+    "modernsharing",
+    "encryptionmenu",
+    "eppx",
+    "workfolders",
+];
+
+/// 判断指定 CLSID 是否属于 Windows 内建核心右键菜单扩展。
+pub fn is_protected_system_context_menu_clsid(clsid: &str) -> bool {
+    let lower = clsid.trim().to_ascii_lowercase();
+    PROTECTED_SYSTEM_COM_HANDLER_CLSIDS.contains(&lower.as_str())
+}
+
+/// 判断指定注册表路径（如 `SOFTWARE\Classes\Folder\shell\open`）是否属于受保护的 Windows 内建右键菜单键。
+pub fn is_protected_system_context_menu_key(key_path: &str) -> bool {
+    let lower = key_path.trim().trim_matches('\\').to_ascii_lowercase();
+    let rel = if let Some(after) = lower.strip_prefix(r"software\classes\") {
+        after
+    } else if let Some(idx) = lower.find(r"\classes\") {
+        &lower[idx + r"\classes\".len()..]
+    } else {
+        lower.as_str()
+    };
+
+    if PROTECTED_SYSTEM_STATIC_MENU_PATHS.contains(&rel) {
+        return true;
+    }
+
+    if let Some((_, leaf)) = rel.rsplit_once(r"\shellex\contextmenuhandlers\")
+        && (PROTECTED_SYSTEM_COM_HANDLER_NAMES.contains(&leaf)
+            || PROTECTED_SYSTEM_COM_HANDLER_CLSIDS.contains(&leaf))
+    {
+        return true;
+    }
+
+    false
+}
+
+/// 判断右键菜单条目是否属于受保护的 Windows 核心外壳菜单项（禁止判定为断链、禁止禁用、禁止删除）。
+pub fn is_protected_system_context_menu_item(item: &ContextMenuItem) -> bool {
+    if let LeftoverLocation::Registry { key_path, .. } = &item.location
+        && is_protected_system_context_menu_key(key_path)
+    {
+        return true;
+    }
+    if let Some(clsid) = &item.clsid
+        && is_protected_system_context_menu_clsid(clsid)
+    {
+        return true;
+    }
+    if let Some(path) = &item.target_path
+        && is_protected_system_menu_binary(path, item.signature_status, item.publisher.as_deref())
+    {
+        return true;
+    }
+    false
+}
+
+fn is_protected_system_menu_binary(
+    path: &Path,
+    signature_status: SignatureStatus,
+    publisher: Option<&str>,
+) -> bool {
+    let sys_root = default_system_root();
+    if let Ok(norm) = crate::safety::normalize_path(path) {
+        let s = norm.as_str().to_ascii_lowercase();
+        let sys_lower = sys_root
+            .to_string_lossy()
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        if (s == sys_lower || s.starts_with(&format!(r"{sys_lower}\")))
+            && signature_status != SignatureStatus::Unsigned
+        {
+            return true;
+        }
+        if CoreWhitelist::new_builtin().check_path(&norm).is_some()
+            && signature_status != SignatureStatus::Unsigned
+        {
+            return true;
+        }
+    }
+    signature_status == SignatureStatus::Valid
+        && publisher.is_some_and(|p| p.to_ascii_lowercase().contains("microsoft"))
+}
+
 /// 静态右键菜单禁用标志值名称（`REG_SZ` 空串即生效）。
 pub const LEGACY_DISABLE_VALUE_NAME: &str = "LegacyDisable";
 
@@ -430,6 +558,10 @@ fn enrich_context_menu_items(items: &mut [ContextMenuItem], installed_apps: &[In
                 item.associated_app_name = Some(m.app.display_name().to_owned());
             }
         }
+        // 受保护的 Windows 内建外壳菜单项绝不标记为断链，防止被一键断链清理误删
+        if is_protected_system_context_menu_item(item) {
+            item.is_broken = false;
+        }
     }
 }
 
@@ -485,7 +617,7 @@ fn collect_container_items(
 
                 let enabled = item_key.get_value(LEGACY_DISABLE_VALUE_NAME).is_err();
 
-                let command_raw = open_reg_key_with_ctx(
+                let command_key = open_reg_key_with_ctx(
                     user_ctx,
                     hive,
                     view,
@@ -493,9 +625,15 @@ fn collect_container_items(
                     false,
                     false,
                 )
-                .ok()
-                .and_then(|ck| ck.get_string("").ok())
-                .filter(|s| !s.trim().is_empty());
+                .ok();
+                let command_raw = command_key
+                    .as_ref()
+                    .and_then(|ck| ck.get_string("").ok())
+                    .filter(|s| !s.trim().is_empty());
+                let cmd_delegate_clsid = command_key
+                    .as_ref()
+                    .and_then(|ck| ck.get_string("DelegateExecute").ok())
+                    .and_then(|s| normalize_guid_token(&s));
 
                 let cmd_handler_clsid = item_key
                     .get_string("ExplorerCommandHandler")
@@ -505,6 +643,7 @@ fn collect_container_items(
                     .get_string("DelegateExecute")
                     .ok()
                     .and_then(|s| normalize_guid_token(&s))
+                    .or(cmd_delegate_clsid)
                     .or_else(|| {
                         open_reg_key_with_ctx(
                             user_ctx,
@@ -519,6 +658,7 @@ fn collect_container_items(
                         .and_then(|s| normalize_guid_token(&s))
                     });
                 let has_subcommands = item_key.get_value("SubCommands").is_ok()
+                    || item_key.get_value("ExtendedSubCommandsKey").is_ok()
                     || open_reg_key_with_ctx(
                         user_ctx,
                         hive,
@@ -530,11 +670,20 @@ fn collect_container_items(
                     .is_ok();
 
                 let clsid = cmd_handler_clsid.or(delegate_clsid);
-                let (raw_target, target_path, target_exists, is_broken) =
+                let (raw_target, target_path, target_exists, mut is_broken) =
                     if let Some(cmd) = command_raw {
                         let tp = resolve_command_target_path(&cmd);
-                        let exists = tp.as_ref().is_some_and(|p| p.exists());
-                        (cmd, tp, exists, !exists)
+                        let mut exists = tp.as_ref().is_some_and(|p| p.exists());
+                        let mut resolved_tp = tp;
+                        if !exists
+                            && let Some(cid) = &clsid
+                            && let Some(com_bin) = resolve_clsid_binary(user_ctx, cid, clsid_roots)
+                            && com_bin.exists()
+                        {
+                            exists = true;
+                            resolved_tp = Some(com_bin);
+                        }
+                        (cmd, resolved_tp, exists, !exists)
                     } else if let Some(cid) = &clsid {
                         let resolved = resolve_clsid_binary(user_ctx, cid, clsid_roots);
                         let exists = resolved.as_ref().is_some_and(|p| p.exists());
@@ -549,6 +698,13 @@ fn collect_container_items(
                             true,
                         )
                     };
+                if is_protected_system_context_menu_key(&item_key_path)
+                    || clsid
+                        .as_deref()
+                        .is_some_and(is_protected_system_context_menu_clsid)
+                {
+                    is_broken = false;
+                }
 
                 let id = format!(
                     "cm:{}:{}:{}",
@@ -606,7 +762,7 @@ fn collect_container_items(
                 };
                 let label = resolve_indirect_string(&raw_label);
 
-                let (raw_target, target_path, target_exists, is_broken, enabled) =
+                let (raw_target, target_path, target_exists, mut is_broken, enabled) =
                     if let Some(cid) = &clsid {
                         let resolved = resolve_clsid_binary(user_ctx, cid, clsid_roots);
                         let exists = resolved.as_ref().is_some_and(|p| p.exists());
@@ -619,6 +775,13 @@ fn collect_container_items(
                     } else {
                         (default_val, None, false, true, true)
                     };
+                if is_protected_system_context_menu_key(&item_key_path)
+                    || clsid
+                        .as_deref()
+                        .is_some_and(is_protected_system_context_menu_clsid)
+                {
+                    is_broken = false;
+                }
 
                 let id = format!(
                     "cm:{}:{}:{}",
@@ -658,7 +821,7 @@ fn collect_container_items(
                         value_name: None,
                     },
                     blocked_key_override: blocked_key_override.clone(),
-                    needs_elevation: container_needs_elevation || blocked_key_override.is_none(),
+                    needs_elevation: container_needs_elevation,
                 });
             }
         }
@@ -803,6 +966,13 @@ pub fn set_context_menu_enabled_at(
         ));
     };
 
+    if !enabled && is_protected_system_context_menu_item(item) {
+        return Err(StartupError::UnsupportedOperation(format!(
+            "右键菜单「{}」属于受保护的 Windows 系统核心菜单项，禁止禁用",
+            item.label
+        )));
+    }
+
     let used_elevation = match item.kind {
         ContextMenuKind::StaticShell => set_legacy_disable_local_or_worker(
             &user_ctx, *hive, *view, key_path, enabled, dry_run, client,
@@ -815,11 +985,21 @@ pub fn set_context_menu_enabled_at(
                 )));
             };
             let (blocked_hive, blocked_view, blocked_path) =
-                item.blocked_key_override.clone().unwrap_or((
-                    RegistryHive::Hklm,
-                    RegistryView::Native64,
-                    SHELL_EXTENSIONS_BLOCKED_KEY.to_owned(),
-                ));
+                item.blocked_key_override.clone().unwrap_or_else(|| {
+                    if item.scope == ContextMenuScope::CurrentUser {
+                        (
+                            RegistryHive::Hkcu,
+                            RegistryView::Native64,
+                            HKCU_SHELL_EXTENSIONS_BLOCKED_KEY.to_owned(),
+                        )
+                    } else {
+                        (
+                            RegistryHive::Hklm,
+                            RegistryView::Native64,
+                            SHELL_EXTENSIONS_BLOCKED_KEY.to_owned(),
+                        )
+                    }
+                });
             set_extension_blocked_local_or_worker(
                 &user_ctx,
                 blocked_hive,
@@ -1081,6 +1261,11 @@ pub fn worker_exec_context_menu_set_legacy_disable(
             "Worker 仅允许修改标准右键菜单子项，已拒绝：{norm}"
         )));
     }
+    if disabled && is_protected_system_context_menu_key(&norm) {
+        return Err(StartupError::InvalidArgument(format!(
+            "Worker 拒绝禁用受保护的 Windows 核心右键菜单键：{norm}"
+        )));
+    }
     let enabled = !disabled;
     if !dry_run {
         try_set_legacy_disable_local(user_ctx, hive, view, &norm, enabled)?;
@@ -1111,6 +1296,11 @@ pub fn worker_exec_context_menu_set_extension_blocked(
             "CLSID 格式无效：{clsid}"
         )));
     };
+    if blocked && is_protected_system_context_menu_clsid(&norm_clsid) {
+        return Err(StartupError::InvalidArgument(format!(
+            "Worker 拒绝屏蔽受保护的 Windows 核心 COM 右键菜单扩展：{norm_clsid}"
+        )));
+    }
     let enabled = !blocked;
     if !dry_run {
         try_set_extension_blocked_local(
@@ -1209,6 +1399,16 @@ pub fn delete_broken_context_menu_items_with_options(
 
     let mut approved: Vec<SafetyApproved<LeftoverItem>> = Vec::new();
     for item in items {
+        if is_protected_system_context_menu_item(item) {
+            report.failed_items.push((
+                item.id.clone(),
+                format!(
+                    "右键菜单「{}」属于受保护的 Windows 核心菜单项，禁止删除",
+                    item.label
+                ),
+            ));
+            continue;
+        }
         let leftover = LeftoverItem {
             id: item.id.clone(),
             kind: LeftoverKind::ContextMenu,

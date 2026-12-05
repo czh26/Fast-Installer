@@ -33,8 +33,11 @@ use crate::model::{
     LeftoverLocation, SourceKind,
 };
 use crate::quarantine::{CleanupOptions, TxReport, execute_cleanup};
-use crate::safety::{EvaluatedItem, EvaluatedLeftovers, SafetyContext, evaluate_leftovers};
+use crate::safety::{
+    CoreWhitelist, EvaluatedItem, EvaluatedLeftovers, SafetyContext, evaluate_leftovers,
+};
 use crate::sources::uninstall_uwp_package;
+use crate::sources::uwp::is_protected_uwp_package_name;
 use crate::uninstall::detector::{InstallerKind, detect, silent_command};
 use crate::uninstall::runner::{
     CommandSpec, IPC_ERR_CODE_MSI_BUSY, RunOptions, RunOutcome, UninstallCompletionStatus,
@@ -148,6 +151,27 @@ pub struct BatchQueueItem {
     pub error_message: Option<String>,
 }
 
+fn protected_batch_uninstall_reason(app: &InstalledApp) -> Option<String> {
+    if app.source_kind == SourceKind::Uwp
+        && (app.flags.contains(AppFlags::SYSTEM_COMPONENT)
+            || app.flags.contains(AppFlags::NO_REMOVE)
+            || app.flags.contains(AppFlags::UPDATE_OR_HOTFIX)
+            || is_protected_uwp_package_name(&app.package_id))
+    {
+        return Some("受保护系统 UWP 组件不支持批量卸载".to_owned());
+    }
+    if app.flags.contains(AppFlags::SYSTEM_COMPONENT)
+        || app.flags.contains(AppFlags::NO_REMOVE)
+        || app.flags.contains(AppFlags::UPDATE_OR_HOTFIX)
+    {
+        return Some("受保护系统组件、系统更新或不可移除条目不支持批量卸载".to_owned());
+    }
+    if let Some(hit) = CoreWhitelist::new_builtin().check_app_metadata(app) {
+        return Some(format!("命中核心保护白名单，禁止批量卸载：{}", hit.reason));
+    }
+    None
+}
+
 impl BatchQueueItem {
     /// 基于已安装软件自动识别安装器类型并构建默认队列项。
     pub fn from_app(item_id: impl Into<String>, app: InstalledApp) -> Self {
@@ -161,8 +185,11 @@ impl BatchQueueItem {
         app: InstalledApp,
         kind: InstallerKind,
     ) -> Self {
-        let can_silent = if app.source_kind == SourceKind::Uwp {
-            !app.flags.contains(AppFlags::SYSTEM_COMPONENT)
+        let protected_reason = protected_batch_uninstall_reason(&app);
+        let can_silent = if protected_reason.is_some() {
+            false
+        } else if app.source_kind == SourceKind::Uwp {
+            true
         } else {
             silent_command(&app, kind).is_some()
         };
@@ -172,16 +199,28 @@ impl BatchQueueItem {
             BatchUninstallMode::Interactive
         };
 
-        let status_detail = if can_silent {
-            format!("已识别为 {}，准备静默卸载", kind.short_label())
-        } else if app.source_kind == SourceKind::Uwp {
-            "受保护系统 UWP 组件不支持批量静默卸载".to_owned()
+        let (status, status_detail, error_message) = if let Some(reason) = protected_reason {
+            (BatchItemStatus::Failed, reason.clone(), Some(reason))
+        } else if can_silent {
+            (
+                BatchItemStatus::Pending,
+                format!("已识别为 {}，准备静默卸载", kind.short_label()),
+                None,
+            )
         } else if kind == InstallerKind::Unknown {
-            "未知安装器（未提供静默参数），仅允许交互卸载".to_owned()
+            (
+                BatchItemStatus::Pending,
+                "未知安装器（未提供静默参数），仅允许交互卸载".to_owned(),
+                None,
+            )
         } else {
-            format!(
-                "已识别为 {}（未提供静默参数），仅允许交互卸载",
-                kind.short_label()
+            (
+                BatchItemStatus::Pending,
+                format!(
+                    "已识别为 {}（未提供静默参数），仅允许交互卸载",
+                    kind.short_label()
+                ),
+                None,
             )
         };
 
@@ -191,11 +230,11 @@ impl BatchQueueItem {
             installer_kind: kind,
             can_silent,
             mode,
-            status: BatchItemStatus::Pending,
+            status,
             status_detail,
             exit_code: None,
             residual_uninstaller: None,
-            error_message: None,
+            error_message,
         }
     }
 }
@@ -639,6 +678,18 @@ where
         });
         emit_item_updated(on_event, index, total, running_item.clone());
 
+        // 1.5) 硬性阻断受保护的系统组件、系统更新、NO_REMOVE 或核心白名单软件进入批量卸载执行
+        if let Some(reason) = protected_batch_uninstall_reason(&current_item.app) {
+            let failed = control.update_item_at(index, |it| {
+                it.status = BatchItemStatus::Failed;
+                it.status_detail = reason.clone();
+                it.error_message = Some(reason);
+            });
+            emit_item_updated(on_event, index, total, failed);
+            control.clear_active_cancel();
+            continue;
+        }
+
         // 2) UWP / MSIX 应用走 PackageManager 分支
         if current_item.app.source_kind == SourceKind::Uwp {
             execute_uwp_item(
@@ -934,6 +985,25 @@ pub fn map_uninstall_outcome(
         );
     }
 
+    if code == 0 {
+        if outcome.completion_status == UninstallCompletionStatus::CancelledOrStillPresent
+            || outcome.uninstall_key_gone == Some(false)
+        {
+            let mode_hint = if mode == BatchUninstallMode::Interactive {
+                "卸载窗口已关闭，但原注册表卸载项仍存在（疑似在向导中取消）"
+            } else {
+                "卸载进程返回退出码 0，但原注册表卸载项仍存在（卸载可能未实际完成）"
+            };
+            return (BatchItemStatus::Failed, mode_hint.to_owned());
+        }
+        if outcome.install_dir_quiet == Some(false) {
+            return (
+                BatchItemStatus::Failed,
+                "卸载进程已退出，但安装目录仍在写入变化（可能存在异步卸载尚未完成）".to_owned(),
+            );
+        }
+    }
+
     if kind == InstallerKind::Msi {
         return match code {
             MSI_EXIT_SUCCESS => (
@@ -956,14 +1026,6 @@ pub fn map_uninstall_outcome(
     }
 
     if code == 0 {
-        if mode == BatchUninstallMode::Interactive
-            && outcome.completion_status == UninstallCompletionStatus::CancelledOrStillPresent
-        {
-            return (
-                BatchItemStatus::Failed,
-                "卸载窗口已关闭，但注册表卸载项仍存在（疑似在向导中取消）".to_owned(),
-            );
-        }
         return (
             BatchItemStatus::Succeeded,
             format!(

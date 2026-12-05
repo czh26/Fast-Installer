@@ -409,6 +409,7 @@ fn unlock_controller_guards_critical_processes_and_exposes_warnings() {
     let close_spec = PendingConfirmAction::CloseHandle {
         entry_id: "handle:999:0x10".to_owned(),
         pid: 999,
+        creation_time: 0,
         handle_value: 0x10,
         process_name: "notepad.exe".to_owned(),
         exe_path: None,
@@ -611,7 +612,9 @@ fn elevated_worker_binary_dispatches_unlock_ipc_commands_safely() {
             user_ctx: user_ctx.clone(),
             payload: Request::UnlockCloseHandle {
                 pid: std::process::id() + 99999,
+                creation_time: 0,
                 handle_value: 0x44,
+                expected_path: None,
                 dry_run: true,
             },
         },
@@ -637,6 +640,8 @@ fn elevated_worker_binary_dispatches_unlock_ipc_commands_safely() {
             payload: Request::UnlockEndProcess {
                 pid: std::process::id() + 99999,
                 creation_time: 0,
+                app_type: LockerAppType::Unknown,
+                service_short_name: None,
                 force_kill: false,
                 dry_run: true,
             },

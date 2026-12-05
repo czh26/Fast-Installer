@@ -15,7 +15,11 @@ use std::path::{Component, Path, PathBuf};
 
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, MAX_PATH};
 use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
-use windows::Win32::Storage::FileSystem::{GetFullPathNameW, GetLongPathNameW};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, GetFullPathNameW,
+    GetLongPathNameW, OPEN_EXISTING, VOLUME_NAME_DOS,
+};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
     FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
@@ -30,13 +34,13 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{Error as WinError, GUID, HSTRING, PWSTR};
 
+use crate::ipc::OwnedHandle;
 use crate::ipc::protocol::UserContext;
 use crate::leftovers::files::enumerate_dir;
-use crate::leftovers::{
-    COMMON_STOPWORDS, MatchTerms, is_generic_exe_name, is_valid_match_term, term_matches_name,
-};
+use crate::leftovers::{COMMON_STOPWORDS, MatchTerms, is_valid_match_term, term_matches_name};
 
 use super::SafetyError;
+use super::whitelist::CoreWhitelist;
 
 /// 非标准独立软件目录中，直接包含带 `.exe` 的无关子目录数量阈值（达到或超过即判为共享混装目录）。
 pub const MIXED_UNRELATED_SUBDIRS_THRESHOLD: usize = 3;
@@ -88,6 +92,19 @@ const GENERIC_CONTAINER_NAMES: &[&str] = &[
     "temp",
     "tmp",
     "root",
+    "下载",
+    "桌面",
+    "文档",
+    "工具",
+    "常用工具",
+    "软件",
+    "常用软件",
+    "绿色软件",
+    "便携软件",
+    "游戏",
+    "工作",
+    "资料",
+    "文件",
 ];
 
 /// 单软件内部常见的正当子目录名（全小写），混装检测时不应视作“其他独立软件”。
@@ -309,6 +326,170 @@ pub fn ordinal_starts_with_components(path: &Path, prefix: &Path) -> bool {
 /// 将路径规范化为用于比较的统一序数大写文本（拒绝 `..`、剥离 `\\?\`、解析 8.3 短名、清理末尾斜杠）。
 pub fn normalize_for_compare(path: &Path) -> Result<String, SafetyError> {
     Ok(normalize_path(path)?.compare_key)
+}
+
+/// 解析已存在路径（或最长已存在祖先目录）的最终物理目标路径，用于防祖先目录联接（Junction / Symlink）、
+/// `SUBST` 虚拟盘符与本地回环管理共享（`\\localhost\C$\...` / `\\127.0.0.1\C$\...`）绕过黑/白名单。
+///
+/// 若路径与规范路径物理一致或所有祖先均不可打开，返回 `None` 或规范化的本地物理路径。
+pub fn resolve_final_target_path(norm: &NormalizedPath) -> Option<NormalizedPath> {
+    // 1) 识别并还原本地回环管理共享 UNC（如 `\\localhost\C$\Windows` -> `C:\Windows`）
+    if let Some(local_mapped) = map_loopback_admin_share_to_local(norm.as_str())
+        && let Ok(mapped_norm) = normalize_path(Path::new(&local_mapped))
+    {
+        if let Some(deeper) = resolve_final_target_path_win32(&mapped_norm) {
+            return Some(deeper);
+        }
+        return Some(mapped_norm);
+    }
+    resolve_final_target_path_win32(norm)
+}
+
+fn map_loopback_admin_share_to_local(canonical: &str) -> Option<String> {
+    let unc_rest = canonical.strip_prefix(r"\\")?;
+    let mut parts = unc_rest.split('\\');
+    let server = parts.next()?;
+    let share = parts.next()?;
+    let is_loopback = server.eq_ignore_ascii_case("localhost")
+        || server == "127.0.0.1"
+        || server == "::1"
+        || server == ".";
+    if !is_loopback {
+        return None;
+    }
+    let sb = share.as_bytes();
+    if sb.len() == 2 && sb[0].is_ascii_alphabetic() && sb[1] == b'$' {
+        let drive = (sb[0] as char).to_ascii_uppercase();
+        let tail: Vec<&str> = parts.filter(|p| !p.is_empty()).collect();
+        if tail.is_empty() {
+            return Some(format!("{drive}:\\"));
+        }
+        return Some(format!("{drive}:\\{}", tail.join("\\")));
+    }
+    None
+}
+
+fn resolve_final_target_path_win32(norm: &NormalizedPath) -> Option<NormalizedPath> {
+    if let Some(final_str) = query_final_path_win32(norm.as_path())
+        && let Ok(resolved) = normalize_path(Path::new(&final_str))
+    {
+        return Some(resolved);
+    }
+
+    // 目标尚未存在或本身为悬空符号链接时，自底向上解析最长可打开祖先并拼回尾段。
+    let mut current = norm.to_path_buf();
+    let mut tail_segments: Vec<String> = Vec::new();
+    while let Some(name) = current.file_name() {
+        let name_str = name.to_string_lossy().into_owned();
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() || parent == current {
+            break;
+        }
+        tail_segments.push(name_str);
+        if let Some(final_parent) = query_final_path_win32(parent) {
+            let mut rebuilt = PathBuf::from(final_parent);
+            for seg in tail_segments.iter().rev() {
+                rebuilt.push(seg);
+            }
+            if let Ok(resolved) = normalize_path(&rebuilt) {
+                return Some(resolved);
+            }
+            break;
+        }
+        current = parent.to_path_buf();
+    }
+    None
+}
+
+fn query_final_path_win32(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let query = if raw.starts_with(r"\\?\") {
+        raw
+    } else if let Some(unc) = raw.strip_prefix(r"\\") {
+        format!(r"\\?\UNC\{unc}")
+    } else {
+        format!(r"\\?\{raw}")
+    };
+    let wide = HSTRING::from(query.as_str());
+    // SAFETY: 仅申请 `FILE_READ_ATTRIBUTES` 与 `FILE_FLAG_BACKUP_SEMANTICS`（不传 `OPEN_REPARSE_POINT`
+    // 以便由内核沿整条祖先链解析 Junction / Symlink / SUBST 后的最终物理目标），句柄立即由 `OwnedHandle` 托管。
+    let raw_handle = unsafe {
+        CreateFileW(
+            &wide,
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }
+    .ok()?;
+    let handle = OwnedHandle::from_raw(raw_handle)?;
+
+    let mut buf = vec![0u16; MAX_PATH as usize * 2];
+    // SAFETY: `handle` 为有效打开的文件/目录句柄，`buf` 为可写 UTF-16 缓冲区。
+    let len = unsafe { GetFinalPathNameByHandleW(handle.raw(), &mut buf, VOLUME_NAME_DOS) };
+    if len == 0 {
+        return None;
+    }
+    let resolved = if (len as usize) >= buf.len() {
+        buf.resize(len as usize + 1, 0);
+        // SAFETY: 扩容后的缓冲区足以容纳内核返回的完整路径。
+        let len2 = unsafe { GetFinalPathNameByHandleW(handle.raw(), &mut buf, VOLUME_NAME_DOS) };
+        if len2 == 0 || (len2 as usize) >= buf.len() {
+            return None;
+        }
+        String::from_utf16_lossy(&buf[..len2 as usize])
+    } else {
+        String::from_utf16_lossy(&buf[..len as usize])
+    };
+    strip_verbatim_prefix(&resolved, &resolved).ok()
+}
+
+/// 统一双路径纵深安全核验：要求字面规范路径与解析后的最终物理目标路径**同时通过**
+/// [`KnownFoldersBlacklist`] 与 [`CoreWhitelist`] 校验。
+pub fn verify_path_against_guards(
+    path: &Path,
+    blacklist: &KnownFoldersBlacklist,
+    whitelist: &CoreWhitelist,
+) -> Result<NormalizedPath, SafetyError> {
+    let norm = normalize_path(path)?;
+    if let Some(hit) = blacklist.check_path(&norm) {
+        return Err(SafetyError::RejectedByPolicy(format!(
+            "命中受保护系统或用户核心目录黑名单（{}）：{}",
+            hit.label,
+            norm.as_str()
+        )));
+    }
+    if let Some(hit) = whitelist.check_path(&norm) {
+        return Err(SafetyError::RejectedByPolicy(hit.reason));
+    }
+
+    if let Some(final_norm) = resolve_final_target_path(&norm)
+        && final_norm != norm
+    {
+        if let Some(hit) = blacklist.check_path(&final_norm) {
+            return Err(SafetyError::RejectedByPolicy(format!(
+                "路径经符号链接/目录联接/虚拟盘符实际指向受保护目录（{}）：{} -> {}",
+                hit.label,
+                norm.as_str(),
+                final_norm.as_str()
+            )));
+        }
+        if let Some(hit) = whitelist.check_path(&final_norm) {
+            return Err(SafetyError::RejectedByPolicy(format!(
+                "路径实际物理目标命中核心保护白名单（{}）：{} -> {}",
+                hit.reason,
+                norm.as_str(),
+                final_norm.as_str()
+            )));
+        }
+    }
+
+    Ok(norm)
 }
 
 /// 严格规范化 Windows 绝对路径：
@@ -613,6 +794,8 @@ pub struct KnownFoldersBlacklist {
     exact_dirs: Vec<(NormalizedPath, String)>,
     virtual_drive_roots: Vec<(NormalizedPath, String)>,
     documents_roots: Vec<NormalizedPath>,
+    /// 是否启用真实系统的跨用户/OneDrive 结构级保护（`from_user_context` 默认开启，`empty_for_test` 关闭）。
+    enforce_structural_rules: bool,
 }
 
 impl KnownFoldersBlacklist {
@@ -626,13 +809,44 @@ impl KnownFoldersBlacklist {
     ///
     /// 在提权 Worker 或隔离测试中传入桌面用户真实路径，避免因 UAC 账户切换误判用户目录。
     pub fn from_user_context(user_ctx: &UserContext) -> Self {
-        let mut bl = Self::default();
+        let mut bl = Self {
+            enforce_structural_rules: true,
+            ..Self::default()
+        };
 
-        // 1) 系统级子树黑名单：Windows 及其所有子目录
-        bl.push_subtree_opt(
-            known_folder_path(&FOLDERID_Windows).or_else(|| env_path_opt("SystemRoot")),
-            "Windows 系统目录及其所有子目录",
-        );
+        // 1) 系统级子树黑名单：Windows 及其所有子目录、系统盘引导与恢复目录
+        let win_dir = known_folder_path(&FOLDERID_Windows).or_else(|| env_path_opt("SystemRoot"));
+        if let Some(ref wd) = win_dir
+            && let Some(sys_drive) = extract_drive_root_path(wd)
+        {
+            bl.push_subtree_opt(Some(sys_drive.join("Boot")), "Windows 系统引导目录 (Boot)");
+            bl.push_subtree_opt(Some(sys_drive.join("EFI")), "UEFI 系统引导目录 (EFI)");
+            bl.push_subtree_opt(
+                Some(sys_drive.join("Recovery")),
+                "Windows 恢复环境目录 (Recovery)",
+            );
+            bl.push_subtree_opt(
+                Some(sys_drive.join("System Volume Information")),
+                "系统卷还原点与卷信息目录",
+            );
+            bl.push_subtree_opt(
+                Some(sys_drive.join("Documents and Settings")),
+                "Windows 兼容用户目录联接点 (Documents and Settings)",
+            );
+            for boot_file in [
+                "bootmgr",
+                "BOOTNXT",
+                "pagefile.sys",
+                "hiberfil.sys",
+                "swapfile.sys",
+            ] {
+                bl.push_exact_opt(
+                    Some(sys_drive.join(boot_file)),
+                    "Windows 系统引导或虚拟内存核心文件",
+                );
+            }
+        }
+        bl.push_subtree_opt(win_dir, "Windows 系统目录及其所有子目录");
         bl.push_subtree_opt(env_path_opt("WINDIR"), "Windows 系统目录及其所有子目录");
         bl.push_subtree_opt(
             known_folder_path(&FOLDERID_System),
@@ -765,19 +979,19 @@ impl KnownFoldersBlacklist {
         }
         bl.push_exact_opt(docs, "用户文档目录 (Documents) 本身");
         bl.push_exact_opt(
-            known_folder_path(&FOLDERID_Downloads),
+            non_empty_path(&user_ctx.downloads).or_else(|| known_folder_path(&FOLDERID_Downloads)),
             "用户下载目录 (Downloads) 本身",
         );
         bl.push_exact_opt(
-            known_folder_path(&FOLDERID_Pictures),
+            non_empty_path(&user_ctx.pictures).or_else(|| known_folder_path(&FOLDERID_Pictures)),
             "用户图片目录 (Pictures) 本身",
         );
         bl.push_exact_opt(
-            known_folder_path(&FOLDERID_Music),
+            non_empty_path(&user_ctx.music).or_else(|| known_folder_path(&FOLDERID_Music)),
             "用户音乐目录 (Music) 本身",
         );
         bl.push_exact_opt(
-            known_folder_path(&FOLDERID_Videos),
+            non_empty_path(&user_ctx.videos).or_else(|| known_folder_path(&FOLDERID_Videos)),
             "用户视频目录 (Videos) 本身",
         );
 
@@ -888,6 +1102,16 @@ impl KnownFoldersBlacklist {
             }
         }
 
+        if let Some(hit) = check_structural_boot_and_volume_path(path) {
+            return Some(hit);
+        }
+
+        if self.enforce_structural_rules
+            && let Some(hit) = check_structural_user_profile_root(path)
+        {
+            return Some(hit);
+        }
+
         None
     }
 
@@ -976,6 +1200,11 @@ pub enum MixedDirReason {
         /// 命中的无关 `.exe` 总数。
         total_count: usize,
     },
+    /// 目录末级名称属于常见共享容器名（如 `Apps`/`Tools`/`Downloads`/`下载`/`Work`），禁止整目录删除。
+    GenericContainerDir {
+        /// 命中的通用容器目录名。
+        dir_name: String,
+    },
 }
 
 impl MixedDirReason {
@@ -995,6 +1224,9 @@ impl MixedDirReason {
             } => format!(
                 "检测到该目录疑似为多软件混装目录，根目录下直接包含 {total_count} 个无关可执行文件（如：{}），已禁止整目录删除",
                 sample_exes.join("、")
+            ),
+            MixedDirReason::GenericContainerDir { dir_name } => format!(
+                "目录「{dir_name}」属于通用共享容器名称，可能存放多个软件或个人资料，已禁止整目录删除"
             ),
         }
     }
@@ -1060,7 +1292,23 @@ pub fn detect_mixed_install_dir(dir: &Path, target_terms: &MatchTerms) -> Option
         });
     }
 
+    // 若目录叶名属于通用共享容器（如 D:\Apps、D:\Tools、D:\下载、D:\Work），
+    // 即使无关软件/子目录数量少于 3 个（例如仅含 1~2 款绿色工具或个人文档），也禁止整目录删除。
+    if let Some(leaf) = norm.leaf_name()
+        && is_generic_container_name(leaf)
+    {
+        return Some(MixedDirReason::GenericContainerDir {
+            dir_name: leaf.to_owned(),
+        });
+    }
+
     None
+}
+
+/// 判断单个目录名是否命中通用共享容器名列表（如 `Tools`、`Apps`、`Downloads`、`下载`、`Work` 等）。
+pub fn is_generic_container_name(name: &str) -> bool {
+    let lower = name.trim().to_lowercase();
+    GENERIC_CONTAINER_NAMES.contains(&lower.as_str())
 }
 
 /// 仅当目录末级名称不属于通用容器名且明确命中目标软件名或主程序名时，才视为专属独立目录。
@@ -1118,14 +1366,17 @@ fn is_internal_app_subdir(name: &str) -> bool {
 
 fn is_exe_owned_by_target(file_name: &str, target_terms: &MatchTerms) -> bool {
     let lower = file_name.to_ascii_lowercase();
-    if is_generic_exe_name(&lower)
-        || matches!(
-            lower.as_str(),
-            "crashpad_handler.exe" | "dxsetup.exe" | "createdump.exe"
-        )
-        || lower.starts_with("vc_redist")
-        || lower.starts_with("vcredist")
-    {
+    // 仅豁免单款软件常见的卸载器与崩溃上报辅助程序；不豁免通用 `setup.exe`/`install.exe`，
+    // 避免下载目录中存放多个安装包时被误判为属于同一软件。
+    if matches!(
+        lower.as_str(),
+        "uninstall.exe"
+            | "uninst.exe"
+            | "unins000.exe"
+            | "unins001.exe"
+            | "crashpad_handler.exe"
+            | "createdump.exe"
+    ) {
         return true;
     }
     if target_terms
@@ -1140,6 +1391,170 @@ fn is_exe_owned_by_target(file_name: &str, target_terms: &MatchTerms) -> bool {
         .and_then(|s| s.to_str())
         .unwrap_or(file_name);
     matches_target_app(stem, target_terms)
+}
+
+fn extract_drive_root_path(path: &Path) -> Option<PathBuf> {
+    let s = path.to_string_lossy();
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let drive = (b[0] as char).to_ascii_uppercase();
+        return Some(PathBuf::from(format!("{drive}:\\")));
+    }
+    None
+}
+
+fn check_structural_boot_and_volume_path(path: &NormalizedPath) -> Option<BlacklistHit> {
+    let comps = path.components();
+    if comps.len() < 2 {
+        return None;
+    }
+    let drive = comps[0].as_bytes();
+    if !(drive.len() == 2 && drive[0].is_ascii_alphabetic() && drive[1] == b':') {
+        return None;
+    }
+
+    let top = comps[1].as_str();
+    const VOLUME_SUBTREE_ROOTS: &[(&str, &str)] = &[
+        ("Boot", "Windows 系统引导目录 (Boot)"),
+        ("EFI", "UEFI 系统引导目录 (EFI)"),
+        ("Recovery", "Windows 恢复环境目录 (Recovery)"),
+        ("System Volume Information", "系统卷还原点与卷信息目录"),
+        ("$Recycle.Bin", "Windows 系统回收站元数据目录"),
+        ("$Extend", "NTFS 元数据目录 ($Extend)"),
+        ("Config.Msi", "Windows Installer 事务回滚目录"),
+        ("Documents and Settings", "Windows 兼容用户目录联接点"),
+    ];
+    for (dir_name, label) in VOLUME_SUBTREE_ROOTS {
+        if ordinal_eq(top, dir_name) {
+            return Some(BlacklistHit {
+                label: (*label).to_owned(),
+                is_subtree: true,
+            });
+        }
+    }
+
+    if comps.len() == 2 {
+        const VOLUME_ROOT_FILES: &[&str] = &[
+            "bootmgr",
+            "BOOTNXT",
+            "pagefile.sys",
+            "hiberfil.sys",
+            "swapfile.sys",
+            "ntldr",
+            "boot.ini",
+        ];
+        if VOLUME_ROOT_FILES.iter().any(|f| ordinal_eq(top, f)) {
+            return Some(BlacklistHit {
+                label: "Windows 系统盘引导或虚拟内存核心文件".to_owned(),
+                is_subtree: false,
+            });
+        }
+    }
+
+    None
+}
+
+fn check_structural_user_profile_root(path: &NormalizedPath) -> Option<BlacklistHit> {
+    let comps = path.components();
+    if comps.len() < 2 {
+        return None;
+    }
+    let drive = comps[0].as_bytes();
+    if !(drive.len() == 2 && drive[0].is_ascii_alphabetic() && drive[1] == b':') {
+        return None;
+    }
+
+    if ordinal_eq(&comps[1], "Windows") {
+        return Some(BlacklistHit {
+            label: "Windows 系统目录及其所有子目录".to_owned(),
+            is_subtree: true,
+        });
+    }
+
+    if !ordinal_eq(&comps[1], "Users") {
+        return None;
+    }
+    if comps.len() == 2 {
+        return Some(BlacklistHit {
+            label: "Users 用户总目录本身".to_owned(),
+            is_subtree: false,
+        });
+    }
+    if comps.len() == 3 {
+        return Some(BlacklistHit {
+            label: "用户主目录 (Users\\<User>) 本身".to_owned(),
+            is_subtree: false,
+        });
+    }
+
+    let c3 = comps[3].as_str();
+    if comps.len() == 4 {
+        const USER_CORE_ROOTS: &[&str] = &[
+            "Desktop",
+            "Documents",
+            "Downloads",
+            "Pictures",
+            "Music",
+            "Videos",
+            "Saved Games",
+            "Favorites",
+            "Contacts",
+            "Links",
+            "Searches",
+            "OneDrive",
+            "AppData",
+        ];
+        if USER_CORE_ROOTS.iter().any(|r| ordinal_eq(c3, r))
+            || c3.to_ascii_lowercase().starts_with("onedrive")
+        {
+            return Some(BlacklistHit {
+                label: format!("用户核心文件夹 ({c3}) 本身"),
+                is_subtree: false,
+            });
+        }
+    }
+
+    if comps.len() == 5 && ordinal_eq(c3, "AppData") {
+        let c4 = comps[4].as_str();
+        if ordinal_eq(c4, "Roaming") || ordinal_eq(c4, "Local") || ordinal_eq(c4, "LocalLow") {
+            return Some(BlacklistHit {
+                label: format!("用户 AppData\\{c4} 根目录本身"),
+                is_subtree: false,
+            });
+        }
+    }
+
+    if comps.len() == 5 && c3.to_ascii_lowercase().starts_with("onedrive") {
+        let c4 = comps[4].as_str();
+        const ONEDRIVE_KNOWN: &[&str] = &[
+            "Desktop",
+            "Documents",
+            "Pictures",
+            "Music",
+            "Videos",
+            "桌面",
+            "文档",
+            "图片",
+        ];
+        if ONEDRIVE_KNOWN.iter().any(|r| ordinal_eq(c4, r)) {
+            return Some(BlacklistHit {
+                label: format!("OneDrive 同步用户核心文件夹 ({c4}) 本身"),
+                is_subtree: false,
+            });
+        }
+    }
+
+    if comps.len() == 6 && ordinal_eq(c3, "AppData") && ordinal_eq(&comps[4], "Local") {
+        let c5 = comps[5].as_str();
+        if ordinal_eq(c5, "Programs") || ordinal_eq(c5, "Temp") {
+            return Some(BlacklistHit {
+                label: format!("用户 AppData\\Local\\{c5} 根目录本身"),
+                is_subtree: false,
+            });
+        }
+    }
+
+    None
 }
 
 fn subdir_contains_exe(dir: &Path) -> bool {

@@ -7,12 +7,14 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
-# 发布版：极致优化体积与速度
+# 发布版：极致优化体积与速度。
+# 统一使用 panic = "unwind"，确保主程序 Win32 回调（猎人低级钩子/拖放子类/无边框窗口过程）
+# 与 Win11 外壳扩展 DLL 边界的 `std::panic::catch_unwind` 真正生效而非直接中止进程。
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 strip = true
 
 # Win11 COM 外壳扩展 DLL 必须使用 panic = "unwind"，配合 FFI 边界 catch_unwind，

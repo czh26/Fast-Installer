@@ -417,6 +417,7 @@ fn full_e2e_uninstall_scan_safety_quarantine_logger_and_byte_exact_undo() {
             documents: documents.display().to_string(),
             desktop: desktop.display().to_string(),
             start_menu: start_menu.display().to_string(),
+            ..Default::default()
         },
         roaming_appdata: Some(roaming_appdata.clone()),
         local_appdata: Some(local_appdata.clone()),
@@ -704,6 +705,7 @@ fn broken_uninstaller_prompts_risk_and_allows_forced_scan() {
             documents: sandbox.root.join("Documents").display().to_string(),
             desktop: sandbox.root.join("Desktop").display().to_string(),
             start_menu: sandbox.root.join("StartMenu").display().to_string(),
+            ..Default::default()
         },
         program_files: Some(program_files),
         registry_roots_override: Some(vec![RegistryRootOverride {

@@ -15,6 +15,7 @@ use windows::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleFileNameW, GetModuleHandleExW,
 };
+use windows::Win32::System::SystemServices::SFGAO_FILESYSTEM;
 use windows::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION, STARTUPINFOW,
 };
@@ -221,6 +222,31 @@ pub fn build_locate_command_line(exe_path: &Path, path: &Path) -> Option<String>
         quote_windows_arg(&exe_str),
         quote_windows_arg(&target_str)
     ))
+}
+
+/// 快速判定 `IShellItemArray` 中是否至少包含一个文件系统条目（仅检查 PIDL 的 `SFGAO_FILESYSTEM` 属性）。
+///
+/// 供 `IExplorerCommand::GetState(..., fOkToBeSlow = FALSE)` 在资源管理器 UI 线程调用，
+/// 避免调用 `GetDisplayName(SIGDN_FILESYSPATH)` 触发离线 SMB 共享或云占位符同步阻塞 Explorer。
+pub(crate) fn has_filesystem_item_fast(items: Option<&IShellItemArray>) -> Result<bool> {
+    let Some(array) = items else {
+        return Ok(false);
+    };
+    // SAFETY: `array` 为有效的 `IShellItemArray` 接口引用。
+    let count = unsafe { array.GetCount()? }.min(MAX_SHELL_ITEMS);
+    for idx in 0..count {
+        // SAFETY: `idx < count` 在合法索引范围内。
+        let Ok(item) = (unsafe { array.GetItemAt(idx) }) else {
+            continue;
+        };
+        // SAFETY: 仅查询缓存的 `SFGAO_FILESYSTEM` 位标志，不触发网络或磁盘解析。
+        if let Ok(attrs) = unsafe { item.GetAttributes(SFGAO_FILESYSTEM) }
+            && (attrs & SFGAO_FILESYSTEM).0 != 0
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// 从 Explorer 传入的 `IShellItemArray` 中提取所有真实文件系统路径（`SIGDN_FILESYSPATH`）。

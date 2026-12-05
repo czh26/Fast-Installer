@@ -21,7 +21,7 @@ use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
 
 use crate::broken_entry::check_broken_entry_eligible;
 use crate::ipc::ElevatedClient;
-use crate::leftovers::{LeftoverError, ScanContext, scan_leftovers};
+use crate::leftovers::{LeftoverError, ScanContext, match_terms, scan_leftovers};
 use crate::logger::{
     LogEntry, LogOutcome, LogStep, LoggerError, OperationLogger, current_log_file_path,
     global_logger,
@@ -35,11 +35,15 @@ use crate::quarantine::{
     TxReport, default_quarantine_root, execute_cleanup, format_bytes_human,
     schedule_delete_on_reboot_with_options,
 };
+use crate::safety::path_guard::{
+    KnownFoldersBlacklist, detect_mixed_install_dir, verify_path_against_guards,
+};
 use crate::safety::{
-    EvaluatedLeftovers, SafetyApproved, SafetyContext, SafetyError, SafetyGroup,
+    CoreWhitelist, EvaluatedLeftovers, SafetyApproved, SafetyContext, SafetyError, SafetyGroup,
     evaluate_leftovers, ordinal_eq,
 };
 use crate::sources::SourceError;
+use crate::sources::uwp::is_protected_uwp_package_name;
 use crate::uninstall::runner::{
     RunOptions, RunOutcome, UninstallCompletionStatus, UninstallError, is_msi_command,
     run_and_wait_tree,
@@ -347,9 +351,9 @@ impl LeftoverSession {
             SafetyGroup::Blocked => return,
         };
         for entry in target_slice {
-            if checked && entry.verdict.allowed {
+            if checked && entry.verdict.allowed && !entry.verdict.danger_warning {
                 self.checked_ids.insert(entry.item.id.clone());
-            } else {
+            } else if !checked {
                 self.checked_ids.remove(&entry.item.id);
             }
         }
@@ -418,8 +422,12 @@ pub fn prepare_uninstall(
     let app_name = app.display_name();
 
     if app.source_kind == SourceKind::Uwp {
-        if app.flags.contains(AppFlags::SYSTEM_COMPONENT) {
-            let reason = "系统签名的受保护 UWP 组件不支持直接卸载".to_owned();
+        if app.flags.contains(AppFlags::SYSTEM_COMPONENT)
+            || app.flags.contains(AppFlags::NO_REMOVE)
+            || app.flags.contains(AppFlags::UPDATE_OR_HOTFIX)
+            || is_protected_uwp_package_name(&app.package_id)
+        {
+            let reason = "受保护的 Windows 系统 UWP 组件不支持直接卸载".to_owned();
             active_logger.log_best_effort(&LogEntry {
                 app_name,
                 step: LogStep::Preflight,
@@ -451,6 +459,34 @@ pub fn prepare_uninstall(
         return UninstallPreflight::Uwp {
             package_full_name: pkg_id.to_owned(),
         };
+    }
+
+    // 拦截受保护系统组件、更新补丁、不可移除项及核心白名单应用（防止 Win32 / MSI 侧绕过保护）
+    if app.flags.contains(AppFlags::SYSTEM_COMPONENT)
+        || app.flags.contains(AppFlags::NO_REMOVE)
+        || app.flags.contains(AppFlags::UPDATE_OR_HOTFIX)
+    {
+        let reason =
+            "该条目属于系统组件、系统更新或标记为禁止移除的受保护项，已拒绝卸载".to_owned();
+        active_logger.log_best_effort(&LogEntry {
+            app_name,
+            step: LogStep::Preflight,
+            outcome: LogOutcome::Skipped,
+            tx_id: None,
+            detail: &reason,
+        });
+        return UninstallPreflight::Blocked { reason };
+    }
+    if let Some(hit) = CoreWhitelist::new_builtin().check_app_metadata(app) {
+        let reason = format!("该软件命中核心保护白名单，禁止卸载：{}", hit.reason);
+        active_logger.log_best_effort(&LogEntry {
+            app_name,
+            step: LogStep::Preflight,
+            outcome: LogOutcome::Skipped,
+            tx_id: None,
+            detail: &reason,
+        });
+        return UninstallPreflight::Blocked { reason };
     }
 
     let raw_cmd = representative_uninstall_cmd(app).to_owned();
@@ -519,26 +555,29 @@ pub fn prepare_uninstall(
     }
 }
 
-/// 收集供 Restart Manager 卸载前占用预检的文件与安装目录路径。
+/// 收集供 Restart Manager 卸载前占用预检的文件与安装目录路径（自动过滤系统核心目录、白名单与混装目录）。
 pub fn collect_precheck_paths(app: &InstalledApp, spec: &CommandSpec) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Some(loc_path) = resolve_existing_path(&app.install_location) {
+    let blacklist = KnownFoldersBlacklist::capture_current();
+    let whitelist = CoreWhitelist::new_builtin();
+    let terms = match_terms(app);
+
+    if let Some(loc_path) = resolve_existing_path(&app.install_location)
+        && let Ok(norm) = verify_path_against_guards(&loc_path, &blacklist, &whitelist)
+        && detect_mixed_install_dir(norm.as_path(), &terms).is_none()
+    {
         paths.push(loc_path);
     }
 
     let exe_clean = spec.file.trim().trim_matches('"').trim();
     if !exe_clean.is_empty() {
         let exe = Path::new(exe_clean);
-        if exe.is_absolute() && exe.exists() {
-            let exe_lc = exe.to_string_lossy().to_ascii_lowercase();
-            let in_windows = std::env::var_os("SystemRoot")
-                .map(|r| {
-                    exe_lc.starts_with(&format!("{}\\", r.to_string_lossy().to_ascii_lowercase()))
-                })
-                .unwrap_or(false);
-            if !in_windows && !paths.iter().any(|p| p == exe) {
-                paths.push(exe.to_path_buf());
-            }
+        if exe.is_absolute()
+            && exe.exists()
+            && verify_path_against_guards(exe, &blacklist, &whitelist).is_ok()
+            && !paths.iter().any(|p| p == exe)
+        {
+            paths.push(exe.to_path_buf());
         }
     }
     paths
@@ -587,9 +626,23 @@ pub fn assess_uninstaller_completion(
         return assessment;
     }
 
-    if uninstall_key_still_present == Some(true) && install_target_still_present {
+    if uninstall_key_still_present == Some(true)
+        || outcome.install_dir_quiet == Some(false)
+        || outcome.completion_status
+            == crate::uninstall::UninstallCompletionStatus::CancelledOrStillPresent
+    {
+        let reason_detail =
+            if uninstall_key_still_present == Some(true) && install_target_still_present {
+                "原 Uninstall 注册表键与安装目标仍在"
+            } else if uninstall_key_still_present == Some(true) {
+                "原 Uninstall 注册表键仍然存在"
+            } else if outcome.install_dir_quiet == Some(false) {
+                "安装目录仍在写入变化，疑似后台异步卸载尚未完成"
+            } else {
+                "卸载完成核验判定为未完成或用户取消"
+            };
         let summary = format!(
-            "「{app_name}」卸载似乎未完成（原 Uninstall 注册表键与安装目标仍在，退出码 {}，用时 {secs:.1}s）",
+            "「{app_name}」卸载似乎未完成（{reason_detail}，退出码 {}，用时 {secs:.1}s）",
             outcome.root_exit_code
         );
         let assessment = UninstallerAssessment {
@@ -599,7 +652,7 @@ pub fn assess_uninstaller_completion(
             default_continue_scan: false,
             prompt_title: format!("卸载似乎未完成 — {app_name}"),
             prompt_message: format!(
-                "检测到卸载程序退出后（退出码 {}），原 Uninstall 注册表键与安装目录/卸载目标仍然存在；如果您在向导中点击了「取消」，请勿继续清理。\n\n卸载似乎未完成，是否仍要扫描残留？",
+                "检测到卸载程序退出后（退出码 {}），{reason_detail}；如果您在向导中点击了「取消」或异步卸载仍在进行，请勿继续清理。\n\n卸载似乎未完成，是否仍要扫描残留？",
                 outcome.root_exit_code
             ),
             summary_text: summary.clone(),

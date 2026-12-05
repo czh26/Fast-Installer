@@ -420,7 +420,10 @@ fn execute_cli<R: BufRead, W1: Write, W2: Write>(
         Commands::Info(args) => cmd_info(args, out, err),
         Commands::Leftovers(args) => cmd_leftovers(args, out, err),
         Commands::Remove(args) => cmd_remove(args, interactive, reader, out, err),
-        Commands::Undo(args) => cmd_undo(args, &default_quarantine_root(), None, out, err),
+        Commands::Undo(args) => {
+            let client = ElevatedClient::new();
+            cmd_undo(args, &default_quarantine_root(), Some(&client), out, err)
+        }
         Commands::Export(args) => cmd_export(args, out, err),
     }
 }
@@ -1695,22 +1698,35 @@ pub fn execute_remove_with<B: RemoveBackend, R: BufRead, W1: Write, W2: Write>(
                     needs_reboot = reboot_flag;
                     if let Some(summary) = incomplete_summary {
                         let _ = writeln!(err, "警告：{summary}");
-                        if args.deep
-                            && !args.yes
-                            && (!interactive
+                        if args.deep {
+                            if args.yes {
+                                // 即使指定了 `--yes`，在原卸载程序明确未完成时绝不自动进入深度强制清理，
+                                // 避免在软件主体仍处于安装状态时误删文件或破坏系统状态。
+                                return emit_cli_error(
+                                    args.json,
+                                    EXIT_GENERAL_ERROR,
+                                    &format!(
+                                        "原卸载程序似乎未完成（{summary}），已中止自动深度残留清理，防止误删仍在使用的软件文件。"
+                                    ),
+                                    out,
+                                    err,
+                                );
+                            }
+                            if !interactive
                                 || !confirm_prompt(
                                     reader,
                                     out,
                                     "卸载似乎未完成，是否仍要扫描残留？[y/N]: ",
-                                ))
-                        {
-                            return emit_cli_error(
-                                args.json,
-                                EXIT_CANCELLED,
-                                "已取消残留扫描。",
-                                out,
-                                err,
-                            );
+                                )
+                            {
+                                return emit_cli_error(
+                                    args.json,
+                                    EXIT_CANCELLED,
+                                    "已取消残留扫描。",
+                                    out,
+                                    err,
+                                );
+                            }
                         }
                     } else if !args.json {
                         let _ = writeln!(out, "原卸载程序已退出（退出码 {exit_code}）。");

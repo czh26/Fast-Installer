@@ -11,7 +11,7 @@ use uninstaller_core::ipc::pipe::PipeStream;
 use uninstaller_core::ipc::protocol::{read_frame, write_frame};
 use uninstaller_core::ipc::{
     IpcError, PROTOCOL_VERSION, Request, RequestEnvelope, Response, ResponseEnvelope, UserContext,
-    enable_worker_privileges, execute_delete_registry_key, spawn_parent_watchdog,
+    execute_delete_registry_key, query_process_user_sid, spawn_parent_watchdog,
     worker_exec_mft_build_or_refresh, worker_exec_mft_discover_portable_dirs,
     worker_exec_mft_query_leftovers, worker_exec_mft_release, worker_exec_unlock_close_handle,
     worker_exec_unlock_deep_probe, worker_exec_unlock_end_process,
@@ -48,6 +48,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct WorkerArgs {
     pub pipe_name: String,
     pub parent_pid: u32,
+    pub parent_ctime: Option<u64>,
     pub token: String,
 }
 
@@ -112,6 +113,7 @@ pub fn parse_worker_args(args: &[String]) -> Option<Result<WorkerArgs, String>> 
 
     let mut pipe_name: Option<String> = None;
     let mut parent_pid: Option<u32> = None;
+    let mut parent_ctime: Option<u64> = None;
     let mut token: Option<String> = None;
 
     let mut i = 0;
@@ -143,6 +145,20 @@ pub fn parse_worker_args(args: &[String]) -> Option<Result<WorkerArgs, String>> 
                 Ok(pid) if pid > 0 => parent_pid = Some(pid),
                 _ => return Some(Err(format!("非法的 --parent-pid 参数：{val}"))),
             }
+        } else if let Some(val) = arg.strip_prefix("--parent-ctime=") {
+            match strip_quotes(val).parse::<u64>() {
+                Ok(ct) => parent_ctime = Some(ct),
+                _ => return Some(Err(format!("非法的 --parent-ctime 参数：{val}"))),
+            }
+        } else if arg == "--parent-ctime" {
+            i += 1;
+            let Some(val) = args.get(i) else {
+                return Some(Err("参数 --parent-ctime 缺少时间戳".to_owned()));
+            };
+            match strip_quotes(val).parse::<u64>() {
+                Ok(ct) => parent_ctime = Some(ct),
+                _ => return Some(Err(format!("非法的 --parent-ctime 参数：{val}"))),
+            }
         } else if let Some(val) = arg.strip_prefix("--token=") {
             token = Some(strip_quotes(val));
         } else if arg == "--token" {
@@ -170,6 +186,7 @@ pub fn parse_worker_args(args: &[String]) -> Option<Result<WorkerArgs, String>> 
     Some(Ok(WorkerArgs {
         pipe_name,
         parent_pid,
+        parent_ctime,
         token,
     }))
 }
@@ -179,20 +196,24 @@ fn strip_quotes(s: &str) -> String {
 }
 
 /// 运行提权工作守护进程主循环（无窗口模式）。
+///
+/// 安全约束：
+/// 1. 不在进程主令牌上常驻开启 `SeBackup` / `SeRestore` / `SeDebug`，所有特权均由各操作在线程级
+///    `ScopedThreadPrivilege` 中瞬时启用并自动撤销，防止 `RunProcessAndWait` 拉起的第三方卸载器继承特权；
+/// 2. 连入命名管道后、发送一次性握手令牌前，先通过 `GetNamedPipeServerProcessId` + `parent_ctime`
+///    强核验对端确为预期父进程（且以 `SECURITY_ANONYMOUS` 连入防令牌模拟）；
+/// 3. 从父进程令牌采集并锁定真实桌面用户 SID，后续请求若伪造不同 SID（如 `S-1-5-18`）一律拒绝。
 pub fn run_elevated_worker(args: WorkerArgs) -> Result<(), IpcError> {
-    for (name, res) in enable_worker_privileges() {
-        if let Err(err) = res {
-            eprintln!("[elevated-worker] 启用特权 {name} 失败（忽略继续）：{err}");
-        }
-    }
-
     let parent_pid = args.parent_pid;
+    let verified_parent_sid = query_process_user_sid(parent_pid)?;
     let _watchdog = spawn_parent_watchdog(parent_pid, move || {
         eprintln!("[elevated-worker] 父进程（PID={parent_pid}）已退出，工作进程立即结束");
         std::process::exit(0);
     })?;
 
     let mut pipe = PipeStream::connect(&args.pipe_name, CONNECT_TIMEOUT)?;
+    // 在发送 `--token` 之前先强制核验管道服务端进程身份，彻底阻断管道抢注窃密与接管。
+    pipe.verify_server_process(parent_pid, args.parent_ctime)?;
 
     let handshake_id = 1u64;
     let handshake_req = RequestEnvelope {
@@ -266,7 +287,28 @@ pub fn run_elevated_worker(args: WorkerArgs) -> Result<(), IpcError> {
         }
 
         let is_shutdown = matches!(req_env.payload, Request::Shutdown);
-        let resp_payload = dispatch_request(req_env.user_ctx, req_env.payload, &mut mft_session);
+        let resp_payload = if !is_shutdown
+            && !req_env.user_ctx.user_sid.trim().is_empty()
+            && !req_env
+                .user_ctx
+                .user_sid
+                .trim()
+                .eq_ignore_ascii_case(&verified_parent_sid)
+        {
+            Response::Error {
+                code: 403,
+                message: format!(
+                    "安全策略拒绝跨用户 SID 请求：父进程 SID={verified_parent_sid}，请求自报 SID={}",
+                    req_env.user_ctx.user_sid
+                ),
+            }
+        } else {
+            let mut safe_ctx = req_env.user_ctx;
+            if safe_ctx.user_sid.trim().is_empty() {
+                safe_ctx.user_sid = verified_parent_sid.clone();
+            }
+            dispatch_request(safe_ctx, req_env.payload, &mut mft_session)
+        };
         let resp_env = ResponseEnvelope {
             version: PROTOCOL_VERSION,
             id: req_env.id,
@@ -488,11 +530,13 @@ fn dispatch_request(
             rule_name,
             application_name,
             direction,
+            protocol,
             dry_run,
         } => map_worker_res(worker_exec_backup_and_delete_firewall_rule(
             &rule_name,
             &application_name,
             &direction,
+            protocol,
             dry_run,
         )),
         Request::RestoreFirewallRule {
@@ -534,17 +578,29 @@ fn dispatch_request(
         }
         Request::UnlockCloseHandle {
             pid,
+            creation_time,
             handle_value,
+            expected_path,
             dry_run,
-        } => map_worker_res(worker_exec_unlock_close_handle(pid, handle_value, dry_run)),
+        } => map_worker_res(worker_exec_unlock_close_handle(
+            pid,
+            creation_time,
+            handle_value,
+            expected_path.as_deref(),
+            dry_run,
+        )),
         Request::UnlockEndProcess {
             pid,
             creation_time,
+            app_type,
+            service_short_name,
             force_kill,
             dry_run,
         } => map_worker_res(worker_exec_unlock_end_process(
             pid,
             creation_time,
+            app_type,
+            service_short_name.as_deref(),
             force_kill,
             dry_run,
         )),
@@ -741,6 +797,7 @@ mod tests {
                 pipe_name: r"\\.\pipe\FastUninstaller_1_0123456789abcdef0123456789abcdef"
                     .to_owned(),
                 parent_pid: 4242,
+                parent_ctime: None,
                 token: "deadbeef".to_owned(),
             }
         );

@@ -34,7 +34,10 @@ use crate::enrich::verify_file_signature;
 use crate::force_clean::locate_installed_app_by_path;
 use crate::ipc::client::ElevatedClient;
 use crate::ipc::protocol::{RegistryHive, RegistryView, Request, Response, UserContext};
-use crate::ipc::{validate_and_normalize_reg_value_parent, validate_and_normalize_service_name};
+use crate::ipc::{
+    validate_and_normalize_reg_value_parent, validate_and_normalize_service_name,
+    validate_service_mutation_allowed,
+};
 use crate::leftovers::com_util::{bstr_to_string, variant_i32};
 use crate::leftovers::files::enumerate_dir;
 use crate::leftovers::resolve_lnk_info;
@@ -43,8 +46,8 @@ use crate::leftovers::services::{
     parse_service_image_path, pwstr_to_string as svc_pwstr_to_string, resolve_svchost_service_dll,
 };
 use crate::leftovers::tasks::{
-    connect_task_service, is_access_denied_hr, is_task_not_found_hr,
-    parse_exec_actions_from_task_xml,
+    connect_task_service, is_access_denied_hr, is_protected_system_task_folder,
+    is_task_not_found_hr, parse_exec_actions_from_task_xml, split_task_path,
 };
 use crate::model::{
     Confidence, DataNature, InstalledApp, LeftoverItem, LeftoverKind, LeftoverLocation, Scope,
@@ -52,6 +55,7 @@ use crate::model::{
 };
 use crate::quarantine::reg_hive::{is_current_process_elevated, open_reg_key_with_ctx};
 use crate::quarantine::{CleanupOptions, CleanupPlan, DeleteMode, TxReport, execute_cleanup};
+use crate::safety::path_guard::verify_path_against_guards;
 use crate::safety::whitelist::is_critical_windows_service;
 use crate::safety::{
     CoreWhitelist, KnownFoldersBlacklist, SafetyApproved, SafetyContext, evaluate_item,
@@ -1547,6 +1551,53 @@ fn query_service_config_by_name(service_name: &str) -> Option<ServiceStartupConf
     query_service_startup_config(svc.raw())
 }
 
+fn is_protected_system_startup_item(item: &StartupItem, sys_root: &Path) -> bool {
+    match item.source_kind {
+        StartupSourceKind::AutoService => is_microsoft_or_system_service(item, sys_root),
+        StartupSourceKind::ScheduledTask => {
+            if let LeftoverLocation::ScheduledTask { task_path, .. } = &item.location {
+                split_task_path(task_path)
+                    .map(|(folder, _)| is_protected_system_task_folder(&folder))
+                    .unwrap_or(true)
+            } else {
+                false
+            }
+        }
+        StartupSourceKind::RegistryRun => {
+            let name_lower = item.name.trim().to_ascii_lowercase();
+            if matches!(
+                name_lower.as_str(),
+                "securityhealth" | "windowsdefender" | "windows security" | "ctfmon"
+            ) {
+                return true;
+            }
+            if let Some(path) = &item.target_path
+                && let Ok(norm) = normalize_path(path)
+            {
+                let s = norm.as_str().to_ascii_lowercase();
+                let sys_lower = sys_root
+                    .to_string_lossy()
+                    .trim_end_matches('\\')
+                    .to_ascii_lowercase();
+                let in_system_bin = s.starts_with(&format!(r"{sys_lower}\system32\"))
+                    || s.starts_with(&format!(r"{sys_lower}\syswow64\"))
+                    || s.contains(r"\windows defender\")
+                    || s.contains(r"\windows security\");
+                if in_system_bin && item.signature_status != SignatureStatus::Unsigned {
+                    return true;
+                }
+                if CoreWhitelist::new_builtin().check_path(&norm).is_some()
+                    && item.signature_status != SignatureStatus::Unsigned
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        StartupSourceKind::StartupFolder => false,
+    }
+}
+
 fn set_scheduled_task_enabled(
     task_path: &str,
     enabled: bool,
@@ -1557,6 +1608,13 @@ fn set_scheduled_task_enabled(
     if trimmed.is_empty() || !trimmed.starts_with('\\') {
         return Err(StartupError::InvalidArgument(format!(
             "计划任务路径必须以 \\ 开头：{task_path}"
+        )));
+    }
+    let (folder, _) =
+        split_task_path(trimmed).map_err(|e| StartupError::InvalidArgument(e.to_string()))?;
+    if is_protected_system_task_folder(&folder) {
+        return Err(StartupError::InvalidArgument(format!(
+            "禁止修改受保护的 Windows 系统计划任务：{trimmed}"
         )));
     }
     if dry_run {
@@ -1694,6 +1752,7 @@ fn try_set_service_start_type_local(
     delayed_auto_start: bool,
 ) -> Result<(), StartupError> {
     let (clean, _) = validate_and_normalize_service_name(service_name)?;
+    validate_service_mutation_allowed(&clean, false)?;
     // SAFETY: 打开本地服务控制管理器用于连接。
     let raw_scm: SC_HANDLE =
         unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
@@ -1823,6 +1882,7 @@ pub fn worker_exec_startup_set_service_start_type(
         )));
     }
     let (clean, _) = validate_and_normalize_service_name(service_name)?;
+    validate_service_mutation_allowed(&clean, false)?;
     if !dry_run {
         try_set_service_start_type_local(&clean, start_type, delayed_auto_start)?;
     }
@@ -1894,7 +1954,25 @@ pub fn delete_startup_items_with_options(
     );
     safety_ctx.is_elevated = is_current_process_elevated();
 
+    let sys_root = default_system_root();
+
     for item in items {
+        if is_protected_system_startup_item(item, &sys_root) {
+            report.failed_items.push((
+                item.id.clone(),
+                format!("启动项「{}」属于受保护的系统核心组件，禁止删除", item.name),
+            ));
+            continue;
+        }
+        if item.source_kind == StartupSourceKind::StartupFolder
+            && let LeftoverLocation::Path(p) = &item.location
+            && let Err(err) =
+                verify_path_against_guards(p, &safety_ctx.blacklist, &safety_ctx.whitelist)
+        {
+            report.failed_items.push((item.id.clone(), err.to_string()));
+            continue;
+        }
+
         let kind = match item.source_kind {
             StartupSourceKind::RegistryRun => LeftoverKind::RegValue,
             StartupSourceKind::StartupFolder => {

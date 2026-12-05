@@ -761,7 +761,9 @@ impl BatchQueueController {
                 continue;
             }
             if checked {
-                set.insert(entry.item.id.clone());
+                if !entry.verdict.danger_warning {
+                    set.insert(entry.item.id.clone());
+                }
             } else {
                 set.remove(&entry.item.id);
             }

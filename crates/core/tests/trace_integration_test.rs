@@ -290,16 +290,45 @@ fn traced_install_merges_into_leftovers_while_shared_runtimes_stay_blocked_by_sa
     let safety_ctx = SafetyContext::for_test(target_app, vec![other_app], bl);
     let eval = evaluate_leftovers(report.items, &safety_ctx);
 
-    // A) 自身离散目录、Run 值与奇异注册表键：High + ProgramResidue + allowed + default_checked
+    // A) 命中目标安装目录或特征词的追踪项（主安装目录、指向安装目录的 Run 值）应进入 High + default_checked；
+    //    而名称与位置完全无关的离散项（CustomCodecPack_Hidden / UnusualCodecReg）虽然仍会被 TraceLog 捕获并允许人工复核，
+    //    但必须降级为 Low + default_checked = false，防止安装窗口期后台无关文件被自动默认勾选误删。
+    let ev_install = eval
+        .items
+        .iter()
+        .find(|v| matches!(&v.item.location, LeftoverLocation::Path(p) if *p == app_install_dir))
+        .expect("eval install dir");
+    assert!(
+        ev_install.verdict.allowed,
+        "{:?}",
+        ev_install.verdict.reasons
+    );
+    assert_eq!(ev_install.verdict.confidence, Confidence::High);
+    assert!(ev_install.verdict.default_checked);
+
+    let ev_run = eval
+        .items
+        .iter()
+        .find(|v| {
+            matches!(
+                &v.item.location,
+                LeftoverLocation::Registry { value_name: Some(vn), .. } if vn == "AlphaTray"
+            )
+        })
+        .expect("eval Run AlphaTray");
+    assert!(ev_run.verdict.allowed, "{:?}", ev_run.verdict.reasons);
+    assert_eq!(ev_run.verdict.confidence, Confidence::High);
+    assert!(ev_run.verdict.default_checked);
+
     let ev_orphan = eval
         .items
         .iter()
         .find(|v| matches!(&v.item.location, LeftoverLocation::Path(p) if p.ends_with("CustomCodecPack_Hidden")))
         .expect("eval orphan");
     assert!(ev_orphan.verdict.allowed, "{:?}", ev_orphan.verdict.reasons);
-    assert_eq!(ev_orphan.verdict.confidence, Confidence::High);
+    assert_eq!(ev_orphan.verdict.confidence, Confidence::Low);
     assert_eq!(ev_orphan.verdict.nature, DataNature::ProgramResidue);
-    assert!(ev_orphan.verdict.default_checked);
+    assert!(!ev_orphan.verdict.default_checked);
 
     let ev_reg = eval
         .items
@@ -307,11 +336,11 @@ fn traced_install_merges_into_leftovers_while_shared_runtimes_stay_blocked_by_sa
         .find(|v| matches!(&v.item.location, LeftoverLocation::Registry { key_path, value_name: None, .. } if key_path.ends_with("UnusualCodecReg")))
         .expect("eval reg");
     assert!(ev_reg.verdict.allowed, "{:?}", ev_reg.verdict.reasons);
-    assert_eq!(ev_reg.verdict.confidence, Confidence::High);
-    assert!(ev_reg.verdict.default_checked);
+    assert_eq!(ev_reg.verdict.confidence, Confidence::Low);
+    assert!(!ev_reg.verdict.default_checked);
 
     // B) 铁律验证：安装期顺带写入的 VC++、EdgeWebView2 与同厂他软共享目录文件，
-    // 即使携带 TracedInstall 最高权重证据，仍必须被 CoreWhitelist 与 PathPrefixTrie 严厉阻断！
+    // 即使携带 TracedInstall 证据，仍必须被 CoreWhitelist 与 PathPrefixTrie 严厉阻断！
     let ev_vcrt = eval
         .items
         .iter()
@@ -322,7 +351,6 @@ fn traced_install_merges_into_leftovers_while_shared_runtimes_stay_blocked_by_sa
         "VC++ 共享运行库必须被安全引擎阻断"
     );
     assert!(!ev_vcrt.verdict.default_checked);
-    assert_eq!(ev_vcrt.verdict.confidence, Confidence::High);
 
     let ev_wv = eval
         .items

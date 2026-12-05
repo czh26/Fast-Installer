@@ -27,11 +27,11 @@ pub use debug_fixtures::{
 };
 pub use env_path::EnvPathTarget;
 pub use mft::{
-    CompactMftIndex, DEFAULT_MAX_PATH_DEPTH, EverythingDiagnosticStatus, MftEntry, MftError,
-    MftIncrementalStats, MftLeftoverScanOutput, MftMemoryBreakdown, MftPathMatch, MftRefreshReport,
-    MftSessionIndex, MftSessionSummary, VolumeMftMeta, VolumeMftStatus,
-    check_everything_cli_available, classify_volume_for_mft, mft_matches_to_leftover_items,
-    search_mft_leftovers, search_mft_leftovers_and_evaluate,
+    CompactMftIndex, DEFAULT_MAX_PATH_DEPTH, EverythingDiagnosticStatus, MAX_MFT_INDEX_ENTRIES,
+    MftEntry, MftError, MftIncrementalStats, MftLeftoverScanOutput, MftMemoryBreakdown,
+    MftPathMatch, MftRefreshReport, MftSessionIndex, MftSessionSummary, VolumeMftMeta,
+    VolumeMftStatus, check_everything_cli_available, classify_volume_for_mft,
+    mft_matches_to_leftover_items, search_mft_leftovers, search_mft_leftovers_and_evaluate,
     search_mft_leftovers_via_worker_or_local, search_mft_leftovers_with_terms,
     worker_exec_mft_build_or_refresh, worker_exec_mft_discover_portable_dirs,
     worker_exec_mft_query_leftovers, worker_exec_mft_release,
@@ -40,7 +40,7 @@ pub use registry::{packed_guid_to_standard, standard_guid_to_packed};
 pub use services::{ParsedServiceImage, parse_service_image_path};
 pub use shortcuts::{ResolvedShortcutInfo, resolve_lnk_info, resolve_lnk_target};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -62,9 +62,11 @@ use crate::ipc::protocol::{RegistryHive, RegistryView, UserContext};
 use crate::model::{
     Confidence, DataNature, Evidence, InstalledApp, LeftoverItem, LeftoverKind, LeftoverLocation,
 };
-use crate::quarantine::reg_hive::{check_reg_key_exists, check_reg_value_exists};
+use crate::quarantine::reg_hive::{
+    check_reg_key_exists, check_reg_value_exists, read_reg_value_string_lossy,
+};
 use crate::safety::path_guard::normalize_path as safety_normalize_path;
-use crate::safety::{CoreWhitelist, KnownFoldersBlacklist};
+use crate::safety::{CoreWhitelist, KnownFoldersBlacklist, detect_mixed_install_dir};
 use crate::trace::{
     RegistryChangeAction, TraceFileAction, TraceLog, load_trace_for_app, load_trace_for_app_in,
 };
@@ -185,6 +187,19 @@ pub const COMMON_STOPWORDS: &[&str] = &[
     "technologies",
     "technology",
     "international",
+    "studio",
+    "browser",
+    "reader",
+    "editor",
+    "player",
+    "office",
+    "security",
+    "antivirus",
+    "viewer",
+    "manager",
+    "cleaner",
+    "launcher",
+    "engine",
     "微软",
     "系统",
     "更新",
@@ -198,6 +213,19 @@ pub const COMMON_STOPWORDS: &[&str] = &[
     "数据",
     "客户端",
     "服务端",
+    "视频",
+    "音乐",
+    "会议",
+    "网盘",
+    "云盘",
+    "输入法",
+    "浏览器",
+    "播放器",
+    "安全",
+    "助手",
+    "管家",
+    "词典",
+    "邮箱",
     "服务",
     "目录",
     "公共",
@@ -763,12 +791,14 @@ fn location_dedup_key(location: &LeftoverLocation) -> String {
             name,
             direction,
             application_name,
+            protocol,
             ..
         } => format!(
-            "fw:{}::{}::{}",
+            "fw:{}::{}::{}::{:?}",
             name.trim().to_lowercase(),
             direction.trim().to_lowercase(),
-            application_name.trim().to_lowercase()
+            application_name.trim().to_lowercase(),
+            protocol
         ),
         LeftoverLocation::EnvPathSegment {
             hive,
@@ -955,11 +985,12 @@ pub(crate) fn term_matches_name(candidate: &str, term: &str) -> bool {
     }
 
     // 边界感知前缀匹配（如 "Python" -> "Python312" / "Python 3.12" / "7-Zip 23.01"）。
+    // 2 字中文短词（如“微信”“腾讯”）要求后续出现分隔符或数字边界，避免无边界前缀误吞无关词。
     if let Some(rest) = cand_lower.strip_prefix(&term_lower)
         && let Some(next_ch) = rest.chars().next()
         && (matches!(next_ch, ' ' | '-' | '_' | '.' | '(' | '（')
             || next_ch.is_ascii_digit()
-            || (count_cjk(&term_lower) >= 2 && is_cjk(next_ch)))
+            || (count_cjk(&term_lower) >= 3 && is_cjk(next_ch)))
     {
         return true;
     }
@@ -1130,6 +1161,13 @@ pub(crate) fn is_unsafe_substring_anchor(path: &Path) -> bool {
         if parts.len() == 4
             && parts[2] == "appdata"
             && matches!(parts[3], "roaming" | "local" | "locallow")
+        {
+            return true;
+        }
+        if parts.len() == 5
+            && parts[2] == "appdata"
+            && parts[3] == "local"
+            && matches!(parts[4], "programs" | "temp")
         {
             return true;
         }
@@ -1904,8 +1942,11 @@ fn collect_traced_leftovers(app: &InstalledApp, ctx: &ScanContext) -> Vec<Leftov
 
     let whitelist = CoreWhitelist::new_builtin();
     let blacklist = KnownFoldersBlacklist::from_user_context(&ctx.user_ctx);
-    let install_loc_norm = (!app.install_location.trim().is_empty())
-        .then(|| normalize_path_buf(Path::new(app.install_location.trim())))
+    let app_terms = match_terms(app);
+    let install_loc_path = (!app.install_location.trim().is_empty())
+        .then(|| normalize_path_buf(Path::new(app.install_location.trim())));
+    let install_loc_norm = install_loc_path
+        .as_ref()
         .map(|p| p.to_string_lossy().to_ascii_lowercase());
 
     let mut items = Vec::new();
@@ -1913,6 +1954,7 @@ fn collect_traced_leftovers(app: &InstalledApp, ctx: &ScanContext) -> Vec<Leftov
     // 1) 文件与目录：仅纳入动作标记为 `Created` 且当前仍真实存在于磁盘上的路径。
     let mut existing_created_files = Vec::new();
     let mut existing_created_dirs_norm: Vec<(PathBuf, String)> = Vec::new();
+    let mut created_paths_lower: HashSet<String> = HashSet::new();
 
     for ch in &log.file_changes {
         if ch.action != TraceFileAction::Created || !ch.path.exists() {
@@ -1920,6 +1962,7 @@ fn collect_traced_leftovers(app: &InstalledApp, ctx: &ScanContext) -> Vec<Leftov
         }
         let norm_path = normalize_path_buf(&ch.path);
         let norm_lower = norm_path.to_string_lossy().to_ascii_lowercase();
+        created_paths_lower.insert(norm_lower.clone());
         if ch.is_dir {
             existing_created_dirs_norm.push((ch.path.clone(), norm_lower.clone()));
         }
@@ -1992,6 +2035,30 @@ fn collect_traced_leftovers(app: &InstalledApp, ctx: &ScanContext) -> Vec<Leftov
             continue;
         }
 
+        // 禁止折叠混装/通用容器目录，也禁止折叠磁盘上包含“非本次追踪新建文件/子目录”的非主安装目录，
+        // 避免整目录删除误伤同一目录下安装后新增的或原本存在的其他文件。
+        if !is_install_dir {
+            if detect_mixed_install_dir(dir_path, &app_terms).is_some() {
+                strict_parent_skip_dirs_lower.push(dir_lower.clone());
+                continue;
+            }
+            let has_traced_child = existing_created_files
+                .iter()
+                .any(|(_, _, c_lower)| is_strict_path_ancestor(dir_lower, c_lower));
+            if has_traced_child && let Ok(rd) = std::fs::read_dir(dir_path) {
+                let has_untraced_entry = rd.filter_map(Result::ok).any(|entry| {
+                    let child_lower = normalize_path_buf(&entry.path())
+                        .to_string_lossy()
+                        .to_ascii_lowercase();
+                    !created_paths_lower.contains(&child_lower)
+                });
+                if has_untraced_entry {
+                    strict_parent_skip_dirs_lower.push(dir_lower.clone());
+                    continue;
+                }
+            }
+        }
+
         collapsible_dirs_lower.push(dir_lower.clone());
     }
 
@@ -2043,11 +2110,27 @@ fn collect_traced_leftovers(app: &InstalledApp, ctx: &ScanContext) -> Vec<Leftov
             std::fs::metadata(&ch.path).map_or(ch.size_bytes, |m| m.len())
         };
 
+        let mut ev = vec![evidence.clone()];
+        if is_shortcut
+            && let Some(ref inst) = install_loc_path
+            && !is_unsafe_substring_anchor(inst)
+            && norm_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+            && let Ok(Some(target)) = shortcuts::resolve_lnk_target(&ch.path)
+            && is_path_equal_or_under(&normalize_path_buf(&target), inst)
+        {
+            ev.push(Evidence::ShortcutTargetsInstallDir {
+                target: target.to_string_lossy().into_owned(),
+            });
+        }
+
         items.push(make_leftover_item(
             kind,
             LeftoverLocation::Path(ch.path.clone()),
             size_bytes,
-            vec![evidence.clone()],
+            ev,
         ));
     }
 
@@ -2168,6 +2251,17 @@ fn collect_traced_leftovers(app: &InstalledApp, ctx: &ScanContext) -> Vec<Leftov
         if !exists {
             continue;
         }
+        let mut ev = vec![evidence.clone()];
+        if let Some(ref inst) = install_loc_path
+            && !is_unsafe_substring_anchor(inst)
+            && let Some(val_str) =
+                read_reg_value_string_lossy(&ctx.user_ctx, ch.hive, ch.view, &ch.key_path, val_name)
+            && text_references_dir(&val_str, inst)
+        {
+            ev.push(Evidence::ValueReferencesInstallDir {
+                value_name: val_name.to_owned(),
+            });
+        }
         items.push(make_leftover_item(
             LeftoverKind::RegValue,
             LeftoverLocation::Registry {
@@ -2177,7 +2271,7 @@ fn collect_traced_leftovers(app: &InstalledApp, ctx: &ScanContext) -> Vec<Leftov
                 value_name: Some(val_name.to_owned()),
             },
             0,
-            vec![evidence.clone()],
+            ev,
         ));
     }
 

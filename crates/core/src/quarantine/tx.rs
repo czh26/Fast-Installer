@@ -25,7 +25,7 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{FILETIME, HANDLE, MAX_PATH};
+use windows::Win32::Foundation::{FILETIME, HANDLE, MAX_PATH, RPC_E_CHANGED_MODE};
 use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, DeleteFileW, FILE_ATTRIBUTE_ARCHIVE,
@@ -38,9 +38,12 @@ use windows::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING,
     RemoveDirectoryW, SetFileAttributesW, SetFileTime, WIN32_FILE_ATTRIBUTE_DATA,
 };
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::UI::Shell::{
-    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
-    SHFileOperationW,
+    FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+    FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -50,7 +53,7 @@ use crate::ipc::protocol::{IpcFileOpMode, Request, Response, UserContext};
 use crate::model::{
     Confidence, DataNature, Evidence, InstalledApp, LeftoverKind, LeftoverLocation,
 };
-use crate::safety::{KnownFoldersBlacklist, normalize_path, ordinal_eq};
+use crate::safety::{CoreWhitelist, KnownFoldersBlacklist, ordinal_eq, verify_path_against_guards};
 
 use super::reg_hive::{RegBackupArtifact, is_current_process_elevated};
 use super::restore_point::RestorePointOutcome;
@@ -454,16 +457,24 @@ pub fn schedule_delete_on_reboot_with_options(
     dry_run: bool,
     client: Option<&ElevatedClient>,
 ) -> Result<RebootDeleteOutcome, QuarantineError> {
-    let norm = normalize_path(path)?;
     let blacklist = KnownFoldersBlacklist::capture_current();
-    if let Some(hit) = blacklist.check_path(&norm) {
-        return Err(QuarantineError::Safety(
-            crate::safety::SafetyError::RejectedByPolicy(format!(
-                "禁止对受保护系统或用户核心目录登记重启删除（{}）：{}",
-                hit.label,
-                norm.as_str()
-            )),
-        ));
+    let whitelist = CoreWhitelist::new_builtin();
+    let norm = verify_path_against_guards(path, &blacklist, &whitelist)?;
+
+    // 禁止对非空目录直接登记 `MoveFileExW(dir, NULL, MOVEFILE_DELAY_UNTIL_REBOOT)`：
+    // Windows 启动阶段只能删除空目录或单文件，且直接登记目录极易引发高风险误删。
+    let long = to_win32_long_path(norm.as_path());
+    if let Ok(meta) = fs::symlink_metadata(&long)
+        && meta.is_dir()
+        && !meta.file_type().is_symlink()
+        && fs::read_dir(&long)
+            .map(|mut rd| rd.next().is_some())
+            .unwrap_or(true)
+    {
+        return Err(QuarantineError::InvalidArgument(format!(
+            "禁止对非空目录直接登记重启后删除（请逐个针对锁定文件操作或改用隔离区清理）：{}",
+            norm.as_str()
+        )));
     }
 
     if dry_run {
@@ -1052,9 +1063,16 @@ pub(crate) fn copy_verify_and_delete_source(
 
     copy_dir_tree_preserving_metadata(src, dst)?;
 
-    if let Err(err) = delete_dir_tree_with_backup_rollback(src, dst) {
-        let _ = delete_path_recursive(dst);
-        return Err(err);
+    if let Err((err, rollback_complete)) = delete_dir_tree_with_backup_rollback(src, dst) {
+        if rollback_complete {
+            let _ = delete_path_recursive_unchecked(dst);
+            return Err(err);
+        }
+        // 回滚未能完整恢复所有已删源文件：严禁删除隔离区备份 `dst`，确保用户数据不丢失！
+        return Err(QuarantineError::Io(std::io::Error::other(format!(
+            "{err}；且部分已删源文件回滚失败，为防止数据丢失已完整保留备份目录：{}",
+            dst.display()
+        ))));
     }
     Ok(())
 }
@@ -1071,6 +1089,10 @@ pub(crate) fn restore_fs_item(
             "非文件系统条目不能调用文件还原".to_owned(),
         ));
     };
+    let blacklist = KnownFoldersBlacklist::capture_current();
+    let whitelist = CoreWhitelist::new_builtin();
+    let _ = verify_path_against_guards(orig_path, &blacklist, &whitelist)?;
+
     let Some(q_path) = &item.quarantine_path else {
         return Err(QuarantineError::InvalidArgument(format!(
             "条目 {} 没有可用的隔离区备份路径",
@@ -1087,6 +1109,9 @@ pub(crate) fn restore_fs_item(
 
     let orig_long = to_win32_long_path(orig_path);
     let orig_exists = Path::new(&orig_long).exists() || fs::symlink_metadata(&orig_long).is_ok();
+    let mut staged_backup: Option<PathBuf> = None;
+    let mut needs_worker_overwrite = false;
+
     if orig_exists {
         match conflict_policy {
             ConflictPolicy::Ask => {
@@ -1101,30 +1126,70 @@ pub(crate) fn restore_fs_item(
                 });
             }
             ConflictPolicy::Overwrite => {
-                // 先移除冲突目标后再恢复
-                delete_path_recursive(orig_path)?;
+                // 原子安全覆盖：先将现有冲突目标移至同目录临时备份位，待隔离区真正还原成功后再清理，
+                // 若中途失败则将原冲突目标挪回原位，杜绝“先删后失败导致双向丢失”。
+                if let Some(parent) = orig_path.parent() {
+                    let bak_path = parent.join(format!(".fu_restore_bak_{}", random_hex(8)));
+                    match move_same_volume(orig_path, &bak_path) {
+                        Ok(()) => staged_backup = Some(bak_path),
+                        Err(QuarantineError::AccessDenied { .. })
+                            if !is_current_process_elevated() && client.is_some() =>
+                        {
+                            needs_worker_overwrite = true;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    return Err(QuarantineError::InvalidArgument(format!(
+                        "目标路径缺少父目录，拒绝覆盖还原：{}",
+                        orig_path.display()
+                    )));
+                }
             }
         }
     }
 
-    if let Some(parent) = orig_path.parent() {
-        fs::create_dir_all(to_win32_long_path(parent))?;
-    }
-
     let q_meta = capture_fs_metadata(q_path)?;
     let is_dir = (q_meta.attributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-    let same_vol = !simulate_cross_volume && is_same_volume(q_path, orig_path);
 
-    let local_res = if same_vol {
-        move_same_volume(q_path, orig_path).map(|()| false)
+    let local_res = if needs_worker_overwrite {
+        Err(QuarantineError::AccessDenied {
+            path: orig_path.to_path_buf(),
+            message: "覆盖还原目标需要管理员权限".to_owned(),
+        })
     } else {
-        copy_item_preserving_metadata(q_path, orig_path, &q_meta, is_dir)?;
-        delete_path_recursive(q_path)?;
-        Ok(true)
+        let parent_res = if let Some(parent) = orig_path.parent() {
+            fs::create_dir_all(to_win32_long_path(parent)).map_err(|e| classify_io_err(&e, parent))
+        } else {
+            Ok(())
+        };
+        match parent_res {
+            Err(err) => Err(err),
+            Ok(()) => {
+                let same_vol = !simulate_cross_volume && is_same_volume(q_path, orig_path);
+                if same_vol {
+                    move_same_volume(q_path, orig_path).map(|()| false)
+                } else {
+                    match copy_item_preserving_metadata(q_path, orig_path, &q_meta, is_dir) {
+                        Ok(()) => {
+                            let _ = delete_path_recursive_unchecked(q_path);
+                            Ok(true)
+                        }
+                        Err(err) => {
+                            let _ = delete_path_recursive_unchecked(orig_path);
+                            Err(err)
+                        }
+                    }
+                }
+            }
+        }
     };
 
     match local_res {
         Ok(used_cross) => {
+            if let Some(bak) = staged_backup {
+                let _ = delete_path_recursive_unchecked(&bak);
+            }
             if let Some(orig_meta) = &item.original_metadata {
                 let _ = apply_fs_metadata(orig_path, orig_meta, is_dir);
             }
@@ -1133,6 +1198,9 @@ pub(crate) fn restore_fs_item(
             })
         }
         Err(QuarantineError::AccessDenied { .. }) if !is_current_process_elevated() => {
+            if let Some(bak) = staged_backup.take() {
+                let _ = move_same_volume(&bak, orig_path);
+            }
             if let Some(c) = client {
                 let resp = c
                     .call(Request::QuarantineMoveOrDelete {
@@ -1176,7 +1244,12 @@ pub(crate) fn restore_fs_item(
                 )))
             }
         }
-        Err(err) => Err(err),
+        Err(err) => {
+            if let Some(bak) = staged_backup {
+                let _ = move_same_volume(&bak, orig_path);
+            }
+            Err(err)
+        }
     }
 }
 
@@ -1307,43 +1380,51 @@ fn copy_dir_children_recursive(
     Ok(())
 }
 
-/// 递归删除源目录；若遇到某个子文件被占用导致失败，自动将本函数已删文件从 `backup_copy` 恢复到原位，
-/// 确保失败条目的原始目录保持完整无损。
+/// 递归删除源目录；若遇到某个子文件被占用导致失败，自动将本函数已删文件从 `backup_copy` 恢复到原位。
+///
+/// 返回 `Err((err, rollback_complete))`：仅当 `rollback_complete == true` 时才允许调用方删除备份目录 `backup_dir`。
 fn delete_dir_tree_with_backup_rollback(
     src_dir: &Path,
     backup_dir: &Path,
-) -> Result<(), QuarantineError> {
+) -> Result<(), (QuarantineError, bool)> {
     let mut deleted_files: Vec<(PathBuf, PathBuf, FileMetadataSnapshot)> = Vec::new();
     let mut deleted_dirs: Vec<(PathBuf, FileMetadataSnapshot)> = Vec::new();
+
+    let rollback_all = |dirs: &[(PathBuf, FileMetadataSnapshot)],
+                        files: Vec<(PathBuf, PathBuf, FileMetadataSnapshot)>|
+     -> bool {
+        let mut ok = true;
+        for (d, snap) in dirs.iter().rev() {
+            if fs::create_dir_all(to_win32_long_path(d)).is_err() {
+                ok = false;
+            }
+            let _ = apply_fs_metadata(d, snap, true);
+        }
+        for (orig_f, bak_f, snap) in files {
+            if let Some(parent) = orig_f.parent()
+                && fs::create_dir_all(to_win32_long_path(parent)).is_err()
+            {
+                ok = false;
+                continue;
+            }
+            if !bak_f.exists() || copy_single_file_verified(&bak_f, &orig_f, &snap).is_err() {
+                ok = false;
+            }
+        }
+        ok
+    };
 
     if let Err(err) =
         delete_dir_children_tracked(src_dir, backup_dir, &mut deleted_files, &mut deleted_dirs)
     {
-        // 尽力把已删空的子目录与文件按原属性恢复回去，保证原目录完整
-        for (d, snap) in &deleted_dirs {
-            let _ = fs::create_dir_all(to_win32_long_path(d));
-            let _ = apply_fs_metadata(d, snap, true);
-        }
-        for (orig_f, bak_f, snap) in deleted_files {
-            if bak_f.exists() {
-                let _ = copy_single_file_verified(&bak_f, &orig_f, &snap);
-            }
-        }
-        return Err(err);
+        let rollback_ok = rollback_all(&deleted_dirs, deleted_files);
+        return Err((err, rollback_ok));
     }
 
     // 删除最外层根目录
     if let Err(err) = remove_empty_dir_win32(src_dir) {
-        for (d, snap) in &deleted_dirs {
-            let _ = fs::create_dir_all(to_win32_long_path(d));
-            let _ = apply_fs_metadata(d, snap, true);
-        }
-        for (orig_f, bak_f, snap) in deleted_files {
-            if bak_f.exists() {
-                let _ = copy_single_file_verified(&bak_f, &orig_f, &snap);
-            }
-        }
-        return Err(err);
+        let rollback_ok = rollback_all(&deleted_dirs, deleted_files);
+        return Err((err, rollback_ok));
     }
 
     Ok(())
@@ -1387,8 +1468,15 @@ fn delete_dir_children_tracked(
     Ok(())
 }
 
-/// 递归删除文件或目录树（自动清除只读位，遇到重解析点不跟随内部目标）。
+/// 递归删除文件或目录树（入口强制过黑/白名单守卫，自动清除只读位，遇到重解析点不跟随内部目标）。
 pub fn delete_path_recursive(path: &Path) -> Result<(), QuarantineError> {
+    let blacklist = KnownFoldersBlacklist::capture_current();
+    let whitelist = CoreWhitelist::new_builtin();
+    let _ = verify_path_against_guards(path, &blacklist, &whitelist)?;
+    delete_path_recursive_unchecked(path)
+}
+
+fn delete_path_recursive_unchecked(path: &Path) -> Result<(), QuarantineError> {
     let long = to_win32_long_path(path);
     if fs::symlink_metadata(&long).is_err() {
         return Ok(());
@@ -1411,7 +1499,7 @@ pub fn delete_path_recursive(path: &Path) -> Result<(), QuarantineError> {
     let rd = fs::read_dir(&long).map_err(|e| classify_io_err(&e, path))?;
     for entry_res in rd {
         let entry = entry_res.map_err(|e| classify_io_err(&e, path))?;
-        delete_path_recursive(&path.join(entry.file_name()))?;
+        delete_path_recursive_unchecked(&path.join(entry.file_name()))?;
     }
     remove_empty_dir_win32(path)
 }
@@ -1502,48 +1590,102 @@ fn remove_empty_dir_win32(path: &Path) -> Result<(), QuarantineError> {
     }
 }
 
+/// 通过 COM `IFileOperation` + `FOFX_RECYCLEONDELETE` 将文件或目录安全移入系统回收站。
+///
+/// 相比旧版 `SHFileOperationW(FOF_ALLOWUNDO | FOF_NOCONFIRMATION)`，加入 `FOFX_RECYCLEONDELETE` 后，
+/// 当回收站被禁用、目标体积超出配额或所在卷不支持回收站时，系统会返回明确错误而非静默永久删除。
 fn move_to_recycle_bin(path: &Path) -> Result<(), QuarantineError> {
     let clean = strip_win32_long_prefix(path);
-    let clean_str = clean.to_string_lossy();
-    let mut double_null: Vec<u16> = clean_str.encode_utf16().collect();
-    double_null.push(0);
-    double_null.push(0);
+    // SAFETY: 尝试在当前线程以 STA 模式初始化 COM；若当前线程已初始化为 MTA (`RPC_E_CHANGED_MODE`)，
+    // 则在专用短生命周期 STA 线程中调用 `IFileOperation`。
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if hr == RPC_E_CHANGED_MODE {
+        let path_owned = clean.clone();
+        let orig_owned = path.to_path_buf();
+        return std::thread::spawn(move || {
+            // SAFETY: 新建线程尚未初始化 COM，可安全以 STA 模式初始化并在退出时配对释放。
+            let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            if init.is_err() {
+                return Err(QuarantineError::from_win32_error(
+                    "CoInitializeEx(STA)",
+                    windows::core::Error::from_hresult(init),
+                ));
+            }
+            let res = move_to_recycle_bin_sta(&path_owned, &orig_owned);
+            // SAFETY: 与本线程上的 `CoInitializeEx` 严格配对。
+            unsafe { CoUninitialize() };
+            res
+        })
+        .join()
+        .map_err(|_| QuarantineError::Win32 {
+            context: "IFileOperation(STA thread)",
+            code: 0,
+            message: "回收站 COM STA 工作线程异常中止".to_owned(),
+        })?;
+    }
+    if hr.is_err() {
+        return Err(QuarantineError::from_win32_error(
+            "CoInitializeEx(STA)",
+            windows::core::Error::from_hresult(hr),
+        ));
+    }
+    let res = move_to_recycle_bin_sta(&clean, path);
+    // SAFETY: 与本函数上方成功的 `CoInitializeEx` 严格配对。
+    unsafe { CoUninitialize() };
+    res
+}
 
-    let flags = (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0) as u16;
-    let mut op = SHFILEOPSTRUCTW {
-        wFunc: FO_DELETE,
-        pFrom: PCWSTR(double_null.as_ptr()),
-        fFlags: flags,
-        ..Default::default()
-    };
-
-    // SAFETY: `double_null` 以双 `\0` 结尾且在 `SHFileOperationW` 执行期间在栈上保持存活。
-    let ret = unsafe { SHFileOperationW(&mut op) };
-    if ret != 0 || op.fAnyOperationsAborted.as_bool() {
-        let code = ret as u32;
-        if is_sharing_violation_code(code) {
-            return Err(QuarantineError::SharingViolation {
-                path: path.to_path_buf(),
-                message: format!("移入回收站时文件被占用（错误码 {ret}）"),
+fn move_to_recycle_bin_sta(clean_path: &Path, orig_path: &Path) -> Result<(), QuarantineError> {
+    let path_h = HSTRING::from(clean_path.as_os_str());
+    // SAFETY: 当前线程已初始化为 COM STA；`FileOperation`、`SHCreateItemFromParsingName` 与 `IFileOperation` 均为标准 Windows Shell COM 接口。
+    unsafe {
+        let op: IFileOperation =
+            CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(|e| {
+                classify_win32_path_err("CoCreateInstance(IFileOperation)", orig_path, e)
+            })?;
+        let flags = FILEOPERATION_FLAGS(
+            FOF_ALLOWUNDO.0
+                | FOF_NOCONFIRMATION.0
+                | FOF_NOERRORUI.0
+                | FOF_SILENT.0
+                | FOFX_RECYCLEONDELETE.0,
+        );
+        op.SetOperationFlags(flags).map_err(|e| {
+            classify_win32_path_err("IFileOperation::SetOperationFlags", orig_path, e)
+        })?;
+        let item: IShellItem = SHCreateItemFromParsingName(&path_h, None)
+            .map_err(|e| classify_win32_path_err("SHCreateItemFromParsingName", orig_path, e))?;
+        op.DeleteItem(&item, None)
+            .map_err(|e| classify_win32_path_err("IFileOperation::DeleteItem", orig_path, e))?;
+        op.PerformOperations().map_err(|e| {
+            classify_win32_path_err("IFileOperation::PerformOperations", orig_path, e)
+        })?;
+        if op
+            .GetAnyOperationsAborted()
+            .is_ok_and(|aborted| aborted.as_bool())
+        {
+            return Err(QuarantineError::Win32 {
+                context: "IFileOperation(FOFX_RECYCLEONDELETE)",
+                code: 0,
+                message: format!(
+                    "移入系统回收站已中止（可能超出回收站配额或回收站已禁用，未执行永久删除）：{}",
+                    orig_path.display()
+                ),
             });
         }
-        if is_access_denied_code(code) {
-            return Err(QuarantineError::AccessDenied {
-                path: path.to_path_buf(),
-                message: format!("移入回收站权限被拒绝（错误码 {ret}）"),
-            });
-        }
-        return Err(QuarantineError::Win32 {
-            context: "SHFileOperationW(FOF_ALLOWUNDO)",
-            code,
-            message: format!("移入系统回收站失败，返回码 {ret}"),
-        });
     }
     Ok(())
 }
 
-/// 文件粉碎：对文件执行随机字节 + 零字节覆写并落盘，随后重命名再删除；目录则递归粉碎内部文件后删除目录。
-pub fn shred_path_recursive(path: &Path) -> Result<(), QuarantineError> {
+/// 文件粉碎（仅内部使用）：入口强制过黑/白名单守卫，对文件执行随机字节 + 零字节覆写并落盘，随后重命名再删除。
+pub(crate) fn shred_path_recursive(path: &Path) -> Result<(), QuarantineError> {
+    let blacklist = KnownFoldersBlacklist::capture_current();
+    let whitelist = CoreWhitelist::new_builtin();
+    let _ = verify_path_against_guards(path, &blacklist, &whitelist)?;
+    shred_path_recursive_unchecked(path)
+}
+
+fn shred_path_recursive_unchecked(path: &Path) -> Result<(), QuarantineError> {
     let long = to_win32_long_path(path);
     if fs::symlink_metadata(&long).is_err() {
         return Ok(());
@@ -1563,7 +1705,7 @@ pub fn shred_path_recursive(path: &Path) -> Result<(), QuarantineError> {
         let rd = fs::read_dir(&long).map_err(|e| classify_io_err(&e, path))?;
         for entry_res in rd {
             let entry = entry_res.map_err(|e| classify_io_err(&e, path))?;
-            shred_path_recursive(&path.join(entry.file_name()))?;
+            shred_path_recursive_unchecked(&path.join(entry.file_name()))?;
         }
         return remove_empty_dir_win32(path);
     }

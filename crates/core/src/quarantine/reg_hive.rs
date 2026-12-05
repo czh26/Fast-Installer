@@ -42,8 +42,9 @@ use crate::ipc::protocol::{
     IpcRegKeyEntry, IpcRegValue, RegistryHive, RegistryView, Request, Response, UserContext,
 };
 use crate::ipc::{
-    OwnedHandle, enable_single_privilege, validate_and_normalize_reg_path,
+    OwnedHandle, ScopedThreadPrivilege, validate_and_normalize_reg_path,
     validate_and_normalize_reg_value_parent, validate_and_normalize_service_name,
+    validate_quarantine_managed_path,
 };
 
 use super::tx::ConflictPolicy;
@@ -447,7 +448,20 @@ pub fn restore_registry_key(
     let target_display = format_display_key(artifact.hive, artifact.view, &norm_path);
 
     // 还原前冲突检查：若目标键当前已被重新创建
-    let already_exists = check_reg_key_exists(user_ctx, artifact.hive, artifact.view, &norm_path)?;
+    // 对 HKLM 键在非提权下若探测遇 AccessDenied 且提供了 Worker，跳过本地预判交由提权路径处理。
+    let already_exists =
+        match check_reg_key_exists(user_ctx, artifact.hive, artifact.view, &norm_path) {
+            Ok(v) => v,
+            Err(QuarantineError::Win32 { code, .. })
+                if artifact.hive == RegistryHive::Hklm
+                    && !is_current_process_elevated()
+                    && client.is_some()
+                    && is_access_denied_code(code) =>
+            {
+                false
+            }
+            Err(err) => return Err(err),
+        };
     if already_exists {
         match conflict_policy {
             ConflictPolicy::Skip => {
@@ -465,8 +479,11 @@ pub fn restore_registry_key(
         }
     }
 
-    // 1) 若存在二进制 .hiv 文件且拥有特权（或可走提权 Worker），尝试 RegRestoreKeyW(..., REG_FORCE_RESTORE)
-    if let Some(hive_path) = &artifact.hive_file
+    // 1) 仅当目标键尚不存在时，才使用二进制 `.hiv` 还原（`RegRestoreKeyW`）；
+    //    若目标键已重新存在（`already_exists == true`），绝不调用 `REG_FORCE_RESTORE` 整树覆盖，
+    //    而是走下方的非破坏性结构化合并写回，保留清理后新写入的兄弟值与子键。
+    if !already_exists
+        && let Some(hive_path) = &artifact.hive_file
         && hive_path.is_file()
         && let Ok(method) = try_restore_binary_hive(
             user_ctx,
@@ -474,14 +491,15 @@ pub fn restore_registry_key(
             artifact.view,
             &norm_path,
             hive_path,
-            already_exists,
+            false,
             client,
         )
     {
         return Ok(RegRestoreOutcome::Restored { method });
     }
 
-    // 2) 回退/标准路径：读取无损结构化快照，逐键逐值精确写回（100% 保留原始 REG_* 类型与字节）
+    // 2) 回退/覆盖合并路径：读取无损结构化快照，逐键逐值非破坏性合并写回（100% 保留原始 REG_* 类型与字节，
+    //    且绝不清空目标键下在卸载后由系统或其他软件新建的无关兄弟值/子键）。
     let snapshot_bytes = fs::read(to_win32_long_path(&artifact.snapshot_file))?;
     let tree: RegTreeSnapshot = serde_json::from_slice(&snapshot_bytes)?;
 
@@ -498,13 +516,13 @@ pub fn restore_registry_key(
                 view: tree.view,
                 key_path: norm_path,
                 entries,
-                clear_existing_tree: already_exists,
+                clear_existing_tree: false,
                 dry_run: false,
             })
             .map_err(map_ipc_err)?;
         return match resp {
             Response::PrivilegedRegWriteResult { message, .. } => Ok(RegRestoreOutcome::Restored {
-                method: format!("Worker 结构化写回（{message}）"),
+                method: format!("Worker 结构化合并写回（{message}）"),
             }),
             other => Err(QuarantineError::RegistryRestore(format!(
                 "Worker 返回非预期响应：{other:?}"
@@ -512,14 +530,14 @@ pub fn restore_registry_key(
         };
     }
 
-    if already_exists {
-        let _ = delete_registry_key_direct(user_ctx, tree.hive, tree.view, &norm_path, client)?;
-    }
-
     write_tree_snapshot_local(user_ctx, tree.hive, tree.view, &norm_path, &tree.root)?;
 
     Ok(RegRestoreOutcome::Restored {
-        method: "结构化快照逐键逐值写回".to_owned(),
+        method: if already_exists {
+            "结构化快照非破坏性合并写回".to_owned()
+        } else {
+            "结构化快照逐键逐值写回".to_owned()
+        },
     })
 }
 
@@ -890,7 +908,7 @@ fn try_save_binary_hive(
     }
 }
 
-/// 本地尝试启用 `SeBackupPrivilege` 并调用 `RegSaveKeyExW(..., REG_LATEST_FORMAT)`。
+/// 本地尝试在当前线程瞬时启用 `SeBackupPrivilege` 并调用 `RegSaveKeyExW(..., REG_LATEST_FORMAT)`。
 pub(crate) fn save_binary_hive_local(
     user_ctx: &UserContext,
     hive: RegistryHive,
@@ -898,11 +916,10 @@ pub(crate) fn save_binary_hive_local(
     norm_path: &str,
     hive_file: &Path,
 ) -> Result<(), String> {
-    if let Err(err) = enable_single_privilege("SeBackupPrivilege", SE_BACKUP_NAME) {
-        return Err(format!(
-            "当前进程未持有 SeBackupPrivilege（{err}），已使用 .reg 文本与结构化快照备份"
-        ));
-    }
+    let _priv_guard =
+        ScopedThreadPrivilege::enable("SeBackupPrivilege", SE_BACKUP_NAME).map_err(|err| {
+            format!("当前进程未持有 SeBackupPrivilege（{err}），已使用 .reg 文本与结构化快照备份")
+        })?;
 
     if hive_file.exists() {
         let _ = fs::remove_file(to_win32_long_path(hive_file));
@@ -971,7 +988,7 @@ fn try_restore_binary_hive(
     Ok("RegRestoreKeyW 二进制 Hive 还原".to_owned())
 }
 
-/// 本地尝试启用 `SeRestorePrivilege` 并调用 `RegRestoreKeyW(..., REG_FORCE_RESTORE)`。
+/// 本地尝试在当前线程瞬时启用 `SeRestorePrivilege` 并调用 `RegRestoreKeyW`。
 pub(crate) fn restore_binary_hive_local(
     user_ctx: &UserContext,
     hive: RegistryHive,
@@ -980,7 +997,7 @@ pub(crate) fn restore_binary_hive_local(
     hive_file: &Path,
     force_overwrite: bool,
 ) -> Result<(), String> {
-    enable_single_privilege("SeRestorePrivilege", SE_RESTORE_NAME)
+    let _priv_guard = ScopedThreadPrivilege::enable("SeRestorePrivilege", SE_RESTORE_NAME)
         .map_err(|e| format!("未持有 SeRestorePrivilege：{e}"))?;
 
     let key = open_reg_key_with_ctx(user_ctx, hive, view, norm_path, true, true).map_err(|e| {
@@ -1198,6 +1215,18 @@ pub(crate) fn check_reg_value_exists(
     }
 }
 
+/// 读取指定注册表值的字符串数据（仅用于只读判定，不存在或非字符串类型时返回 `None`）。
+pub(crate) fn read_reg_value_string_lossy(
+    user_ctx: &UserContext,
+    hive: RegistryHive,
+    view: RegistryView,
+    sub_path: &str,
+    value_name: &str,
+) -> Option<String> {
+    let key = open_reg_key_with_ctx(user_ctx, hive, view, sub_path, false, false).ok()?;
+    key.get_string(value_name).ok()
+}
+
 pub(crate) fn open_reg_key_with_ctx(
     user_ctx: &UserContext,
     hive: RegistryHive,
@@ -1375,6 +1404,9 @@ pub fn worker_exec_backup_service_registry(
     dry_run: bool,
 ) -> Result<Response, crate::ipc::IpcError> {
     let (_clean, norm_path) = validate_and_normalize_service_name(service_name)?;
+    let snap_norm = validate_quarantine_managed_path(user_ctx, tree_snapshot_path)?;
+    let reg_norm = validate_quarantine_managed_path(user_ctx, reg_text_path)?;
+    let hive_norm = validate_quarantine_managed_path(user_ctx, output_hive_path)?;
     if dry_run {
         let exists = crate::ipc::check_registry_key_exists(
             user_ctx,
@@ -1390,9 +1422,9 @@ pub fn worker_exec_backup_service_registry(
         });
     }
 
-    let snap_path = Path::new(tree_snapshot_path);
-    let reg_path = Path::new(reg_text_path);
-    let hive_path = Path::new(output_hive_path);
+    let snap_path = snap_norm.as_path();
+    let reg_path = reg_norm.as_path();
+    let hive_path = hive_norm.as_path();
     if let Some(p) = snap_path.parent() {
         fs::create_dir_all(to_win32_long_path(p))?;
     }
@@ -1472,7 +1504,13 @@ pub fn worker_exec_restore_service_registry(
     overwrite: bool,
     dry_run: bool,
 ) -> Result<Response, crate::ipc::IpcError> {
-    let (clean_name, norm_path) = validate_and_normalize_service_name(service_name)?;
+    let (clean_name, norm_path) =
+        crate::ipc::validate_service_mutation_allowed(service_name, true)?;
+    let validated_hive = match hive_path {
+        Some(hp) => Some(validate_quarantine_managed_path(user_ctx, hp)?),
+        None => None,
+    };
+    validate_restored_service_entries_safe(entries)?;
     let exists = crate::ipc::check_registry_key_exists(
         user_ctx,
         RegistryHive::Hklm,
@@ -1498,14 +1536,14 @@ pub fn worker_exec_restore_service_registry(
         });
     }
 
-    if let Some(hp) = hive_path
-        && Path::new(hp).is_file()
+    if let Some(hp) = validated_hive.as_ref()
+        && hp.as_path().is_file()
         && restore_binary_hive_local(
             user_ctx,
             RegistryHive::Hklm,
             RegistryView::Native64,
             &norm_path,
-            Path::new(hp),
+            hp.as_path(),
             overwrite,
         )
         .is_ok()
@@ -1549,6 +1587,38 @@ pub fn worker_exec_restore_service_registry(
             message: err.to_string(),
         }),
     }
+}
+
+fn validate_restored_service_entries_safe(
+    entries: &[IpcRegKeyEntry],
+) -> Result<(), crate::ipc::IpcError> {
+    let sys_root = crate::leftovers::services::default_system_root();
+    let blacklist = crate::safety::KnownFoldersBlacklist::capture_current();
+    let whitelist = crate::safety::CoreWhitelist::new_builtin();
+    for entry in entries {
+        if !entry.subkey_rel.trim().is_empty() {
+            continue;
+        }
+        for val in &entry.values {
+            if val.name.eq_ignore_ascii_case("ImagePath") {
+                let raw_img = crate::leftovers::env_path::decode_utf16_reg_bytes(&val.raw_bytes);
+                if let Some(parsed) =
+                    crate::leftovers::services::parse_service_image_path(&raw_img, &sys_root)
+                    && !parsed.is_svchost
+                    && let Err(err) = crate::safety::verify_path_against_guards(
+                        &parsed.executable_path,
+                        &blacklist,
+                        &whitelist,
+                    )
+                {
+                    return Err(crate::ipc::IpcError::ProtectedTarget(format!(
+                        "拒绝还原指向受保护系统目录的服务 ImagePath（{err}）"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 专用于系统服务场景：备份 `HKLM\SYSTEM\CurrentControlSet\Services\<service_name>` 完整键树
@@ -1768,13 +1838,14 @@ pub(crate) fn restore_service_registry_key(
 
 pub(crate) fn restore_service_registry_local(
     user_ctx: &UserContext,
-    clean_service_name: &str,
+    _clean_service_name: &str,
     norm_path: &str,
     hive_path: Option<&Path>,
     entries: &[IpcRegKeyEntry],
     overwrite_existing: bool,
 ) -> Result<RegRestoreOutcome, QuarantineError> {
-    if let Some(hp) = hive_path
+    if !overwrite_existing
+        && let Some(hp) = hive_path
         && hp.is_file()
         && restore_binary_hive_local(
             user_ctx,
@@ -1782,26 +1853,13 @@ pub(crate) fn restore_service_registry_local(
             RegistryView::Native64,
             norm_path,
             hp,
-            overwrite_existing,
+            false,
         )
         .is_ok()
     {
         return Ok(RegRestoreOutcome::Restored {
             method: "RegRestoreKeyW 服务二进制 Hive 还原（需要重启系统后生效）".to_owned(),
         });
-    }
-
-    if overwrite_existing
-        && let Ok(parent) = open_reg_key_with_ctx(
-            user_ctx,
-            RegistryHive::Hklm,
-            RegistryView::Native64,
-            r"SYSTEM\CurrentControlSet\Services",
-            true,
-            false,
-        )
-    {
-        let _ = parent.remove_tree(clean_service_name);
     }
 
     write_ipc_entries_local(
@@ -1813,7 +1871,7 @@ pub(crate) fn restore_service_registry_local(
     )?;
 
     Ok(RegRestoreOutcome::Restored {
-        method: "服务注册表键树结构化写回（需要重启系统后生效）".to_owned(),
+        method: "服务注册表键树非破坏性合并写回（需要重启系统后生效）".to_owned(),
     })
 }
 

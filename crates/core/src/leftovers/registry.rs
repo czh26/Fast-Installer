@@ -30,6 +30,7 @@ use crate::model::{
     AppFlags, Evidence, InstalledApp, LeftoverItem, LeftoverKind, LeftoverLocation, Scope,
 };
 use crate::safety::CoreWhitelist;
+use crate::safety::whitelist::{is_protected_builtin_progid, is_protected_system_extension};
 use crate::uninstall::{expand_env, split_command};
 
 use super::{
@@ -192,9 +193,6 @@ fn push_byte_swapped_pairs(hex: &str, out: &mut String) {
 
 /// 从 [`InstalledApp`] 中提取并规范化关联的 MSI 产品 `{GUID}`（若确认为 MSI 条目）。
 pub fn extract_msi_product_guid(app: &InstalledApp) -> Option<String> {
-    if standard_guid_to_packed(&app.key_name).is_some() {
-        return Some(app.key_name.trim().to_ascii_uppercase());
-    }
     let looks_msi = app.is_msi
         || app.flags.contains(AppFlags::WINDOWS_INSTALLER)
         || app
@@ -204,9 +202,13 @@ pub fn extract_msi_product_guid(app: &InstalledApp) -> Option<String> {
         || app
             .quiet_uninstall_string
             .to_ascii_lowercase()
-            .contains("msiexec");
+            .contains("msiexec")
+        || app.modify_path.to_ascii_lowercase().contains("msiexec");
     if !looks_msi {
         return None;
+    }
+    if standard_guid_to_packed(&app.key_name).is_some() {
+        return Some(app.key_name.trim().to_ascii_uppercase());
     }
 
     for cmd in [
@@ -269,7 +271,8 @@ fn default_registry_roots() -> Vec<RegistryRootOverride> {
             physical_hive: RegistryHive::Hklm,
             software_base: "SOFTWARE".to_owned(),
             uninstall_base,
-            app_paths_base,
+            // HKLM\...\App Paths 为 64/32 共享非重定向键，仅在 Native64 扫描一次避免重复产出。
+            app_paths_base: String::new(),
             run_bases,
         },
     ]
@@ -332,7 +335,8 @@ fn default_extended_registry_roots() -> Vec<ExtendedRegistryOverride> {
             physical_hive: RegistryHive::Hklm,
             classes_bases: Vec::new(),
             file_exts_base: None,
-            registered_apps_base: Some(r"SOFTWARE\RegisteredApplications".to_owned()),
+            // HKLM\SOFTWARE\RegisteredApplications 为 64/32 共享键，无需在 Wow6432 重复扫描。
+            registered_apps_base: None,
             shared_dlls_base: Some(
                 r"SOFTWARE\Microsoft\Windows\CurrentVersion\SharedDLLs".to_owned(),
             ),
@@ -1112,48 +1116,107 @@ fn scan_file_associations(
             for sub in sub_iter.take(MAX_CLASSES_ENUM_KEYS) {
                 if sub.starts_with('.') {
                     dot_keys.push(sub);
-                } else if !is_system_classes_non_progid_key(&sub.to_ascii_lowercase()) {
+                } else if !is_system_classes_non_progid_key(&sub.to_ascii_lowercase())
+                    && !is_protected_builtin_progid(&sub)
+                {
                     progid_candidates.push(sub);
                 }
             }
 
+            enum ProgIdHitKind {
+                WholeProgId { prog_id: String, detail: String },
+                EditVerbOnly { prog_id: String, detail: String },
+            }
+
             let h_wrap = ReadOnlyHkey(HKEY(classes_key.as_raw()));
-            let progid_hits: Vec<(String, String)> = progid_candidates
+            let progid_hits: Vec<ProgIdHitKind> = progid_candidates
                 .par_iter()
                 .filter_map(|prog_id| {
-                    for suffix in [
-                        r"shell\open\command",
-                        r"shell\edit\command",
-                        r"DefaultIcon",
-                        r"Application",
-                    ] {
-                        let query_sub = format!(r"{prog_id}\{suffix}");
-                        if let Some(val) = read_subkey_default_str_fast(&h_wrap, &query_sub)
-                            && text_references_dir(&val, install_dir)
-                        {
-                            return Some((prog_id.clone(), val));
+                    let open_cmd = read_subkey_default_str_fast(
+                        &h_wrap,
+                        &format!(r"{prog_id}\shell\open\command"),
+                    );
+                    if let Some(ref val) = open_cmd
+                        && text_references_dir(val, install_dir)
+                    {
+                        return Some(ProgIdHitKind::WholeProgId {
+                            prog_id: prog_id.clone(),
+                            detail: val.clone(),
+                        });
+                    }
+
+                    // 若 shell\open\command 指向其他程序（非目标安装目录），绝不可删除整个 ProgID：
+                    // 仅当 shell\edit\command 指向目标目录时，只清理 shell\edit 子键，且不清除 `.ext` 默认关联。
+                    if let Some(edit_val) = read_subkey_default_str_fast(
+                        &h_wrap,
+                        &format!(r"{prog_id}\shell\edit\command"),
+                    ) && text_references_dir(&edit_val, install_dir)
+                    {
+                        if open_cmd.is_some() {
+                            return Some(ProgIdHitKind::EditVerbOnly {
+                                prog_id: prog_id.clone(),
+                                detail: edit_val,
+                            });
+                        }
+                        return Some(ProgIdHitKind::WholeProgId {
+                            prog_id: prog_id.clone(),
+                            detail: edit_val,
+                        });
+                    }
+
+                    if open_cmd.is_none() {
+                        for suffix in ["DefaultIcon", "Application"] {
+                            let query_sub = format!(r"{prog_id}\{suffix}");
+                            if let Some(val) = read_subkey_default_str_fast(&h_wrap, &query_sub)
+                                && text_references_dir(&val, install_dir)
+                            {
+                                return Some(ProgIdHitKind::WholeProgId {
+                                    prog_id: prog_id.clone(),
+                                    detail: val,
+                                });
+                            }
                         }
                     }
                     None
                 })
                 .collect();
 
-            for (prog_id, detail) in progid_hits {
+            for hit in progid_hits {
                 if items.len() >= MAX_TOTAL_REG_ITEMS {
                     break;
                 }
-                matched_progids_lower.insert(prog_id.to_ascii_lowercase());
-                items.push(make_leftover_item(
-                    LeftoverKind::FileAssoc,
-                    LeftoverLocation::Registry {
-                        hive: ext_root.hive,
-                        view: ext_root.view,
-                        key_path: format!(r"{clean_base}\{prog_id}"),
-                        value_name: None,
-                    },
-                    0,
-                    vec![Evidence::FileAssocTargetsInstallDir { prog_id, detail }],
-                ));
+                match hit {
+                    ProgIdHitKind::WholeProgId { prog_id, detail } => {
+                        matched_progids_lower.insert(prog_id.to_ascii_lowercase());
+                        items.push(make_leftover_item(
+                            LeftoverKind::FileAssoc,
+                            LeftoverLocation::Registry {
+                                hive: ext_root.hive,
+                                view: ext_root.view,
+                                key_path: format!(r"{clean_base}\{prog_id}"),
+                                value_name: None,
+                            },
+                            0,
+                            vec![Evidence::FileAssocTargetsInstallDir { prog_id, detail }],
+                        ));
+                    }
+                    ProgIdHitKind::EditVerbOnly { prog_id, detail } => {
+                        items.push(make_leftover_item(
+                            LeftoverKind::FileAssoc,
+                            LeftoverLocation::Registry {
+                                hive: ext_root.hive,
+                                view: ext_root.view,
+                                key_path: format!(r"{clean_base}\{prog_id}\shell\edit"),
+                                value_name: None,
+                            },
+                            0,
+                            vec![Evidence::FileAssocTargetsInstallDir {
+                                prog_id: format!(r"{prog_id}\shell\edit"),
+                                detail,
+                            }],
+                        ));
+                    }
+                }
             }
 
             // Applications\<exe>
@@ -1216,7 +1279,9 @@ fn scan_file_associations(
                 };
 
                 // `.ext` (Default) 值指向本软件 ProgID -> 仅删除默认键值 `Some("")`
+                // 铁律：受保护的系统关键扩展名（.exe/.bat/.cmd/.reg/.lnk/.msc/.txt 等）绝不清空默认关联！
                 if !matched_progids_lower.is_empty()
+                    && !is_protected_system_extension(&dot_ext)
                     && let Ok(def_prog) = ext_key.get_string("")
                 {
                     let trimmed = def_prog.trim();
@@ -1730,7 +1795,18 @@ fn scan_com_objects(
             };
             let guids: Vec<String> = tl_iter.take(MAX_CLASSES_ENUM_KEYS).collect();
 
-            let hits: Vec<(String, PathBuf)> = guids
+            enum TypeLibHit {
+                WholeGuid {
+                    guid: String,
+                    norm_path: PathBuf,
+                },
+                PartialBranches {
+                    guid: String,
+                    branches: Vec<(String, PathBuf)>,
+                },
+            }
+
+            let hits: Vec<TypeLibHit> = guids
                 .par_iter()
                 .filter_map(|guid| {
                     let guid_sub = format!(r"{tl_base}\{guid}");
@@ -1738,6 +1814,9 @@ fn scan_com_objects(
                         open_read_key_ex(ctx, ext_root.physical_hive, ext_root.view, &guid_sub)
                             .ok()?;
                     let ver_iter = gkey.keys().ok()?;
+                    let mut matched_branches: Vec<(String, PathBuf)> = Vec::new();
+                    let mut has_other_branch = false;
+
                     for ver in ver_iter.take(16) {
                         let ver_sub = format!(r"{guid_sub}\{ver}");
                         let Ok(vkey) =
@@ -1762,38 +1841,85 @@ fn scan_com_objects(
                             for arch in ["win64", "win32"] {
                                 if let Some(raw_tlb) = read_subkey_default_str_fast(&l_wrap, arch)
                                     && let Some(norm) = parse_com_server_path(&raw_tlb, false)
-                                    && is_path_equal_or_under(&norm, install_dir)
                                 {
-                                    return Some((guid.clone(), norm));
+                                    if is_path_equal_or_under(&norm, install_dir) {
+                                        matched_branches
+                                            .push((format!(r"{ver}\{lcid}\{arch}"), norm));
+                                    } else {
+                                        has_other_branch = true;
+                                    }
                                 }
                             }
                         }
                     }
-                    None
+
+                    if matched_branches.is_empty() {
+                        None
+                    } else if has_other_branch {
+                        Some(TypeLibHit::PartialBranches {
+                            guid: guid.clone(),
+                            branches: matched_branches,
+                        })
+                    } else {
+                        let first_path = matched_branches[0].1.clone();
+                        Some(TypeLibHit::WholeGuid {
+                            guid: guid.clone(),
+                            norm_path: first_path,
+                        })
+                    }
                 })
                 .collect();
 
-            for (guid, norm_path) in hits {
+            for hit in hits {
                 if out.len() >= MAX_COM_ITEMS {
                     break;
                 }
-                matched_typelibs_lower.insert(guid.to_ascii_lowercase());
-                let missing = !norm_path.exists();
-                out.push(make_leftover_item(
-                    LeftoverKind::ComObject,
-                    LeftoverLocation::Registry {
-                        hive: ext_root.hive,
-                        view: ext_root.view,
-                        key_path: format!(r"{tl_base}\{guid}"),
-                        value_name: None,
-                    },
-                    0,
-                    vec![Evidence::ComServerInInstallDir {
-                        server_type: "TypeLib".to_owned(),
-                        server_path: norm_path.display().to_string(),
-                        missing_on_disk: missing,
-                    }],
-                ));
+                match hit {
+                    TypeLibHit::WholeGuid { guid, norm_path } => {
+                        matched_typelibs_lower.insert(guid.to_ascii_lowercase());
+                        let missing = !norm_path.exists();
+                        out.push(make_leftover_item(
+                            LeftoverKind::ComObject,
+                            LeftoverLocation::Registry {
+                                hive: ext_root.hive,
+                                view: ext_root.view,
+                                key_path: format!(r"{tl_base}\{guid}"),
+                                value_name: None,
+                            },
+                            0,
+                            vec![Evidence::ComServerInInstallDir {
+                                server_type: "TypeLib".to_owned(),
+                                server_path: norm_path.display().to_string(),
+                                missing_on_disk: missing,
+                            }],
+                        ));
+                    }
+                    TypeLibHit::PartialBranches { guid, branches } => {
+                        // 仅清理指向目标目录的特定版本/架构分支，保留其他软件依赖的同 GUID 分支，
+                        // 且不将此 GUID 加入 `matched_typelibs_lower` 以免级联删除共享 Interface。
+                        for (rel_branch, norm_path) in branches {
+                            if out.len() >= MAX_COM_ITEMS {
+                                break;
+                            }
+                            let missing = !norm_path.exists();
+                            out.push(make_leftover_item(
+                                LeftoverKind::ComObject,
+                                LeftoverLocation::Registry {
+                                    hive: ext_root.hive,
+                                    view: ext_root.view,
+                                    key_path: format!(r"{tl_base}\{guid}\{rel_branch}"),
+                                    value_name: None,
+                                },
+                                0,
+                                vec![Evidence::ComServerInInstallDir {
+                                    server_type: "TypeLib".to_owned(),
+                                    server_path: norm_path.display().to_string(),
+                                    missing_on_disk: missing,
+                                }],
+                            ));
+                        }
+                    }
+                }
             }
         }
     }

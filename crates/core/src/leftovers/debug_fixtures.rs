@@ -227,7 +227,7 @@ pub fn cleanup_debug_test_objects_local(
     if backup_and_delete_task_local(DEBUG_TEST_TASK_PATH, false).is_ok() {
         cleaned.push(format!("ScheduledTask:{DEBUG_TEST_TASK_PATH}"));
     }
-    if backup_and_delete_firewall_rule_local(DEBUG_TEST_FW_RULE_NAME, "", "", false).is_ok() {
+    if backup_and_delete_firewall_rule_local(DEBUG_TEST_FW_RULE_NAME, "", "", None, false).is_ok() {
         cleaned.push(format!("FirewallRule:{DEBUG_TEST_FW_RULE_NAME}"));
     }
 

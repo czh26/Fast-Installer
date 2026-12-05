@@ -21,27 +21,30 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    DUPLICATE_CLOSE_SOURCE, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE,
-    ERROR_INVALID_PARAMETER, ERROR_NOT_SAME_DEVICE, ERROR_SHARING_VIOLATION, HANDLE,
+    DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED,
+    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_SAME_DEVICE, ERROR_SHARING_VIOLATION,
+    HANDLE,
 };
 use windows::Win32::Storage::FileSystem::{
-    MOVE_FILE_FLAGS, MOVEFILE_COPY_ALLOWED, MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING,
-    MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    FILE_TYPE_DISK, GetFileType, GetFinalPathNameByHandleW, MOVE_FILE_FLAGS, MOVEFILE_COPY_ALLOWED,
+    MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    VOLUME_NAME_DOS,
 };
 use windows::Win32::System::RestartManager::{
     RM_UNIQUE_PROCESS, RmForceShutdown, RmRegisterResources, RmRestart, RmShutdown,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessInformation, OpenProcess, PROCESS_DUP_HANDLE,
+    GetCurrentProcess, GetProcessInformation, IsProcessCritical, OpenProcess, PROCESS_DUP_HANDLE,
     PROCESS_PROTECTION_LEVEL_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROTECTION_LEVEL_NONE,
     ProcessProtectionLevelInfo,
 };
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{BOOL, HSTRING, PCWSTR};
 
 use crate::ipc::client::ElevatedClient;
 use crate::ipc::protocol::{Request, Response};
-use crate::ipc::{IpcError, OwnedHandle};
+use crate::ipc::{IpcError, OwnedHandle, validate_service_mutation_allowed};
 use crate::model::InstalledApp;
+use crate::quarantine::reg_hive::is_current_process_elevated;
 use crate::quarantine::tx::{capture_fs_metadata, copy_verify_and_delete_source};
 use crate::quarantine::{
     CleanupOptions, CleanupPlan, DeleteMode, QuarantineError, RebootDeleteOutcome, TxReport,
@@ -49,13 +52,16 @@ use crate::quarantine::{
 };
 use crate::safety::{
     CoreWhitelist, KnownFoldersBlacklist, approve_user_selected_unlock_target, normalize_path,
+    ordinal_eq, ordinal_starts_with_components, resolve_final_target_path,
+    verify_path_against_guards,
 };
 
 use super::rm::{
     Locker, LockerAppType, RmSession, UnlockError, is_critical_system_process,
-    is_target_process_alive, query_handle_creation_time, query_process_exe_path,
-    send_wm_close_to_pid, snapshot_process_exe_names, terminate_target_process, u64_to_filetime,
-    wait_for_processes_exit, windows_root_dir_lower,
+    is_system_explorer_process, is_target_process_alive, query_handle_creation_time,
+    query_process_exe_path, send_wm_close_to_pid, snapshot_process_exe_names,
+    strip_verbatim_prefix, terminate_target_process, u64_to_filetime, wait_for_processes_exit,
+    windows_root_dir_lower,
 };
 
 /// `end_process` 平滑关闭（`RmShutdown` / `WM_CLOSE`）等待超时（3 秒）。
@@ -161,9 +167,12 @@ pub enum PostUnlockAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandleCloseTarget {
     pub pid: u32,
+    pub creation_time: u64,
     pub handle_value: u64,
     pub process_name: Option<String>,
     pub exe_path: Option<String>,
+    /// 预期该句柄指向的文件或目录路径（关闭前先只读复核，防止 Handle Recycling 错杀其他句柄）。
+    pub expected_path: Option<String>,
 }
 
 /// 待结束的单个进程定位信息。
@@ -306,6 +315,13 @@ fn ensure_process_action_allowed_inner(
                 });
             }
 
+            if is_handle_critical_process(&handle) {
+                return Err(UnlockError::CriticalSystemProcessProtected {
+                    pid,
+                    name: effective_name,
+                });
+            }
+
             if is_handle_ppl_protected(&handle) {
                 return Err(UnlockError::ProtectedProcess {
                     pid,
@@ -385,6 +401,13 @@ fn ensure_process_action_allowed_inner(
     }
 }
 
+fn is_handle_critical_process(proc_handle: &OwnedHandle) -> bool {
+    let mut critical = BOOL(0);
+    // SAFETY: `proc_handle` 持有 `PROCESS_QUERY_LIMITED_INFORMATION`，`critical` 指向有效栈变量。
+    let ok = unsafe { IsProcessCritical(proc_handle.raw(), &raw mut critical) }.is_ok();
+    ok && critical.as_bool()
+}
+
 fn is_handle_ppl_protected(proc_handle: &OwnedHandle) -> bool {
     let mut info = PROCESS_PROTECTION_LEVEL_INFORMATION {
         ProtectionLevel: PROTECTION_LEVEL_NONE,
@@ -421,6 +444,89 @@ pub fn close_handle(
     close_handle_with_hint(pid, handle_value, None, None, dry_run, client)
 }
 
+const EXPLORER_DIRECT_ACTION_BLOCKED_REASON: &str = "Windows 资源管理器（explorer.exe）不允许强关句柄或直接结束进程，请使用「重启资源管理器」安全恢复桌面外壳";
+const HANDLE_PRECHECK_TIMEOUT: Duration = Duration::from_millis(150);
+
+fn reject_if_system_explorer(safety: &ProcessSafetyInfo) -> Result<(), UnlockError> {
+    if is_system_explorer_process(safety.pid, &safety.name, safety.exe_path.as_deref()) {
+        return Err(UnlockError::ProtectedProcess {
+            pid: safety.pid,
+            name: safety.name.clone(),
+            reason: EXPLORER_DIRECT_ACTION_BLOCKED_REASON.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_handle_value(handle_value: u64) -> Result<usize, UnlockError> {
+    if handle_value == 0 {
+        return Err(UnlockError::InvalidArgument("句柄值不能为 0".to_owned()));
+    }
+    if handle_value >= 0x8000_0000 {
+        return Err(UnlockError::InvalidArgument(format!(
+            "拒绝关闭非法或内核/伪句柄值：0x{handle_value:X}"
+        )));
+    }
+    usize::try_from(handle_value).map_err(|_| {
+        UnlockError::InvalidArgument(format!("句柄值超出当前平台范围：{handle_value}"))
+    })
+}
+
+fn query_disk_handle_path_with_timeout(probe: OwnedHandle) -> Option<String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<String>>(1);
+    let spawn_res = std::thread::Builder::new()
+        .name("fu-handle-verify".to_owned())
+        .spawn(move || {
+            let mut buf = vec![0u16; 1024];
+            // SAFETY: `probe` 为当前进程拥有的有效磁盘文件句柄，`buf` 为合法可写 UTF-16 缓冲区。
+            let len = unsafe { GetFinalPathNameByHandleW(probe.raw(), &mut buf, VOLUME_NAME_DOS) };
+            let path = if len > 0 && (len as usize) < buf.len() {
+                let raw = String::from_utf16_lossy(&buf[..len as usize]);
+                let clean = strip_verbatim_prefix(&raw);
+                (!clean.is_empty()).then_some(clean)
+            } else if (len as usize) >= buf.len() && (len as usize) <= 32_768 {
+                let mut big = vec![0u16; len as usize + 1];
+                // SAFETY: 扩容后再次查询完整路径。
+                let len2 =
+                    unsafe { GetFinalPathNameByHandleW(probe.raw(), &mut big, VOLUME_NAME_DOS) };
+                if len2 > 0 && (len2 as usize) < big.len() {
+                    let raw = String::from_utf16_lossy(&big[..len2 as usize]);
+                    let clean = strip_verbatim_prefix(&raw);
+                    (!clean.is_empty()).then_some(clean)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            drop(probe);
+            let _ = tx.send(path);
+        });
+    if spawn_res.is_err() {
+        return None;
+    }
+    rx.recv_timeout(HANDLE_PRECHECK_TIMEOUT).ok().flatten()
+}
+
+fn handle_path_matches_expected(actual_raw: &str, expected_raw: &str) -> bool {
+    let Ok(actual_norm) = normalize_path(Path::new(actual_raw)) else {
+        return false;
+    };
+    let Ok(expected_norm) = normalize_path(Path::new(expected_raw)) else {
+        return false;
+    };
+    if ordinal_eq(actual_norm.as_str(), expected_norm.as_str())
+        || ordinal_starts_with_components(actual_norm.as_path(), expected_norm.as_path())
+    {
+        return true;
+    }
+    if let Some(expected_final) = resolve_final_target_path(&expected_norm) {
+        return ordinal_eq(actual_norm.as_str(), expected_final.as_str())
+            || ordinal_starts_with_components(actual_norm.as_path(), expected_final.as_path());
+    }
+    false
+}
+
 /// 附带已知进程名与路径提示的远程关闭句柄入口（便于先通过已知路径拒绝关键进程）。
 pub fn close_handle_with_hint(
     pid: u32,
@@ -430,52 +536,89 @@ pub fn close_handle_with_hint(
     dry_run: bool,
     client: Option<&ElevatedClient>,
 ) -> Result<CloseHandleOutcome, UnlockError> {
-    if handle_value == 0 {
-        return Err(UnlockError::InvalidArgument("句柄值不能为 0".to_owned()));
-    }
-    let _ = usize::try_from(handle_value).map_err(|_| {
-        UnlockError::InvalidArgument(format!("句柄值超出当前平台范围：{handle_value}"))
-    })?;
+    let target = HandleCloseTarget {
+        pid,
+        creation_time: 0,
+        handle_value,
+        process_name: known_name.map(str::to_owned),
+        exe_path: known_exe_path.map(str::to_owned),
+        expected_path: None,
+    };
+    close_handle_verified(&target, dry_run, client)
+}
+
+/// 携带进程创建时间与目标路径预检的远程关闭句柄入口（防 PID 复用与句柄复用错杀）。
+pub fn close_handle_verified(
+    target: &HandleCloseTarget,
+    dry_run: bool,
+    client: Option<&ElevatedClient>,
+) -> Result<CloseHandleOutcome, UnlockError> {
+    let _ = validate_handle_value(target.handle_value)?;
 
     let safety = match ensure_process_action_allowed_inner(
-        pid,
-        known_name,
-        known_exe_path,
+        target.pid,
+        target.process_name.as_deref(),
+        target.exe_path.as_deref(),
         client.is_some() && !dry_run,
     ) {
         Ok(info) => info,
         Err(UnlockError::ElevationRequired(_)) if !dry_run => {
             if let Some(c) = client {
-                return close_handle_via_worker(c, pid, handle_value);
+                return close_handle_via_worker(
+                    c,
+                    target.pid,
+                    target.creation_time,
+                    target.handle_value,
+                    target.expected_path.as_deref(),
+                );
             }
             return Err(UnlockError::ElevationRequired(format!(
-                "关闭 PID={pid} 的句柄 0x{handle_value:X} 需要管理员权限"
+                "关闭 PID={} 的句柄 0x{:X} 需要管理员权限",
+                target.pid, target.handle_value
             )));
         }
         Err(err) => return Err(err),
     };
+    reject_if_system_explorer(&safety)?;
+
     if dry_run {
         return Ok(CloseHandleOutcome {
             closed: false,
             dry_run: true,
             via_worker: false,
             message: format!(
-                "[演练模式] 将远程关闭 {} (PID={pid}) 的句柄 0x{handle_value:X}",
-                safety.name
+                "[演练模式] 将远程关闭 {} (PID={}) 的句柄 0x{:X}",
+                safety.name, target.pid, target.handle_value
             ),
         });
     }
 
-    match close_handle_local(pid, handle_value) {
+    let expected_ct = if target.creation_time != 0 {
+        target.creation_time
+    } else {
+        safety.creation_time
+    };
+    match close_handle_local_verified(
+        target.pid,
+        expected_ct,
+        target.handle_value,
+        target.expected_path.as_deref(),
+    ) {
         Ok(outcome) => Ok(outcome),
         Err(UnlockError::Win32 { code, .. }) if is_win32_access_denied(code) => {
             let Some(c) = client else {
                 return Err(UnlockError::ElevationRequired(format!(
-                    "关闭 {} (PID={pid}) 的句柄 0x{handle_value:X} 需要管理员权限",
-                    safety.name
+                    "关闭 {} (PID={}) 的句柄 0x{:X} 需要管理员权限",
+                    safety.name, target.pid, target.handle_value
                 )));
             };
-            close_handle_via_worker(c, pid, handle_value)
+            close_handle_via_worker(
+                c,
+                target.pid,
+                expected_ct,
+                target.handle_value,
+                target.expected_path.as_deref(),
+            )
         }
         Err(err) => Err(err),
     }
@@ -484,12 +627,16 @@ pub fn close_handle_with_hint(
 fn close_handle_via_worker(
     client: &ElevatedClient,
     pid: u32,
+    creation_time: u64,
     handle_value: u64,
+    expected_path: Option<&str>,
 ) -> Result<CloseHandleOutcome, UnlockError> {
     let resp = client
         .call(Request::UnlockCloseHandle {
             pid,
+            creation_time,
             handle_value,
+            expected_path: expected_path.map(str::to_owned),
             dry_run: false,
         })
         .map_err(map_ipc_err)?;
@@ -523,21 +670,128 @@ fn close_handle_via_worker(
 
 /// 本地直接执行远程关闭句柄（需已通过 [`ensure_process_action_allowed`] 校验，或由 Worker 内部校验后调用）。
 pub fn close_handle_local(pid: u32, handle_value: u64) -> Result<CloseHandleOutcome, UnlockError> {
-    if handle_value == 0 {
-        return Err(UnlockError::InvalidArgument("句柄值不能为 0".to_owned()));
-    }
-    let handle_usize = usize::try_from(handle_value)
-        .map_err(|_| UnlockError::InvalidArgument(format!("句柄值超出平台范围：{handle_value}")))?;
-    let safety = ensure_process_action_allowed(pid, None, None)?;
+    close_handle_local_verified(pid, 0, handle_value, None)
+}
 
-    // SAFETY: 目标已通过系统关键进程与 PPL 校验，申请 `PROCESS_DUP_HANDLE` 用于移除源句柄，由 `OwnedHandle` 释放。
-    let raw_proc = unsafe { OpenProcess(PROCESS_DUP_HANDLE, false, pid) }
-        .map_err(|e| UnlockError::from_win32_error("OpenProcess(PROCESS_DUP_HANDLE)", e))?;
+/// 本地直接执行带 PID 创建时间与磁盘句柄身份预检的远程关闭句柄。
+pub fn close_handle_local_verified(
+    pid: u32,
+    expected_creation_time: u64,
+    handle_value: u64,
+    expected_path: Option<&str>,
+) -> Result<CloseHandleOutcome, UnlockError> {
+    let handle_usize = validate_handle_value(handle_value)?;
+    let safety = ensure_process_action_allowed(pid, None, None)?;
+    reject_if_system_explorer(&safety)?;
+
+    // SAFETY: 目标已通过系统关键进程、IsProcessCritical、Explorer 与 PPL 校验，
+    // 申请 `PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION` 以便复核创建时间并关闭句柄。
+    let raw_proc = unsafe {
+        OpenProcess(
+            PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )
+    }
+    .map_err(|e| UnlockError::from_win32_error("OpenProcess(PROCESS_DUP_HANDLE)", e))?;
     let proc_handle = OwnedHandle::from_raw(raw_proc).ok_or_else(|| UnlockError::Win32 {
         context: "OpenProcess(PROCESS_DUP_HANDLE)",
         code: 0,
         message: "返回无效进程句柄".to_owned(),
     })?;
+
+    if expected_creation_time != 0
+        && let Some(actual_ct) = query_handle_creation_time(&proc_handle)
+        && actual_ct != expected_creation_time
+    {
+        return Ok(CloseHandleOutcome {
+            closed: true,
+            dry_run: false,
+            via_worker: false,
+            message: format!(
+                "进程 {} (PID={pid}) 已退出（PID 已被新进程复用），已跳过关闭句柄 0x{handle_value:X}",
+                safety.name
+            ),
+        });
+    }
+
+    // 在触发不可逆的 `DUPLICATE_CLOSE_SOURCE` 之前，先只读复制一次核验句柄类型与目标路径，
+    // 防止 Handle Recycling 竞态误关非磁盘句柄或其他业务文件句柄导致宿主进程崩溃或数据损坏。
+    let mut probe_dup = HANDLE::default();
+    // SAFETY: 仅使用 `DUPLICATE_SAME_ACCESS`（不含 `DUPLICATE_CLOSE_SOURCE`）做无副作用只读复制。
+    let probe_res = unsafe {
+        DuplicateHandle(
+            proc_handle.raw(),
+            HANDLE(handle_usize as *mut core::ffi::c_void),
+            GetCurrentProcess(),
+            &mut probe_dup,
+            0,
+            false,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    match probe_res {
+        Ok(()) => {
+            let Some(probe_guard) = OwnedHandle::from_raw(probe_dup) else {
+                return Ok(CloseHandleOutcome {
+                    closed: false,
+                    dry_run: false,
+                    via_worker: false,
+                    message: format!(
+                        "{} (PID={pid}) 的句柄 0x{handle_value:X} 校验副本无效，已安全跳过",
+                        safety.name
+                    ),
+                });
+            };
+            // SAFETY: `probe_guard` 为有效本地句柄，`GetFileType` 不阻塞。
+            let file_type = unsafe { GetFileType(probe_guard.raw()) };
+            if file_type != FILE_TYPE_DISK {
+                return Ok(CloseHandleOutcome {
+                    closed: false,
+                    dry_run: false,
+                    via_worker: false,
+                    message: format!(
+                        "{} (PID={pid}) 的句柄 0x{handle_value:X} 已不再指向磁盘文件（疑似已被进程复用），已安全跳过",
+                        safety.name
+                    ),
+                });
+            }
+            if let Some(exp) = expected_path.map(str::trim).filter(|s| !s.is_empty()) {
+                let actual = query_disk_handle_path_with_timeout(probe_guard);
+                let matched = actual
+                    .as_deref()
+                    .is_some_and(|act| handle_path_matches_expected(act, exp));
+                if !matched {
+                    return Ok(CloseHandleOutcome {
+                        closed: false,
+                        dry_run: false,
+                        via_worker: false,
+                        message: format!(
+                            "{} (PID={pid}) 的句柄 0x{handle_value:X} 当前不再指向目标路径（疑似已复用），已安全跳过",
+                            safety.name
+                        ),
+                    });
+                }
+            }
+        }
+        Err(err) if err.code() == ERROR_INVALID_HANDLE.to_hresult() => {
+            return Ok(CloseHandleOutcome {
+                closed: true,
+                dry_run: false,
+                via_worker: false,
+                message: format!(
+                    "{} (PID={pid}) 的句柄 0x{handle_value:X} 已自行释放或不再有效",
+                    safety.name
+                ),
+            });
+        }
+        Err(err) => {
+            return Err(UnlockError::from_win32_error(
+                "DuplicateHandle(Precheck)",
+                err,
+            ));
+        }
+    }
 
     let mut local_dup = HANDLE::default();
     // SAFETY: `GetCurrentProcess` 返回伪句柄，`proc_handle` 具备 `PROCESS_DUP_HANDLE`，
@@ -589,6 +843,20 @@ pub fn end_process(
     dry_run: bool,
     client: Option<&ElevatedClient>,
 ) -> Result<EndProcessOutcome, UnlockError> {
+    if let Some(svc) = target
+        .service_short_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Err(err) = validate_service_mutation_allowed(svc, false)
+    {
+        return Err(UnlockError::ProtectedProcess {
+            pid: target.pid,
+            name: target.process_name.clone(),
+            reason: format!("受保护系统服务（{svc}）禁止停止或终止：{err}"),
+        });
+    }
+
     let safety = match ensure_process_action_allowed_inner(
         target.pid,
         Some(&target.process_name),
@@ -598,7 +866,14 @@ pub fn end_process(
         Ok(info) => info,
         Err(UnlockError::ElevationRequired(_)) if !dry_run => {
             if let Some(c) = client {
-                return end_process_via_worker(c, target.pid, target.creation_time, force_kill);
+                return end_process_via_worker(
+                    c,
+                    target.pid,
+                    target.creation_time,
+                    target.app_type,
+                    target.service_short_name.as_deref(),
+                    force_kill,
+                );
             }
             return Err(UnlockError::ElevationRequired(format!(
                 "结束进程 {} (PID={}) 需要管理员权限",
@@ -607,6 +882,7 @@ pub fn end_process(
         }
         Err(err) => return Err(err),
     };
+    reject_if_system_explorer(&safety)?;
     let creation_time = if target.creation_time != 0 {
         target.creation_time
     } else {
@@ -752,7 +1028,14 @@ pub fn end_process(
                     safety.name, target.pid
                 )));
             };
-            end_process_via_worker(c, target.pid, creation_time, true)
+            end_process_via_worker(
+                c,
+                target.pid,
+                creation_time,
+                target.app_type,
+                target.service_short_name.as_deref(),
+                true,
+            )
         }
         Err(err) => Err(err),
     }
@@ -762,12 +1045,16 @@ fn end_process_via_worker(
     client: &ElevatedClient,
     pid: u32,
     creation_time: u64,
+    app_type: LockerAppType,
+    service_short_name: Option<&str>,
     force_kill: bool,
 ) -> Result<EndProcessOutcome, UnlockError> {
     let resp = client
         .call(Request::UnlockEndProcess {
             pid,
             creation_time,
+            app_type,
+            service_short_name: service_short_name.map(str::to_owned),
             force_kill,
             dry_run: false,
         })
@@ -819,24 +1106,9 @@ pub fn rename_on_reboot(
     let from_norm = normalize_path(from)?;
     let to_norm = normalize_path(to)?;
     let blacklist = KnownFoldersBlacklist::capture_current();
-    if let Some(hit) = blacklist.check_path(&from_norm) {
-        return Err(UnlockError::Safety(
-            crate::safety::SafetyError::RejectedByPolicy(format!(
-                "禁止对受保护目录登记重启重命名/移动（{}）：{}",
-                hit.label,
-                from_norm.as_str()
-            )),
-        ));
-    }
-    if let Some(hit) = blacklist.check_path(&to_norm) {
-        return Err(UnlockError::Safety(
-            crate::safety::SafetyError::RejectedByPolicy(format!(
-                "禁止将重启重命名/移动目标设为受保护目录（{}）：{}",
-                hit.label,
-                to_norm.as_str()
-            )),
-        ));
-    }
+    let whitelist = CoreWhitelist::new_builtin();
+    verify_path_against_guards(from_norm.as_path(), &blacklist, &whitelist)?;
+    verify_path_against_guards(to_norm.as_path(), &blacklist, &whitelist)?;
 
     if dry_run {
         return Ok(RebootRenameOutcome {
@@ -943,6 +1215,14 @@ pub fn restart_explorer(dry_run: bool) -> Result<RestartExplorerOutcome, UnlockE
             message: format!(
                 "[演练模式] 将通过 Restart Manager 重启资源管理器（当前运行实例 PIDs={pids:?}）"
             ),
+        });
+    }
+
+    if is_current_process_elevated() {
+        return Err(UnlockError::ProtectedProcess {
+            pid: 0,
+            name: "explorer.exe".to_owned(),
+            reason: "当前进程处于管理员提权状态，禁止直接重启资源管理器以免拉起高权限桌面外壳；请在普通权限桌面进程中执行或通过任务管理器重启".to_owned(),
         });
     }
 
@@ -1064,36 +1344,12 @@ pub fn unlock_then_with_blacklist(
         }
     };
 
-    if let Some(hit) = blacklist.check_path(&target_norm) {
-        return Err(UnlockError::Safety(
-            crate::safety::SafetyError::RejectedByPolicy(format!(
-                "禁止对受保护系统或用户核心目录执行解锁连带操作（{}）：{}",
-                hit.label,
-                target_norm.as_str()
-            )),
-        ));
-    }
-
-    if let PostUnlockAction::Delete { .. } = &request.action {
-        let whitelist = CoreWhitelist::new_builtin();
-        if let Some(hit) = whitelist.check_path(&target_norm) {
-            return Err(UnlockError::Safety(
-                crate::safety::SafetyError::RejectedByPolicy(hit.reason),
-            ));
-        }
-    }
+    let whitelist = CoreWhitelist::new_builtin();
+    verify_path_against_guards(target_norm.as_path(), blacklist, &whitelist)?;
 
     if let PostUnlockAction::RenameOrMove { destination, .. } = &request.action {
         let dest_norm = normalize_path(destination)?;
-        if let Some(hit) = blacklist.check_path(&dest_norm) {
-            return Err(UnlockError::Safety(
-                crate::safety::SafetyError::RejectedByPolicy(format!(
-                    "禁止将文件移动/重命名到受保护目录（{}）：{}",
-                    hit.label,
-                    dest_norm.as_str()
-                )),
-            ));
-        }
+        verify_path_against_guards(dest_norm.as_path(), blacklist, &whitelist)?;
     }
 
     // 动作开始前，先对所有拟解除的句柄/进程执行系统关键进程与 PPL 校验。
@@ -1156,14 +1412,7 @@ pub fn unlock_then_with_blacklist(
     let mut unlock_errors = Vec::new();
 
     for h in &request.handles_to_close {
-        match close_handle_with_hint(
-            h.pid,
-            h.handle_value,
-            h.process_name.as_deref(),
-            h.exe_path.as_deref(),
-            false,
-            client,
-        ) {
+        match close_handle_verified(h, false, client) {
             Ok(res) if res.closed => handles_closed += 1,
             Ok(res) => unlock_errors.push(res.message),
             Err(err) => unlock_errors.push(err.to_string()),
@@ -1718,9 +1967,11 @@ mod tests {
             .filter(|m| m.pid == child_pid)
             .map(|m| HandleCloseTarget {
                 pid: m.pid,
+                creation_time: m.creation_time,
                 handle_value: m.handle_value,
                 process_name: Some(m.process_name),
                 exe_path: m.exe_path,
+                expected_path: Some(m.opened_path),
             })
             .collect();
         assert!(!target_handles.is_empty());
@@ -1779,9 +2030,11 @@ mod tests {
             .filter(|m| m.pid == pid2)
             .map(|m| HandleCloseTarget {
                 pid: m.pid,
+                creation_time: m.creation_time,
                 handle_value: m.handle_value,
                 process_name: Some(m.process_name),
                 exe_path: m.exe_path,
+                expected_path: Some(m.opened_path),
             })
             .collect();
         let rename_res = unlock_then(

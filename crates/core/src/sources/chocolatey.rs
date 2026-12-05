@@ -117,6 +117,32 @@ fn find_nuspec_in_dir(pkg_dir: &Path, dir_name: &str) -> Option<PathBuf> {
     None
 }
 
+/// 严格校验 Chocolatey 包 ID 字符集（仅允许 `[A-Za-z0-9][A-Za-z0-9._+-]*`），彻底阻断命令注入。
+pub fn is_valid_chocolatey_package_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return false;
+    }
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+}
+
+fn resolve_choco_exe() -> String {
+    if let Some(choco_root) = std::env::var_os("ChocolateyInstall") {
+        let candidate = PathBuf::from(choco_root).join("bin").join("choco.exe");
+        if candidate.is_file() {
+            return format!("\"{}\"", candidate.display());
+        }
+    }
+    "choco.exe".to_owned()
+}
+
 /// 解析 Chocolatey `.nuspec` XML 文本为 [`InstalledApp`]。
 pub fn parse_nuspec_xml(xml: &str, pkg_dir: &Path) -> Option<InstalledApp> {
     let doc = roxmltree::Document::parse(xml).ok()?;
@@ -147,7 +173,7 @@ pub fn parse_nuspec_xml(xml: &str, pkg_dir: &Path) -> Option<InstalledApp> {
         }
     }
 
-    if id.is_empty() {
+    if !is_valid_chocolatey_package_id(&id) {
         return None;
     }
 
@@ -158,6 +184,7 @@ pub fn parse_nuspec_xml(xml: &str, pkg_dir: &Path) -> Option<InstalledApp> {
     } else {
         pkg_dir.to_path_buf()
     };
+    let choco_exe = resolve_choco_exe();
 
     Some(InstalledApp {
         key_name: format!("choco:{id}"),
@@ -167,7 +194,7 @@ pub fn parse_nuspec_xml(xml: &str, pkg_dir: &Path) -> Option<InstalledApp> {
         publisher: authors,
         version,
         install_location: install_location.display().to_string(),
-        uninstall_string: format!("choco uninstall {id} -y"),
+        uninstall_string: format!("{choco_exe} uninstall {id} -y"),
         url_info_about: project_url,
         comments: description,
         source_kind: SourceKind::Chocolatey,

@@ -23,13 +23,14 @@ use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BC
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+    WriteFile,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe,
-    WaitNamedPipeW,
+    GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_WAIT, PeekNamedPipe, WaitNamedPipeW,
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
@@ -385,7 +386,9 @@ impl PipeStream {
         let deadline = Instant::now() + timeout;
 
         loop {
-            // SAFETY: 打开命名管道客户端连接，使用重叠 I/O 以支持后续读取空闲超时控制。
+            // SAFETY: 打开命名管道客户端连接，使用重叠 I/O 以支持后续读取空闲超时控制；
+            // 显式指定 `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS` 彻底阻止伪造管道服务端调用
+            // `ImpersonateNamedPipeClient` 模拟提权 Worker 令牌。
             let res = unsafe {
                 CreateFileW(
                     &name_h,
@@ -393,7 +396,7 @@ impl PipeStream {
                     FILE_SHARE_NONE,
                     None,
                     OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
                     None,
                 )
             };
@@ -424,6 +427,41 @@ impl PipeStream {
                 Err(err) => return Err(IpcError::from_win32_error("CreateFileW(Pipe)", err)),
             }
         }
+    }
+
+    /// 校验已连接命名管道对端（服务端）的进程 PID 及可选创建时间，防止提权 Worker 连入被抢注的伪造管道。
+    pub fn verify_server_process(
+        &self,
+        expected_pid: u32,
+        expected_creation_time: Option<u64>,
+    ) -> Result<(), IpcError> {
+        let mut actual_pid = 0u32;
+        // SAFETY: `self.handle` 为已连接的命名管道客户端句柄，`actual_pid` 指向有效可写 `u32`。
+        unsafe {
+            GetNamedPipeServerProcessId(self.handle.raw(), &mut actual_pid)
+                .map_err(|e| IpcError::from_win32_error("GetNamedPipeServerProcessId", e))?;
+        }
+        if actual_pid != expected_pid {
+            return Err(IpcError::AuthenticationFailed(format!(
+                "命名管道服务端 PID 不匹配：期望 {expected_pid}，实际 {actual_pid}（疑似管道抢注）"
+            )));
+        }
+        if let Some(expected_ct) = expected_creation_time
+            && expected_ct != 0
+        {
+            let actual_ct =
+                crate::unlock::rm::query_process_creation_time(actual_pid).ok_or_else(|| {
+                    IpcError::AuthenticationFailed(format!(
+                        "无法核验父进程（PID={actual_pid}）创建时间"
+                    ))
+                })?;
+            if actual_ct != expected_ct {
+                return Err(IpcError::AuthenticationFailed(format!(
+                    "父进程创建时间不匹配（疑似 PID 复用）：期望 {expected_ct}，实际 {actual_ct}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// 检查管道连接是否仍处于可用状态（非阻塞探测）。

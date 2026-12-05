@@ -1755,10 +1755,24 @@ fn open_url_in_browser(ui: &AppWindow, url: String, action_label: String) {
     });
 }
 
+fn release_worker_mft_session_best_effort(client: std::sync::Arc<ElevatedClient>) {
+    if !client.has_active_session() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let _ = client.call(uninstaller_core::ipc::Request::MftReleaseSession);
+    });
+}
+
 fn open_dir_in_explorer(ui: &AppWindow, path: PathBuf) {
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let _ = std::fs::create_dir_all(&path);
+        if !path.exists() {
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.set_status_text(format!("目标路径不存在：{}", path.display()).into());
+            });
+            return;
+        }
         let res = if path.is_file() {
             let select_arg = format!("/select,{}", path.display());
             Command::new("explorer.exe").arg(select_arg).spawn()
@@ -4809,15 +4823,17 @@ fn main() -> Result<(), slint::PlatformError> {
             return;
         };
         let was_interactive = !ui.get_leftover_preview_mode() && !ui.get_leftover_result_mode();
-        let skipped_info = with_state(|st| {
+        let (skipped_info, client) = with_state(|st| {
             st.active_cleanup_result = None;
-            st.active_leftover_session.take().map(|s| {
+            let info = st.active_leftover_session.take().map(|s| {
                 (
                     s.app.display_name().to_owned(),
                     s.evaluated.items.is_empty(),
                 )
-            })
+            });
+            (info, st.elevated_client.clone())
         });
+        release_worker_mft_session_best_effort(client);
         ui.set_leftover_result_mode(false);
         ui.set_leftover_cleanup_busy(false);
         if was_interactive {
@@ -4951,10 +4967,12 @@ fn main() -> Result<(), slint::PlatformError> {
         let tx_id = ui.get_leftover_result_tx_id().to_string();
         ui.set_leftover_dialog_visible(false);
         ui.set_leftover_result_mode(false);
-        with_state(|st| {
+        let client = with_state(|st| {
             st.active_leftover_session = None;
             st.active_cleanup_result = None;
+            st.elevated_client.clone()
         });
+        release_worker_mft_session_best_effort(client);
         ui.set_undo_drawer_visible(true);
         spawn_undo_refresh_with_select(&ui, false, (!tx_id.is_empty()).then_some(tx_id));
     });
@@ -5757,7 +5775,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let Some(ui) = weak.upgrade() else {
             return;
         };
-        open_dir_in_explorer(&ui, data_dir());
+        let dir = data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        open_dir_in_explorer(&ui, dir);
     });
 
     let weak = ui.as_weak();
@@ -5765,7 +5785,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let Some(ui) = weak.upgrade() else {
             return;
         };
-        open_dir_in_explorer(&ui, default_log_dir());
+        let dir = default_log_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        open_dir_in_explorer(&ui, dir);
     });
 
     let weak = ui.as_weak();
@@ -6683,10 +6705,10 @@ fn main() -> Result<(), slint::PlatformError> {
                     .is_none_or(|ui| attach_native_hooks(&ui));
                 let tries = retry_attempts.get().saturating_add(1);
                 retry_attempts.set(tries);
-                if done || tries >= 120 {
-                    if let Some(t) = retry_timer_slot.borrow_mut().take() {
-                        t.stop();
-                    }
+                if (done || tries >= 120)
+                    && let Some(t) = retry_timer_slot.borrow_mut().take()
+                {
+                    t.stop();
                 }
             },
         );

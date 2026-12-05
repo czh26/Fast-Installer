@@ -465,6 +465,7 @@ component BatchLeftoverGroupHeader inherits Rectangle {
     in property <int> count;
     in property <color> badge-color;
     in property <bool> show-select-actions: false;
+    in property <bool> show-select-all: true;
     in property <bool> show-collapse-toggle: false;
     in property <bool> busy: false;
     in-out property <bool> expanded: true;
@@ -502,7 +503,7 @@ component BatchLeftoverGroupHeader inherits Rectangle {
 
         if root.show-select-actions && root.count > 0 : HorizontalLayout {
             spacing: 6px;
-            Button {
+            if root.show-select-all : Button {
                 text: "全选";
                 enabled: !root.busy;
                 clicked => {
@@ -968,12 +969,13 @@ export component BatchQueueDialog inherits Rectangle {
                                                 open-location(loc) => { root.open-location(loc); }
                                             }
 
-                                            // 2. 🛡️ 个人数据
+                                            // 2. 🛡️ 个人数据（禁止一键全选）
                                             if root.active-personal-rows.length > 0 : BatchLeftoverGroupHeader {
                                                 title: "🛡️ 个人数据 / 存档 / 用户配置（强保护，默认不勾选）";
                                                 count: root.active-personal-rows.length;
                                                 badge-color: #3B82F6;
                                                 show-select-actions: !root.cleanup-finished;
+                                                show-select-all: false;
                                                 busy: root.cleanup-running;
                                                 select-all => { root.toggle-leftover-group(root.active-leftover-group-id, 1, true); }
                                                 select-none => { root.toggle-leftover-group(root.active-leftover-group-id, 1, false); }

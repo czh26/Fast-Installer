@@ -276,6 +276,51 @@ impl CoreWhitelist {
             ),
             (
                 None,
+                r"SOFTWARE\Classes\exefile".to_owned(),
+                "Windows 可执行文件关联核心子树 (exefile)".to_owned(),
+            ),
+            (
+                None,
+                r"SOFTWARE\Classes\lnkfile".to_owned(),
+                "Windows 快捷方式关联核心子树 (lnkfile)".to_owned(),
+            ),
+            (
+                None,
+                r"SOFTWARE\Classes\batfile".to_owned(),
+                "Windows 批处理脚本关联核心子树 (batfile)".to_owned(),
+            ),
+            (
+                None,
+                r"SOFTWARE\Classes\cmdfile".to_owned(),
+                "Windows 命令脚本关联核心子树 (cmdfile)".to_owned(),
+            ),
+            (
+                None,
+                r"SOFTWARE\Classes\regfile".to_owned(),
+                "Windows 注册表脚本关联核心子树 (regfile)".to_owned(),
+            ),
+            (
+                None,
+                r"SOFTWARE\Classes\inffile".to_owned(),
+                "Windows 驱动安装信息关联核心子树 (inffile)".to_owned(),
+            ),
+            (
+                None,
+                r"SOFTWARE\Classes\mscfile".to_owned(),
+                "Windows 管理控制台关联核心子树 (mscfile)".to_owned(),
+            ),
+            (
+                None,
+                r"SOFTWARE\Classes\Folder\shell\open".to_owned(),
+                "Windows 资源管理器双击打开文件夹核心动词".to_owned(),
+            ),
+            (
+                None,
+                r"SOFTWARE\Policies".to_owned(),
+                "Windows 系统组策略注册表子树".to_owned(),
+            ),
+            (
+                None,
                 r"SOFTWARE\NVIDIA Corporation".to_owned(),
                 "NVIDIA 驱动核心注册表分支".to_owned(),
             ),
@@ -1109,12 +1154,118 @@ pub(crate) fn is_critical_windows_service(name: &str) -> bool {
         "msisadrv",
         "vmbus",
         "storvsc",
+        "stornvme",
+        "storahci",
+        "iastorv",
+        "iastorac",
+        "fvevol",
+        "fltmgr",
+        "volsnap",
+        "cng",
+        "ksecdd",
+        "ksecpkg",
+        "clfs",
+        "mup",
+        "ndis",
+        "netio",
+        "wdf01000",
+        "profsvc",
+        "appinfo",
+        "brokerinfrastructure",
+        "gpsvc",
+        "usermanager",
+        "staterepository",
+        "keyiso",
+        "vaultsvc",
+        "dxgkrnl",
+        "hidusb",
+        "usbhub",
+        "usbhub3",
+        "usbxhci",
+        "mpsdrv",
+        "wfplwfs",
+        "coremessagingregistrar",
     ];
     let lower = name.trim().to_ascii_lowercase();
     CRITICAL.iter().any(|c| *c == lower)
 }
 
-fn is_protected_system_path_segment(cleaned: &str) -> bool {
+/// 判断给定 `Classes` 下的 ProgID 名称是否属于 Windows 系统内置核心关联类型，严禁整键删除或清空其默认扩展名关联。
+pub(crate) fn is_protected_builtin_progid(prog_id: &str) -> bool {
+    const BUILTIN_PROGIDS: &[&str] = &[
+        "exefile",
+        "lnkfile",
+        "urlfile",
+        "batfile",
+        "cmdfile",
+        "comfile",
+        "piffile",
+        "scrfile",
+        "regfile",
+        "inffile",
+        "inifile",
+        "txtfile",
+        "mscfile",
+        "htafile",
+        "vbsfile",
+        "vbefile",
+        "jsfile",
+        "jsefile",
+        "wsffile",
+        "wshfile",
+        "ps1file",
+        "microsoft.powershellscript.1",
+        "htmlfile",
+        "xmlfile",
+        "dllfile",
+        "sysfile",
+        "drvfile",
+        "ocxfile",
+        "cplfile",
+        "chm.file",
+        "hlpfile",
+        "fonfile",
+        "ttffile",
+        "otffile",
+        "compressedfolder",
+        "cabfolder",
+        "msifile",
+        "msi.package",
+        "msi.patch",
+        "rtffile",
+        "jpegfile",
+        "pjpegfile",
+        "pngfile",
+        "giffile",
+        "bmpfile",
+        "icofile",
+        "tifimage.document",
+        "paint.picture",
+        "wdpfile",
+        "windows.isofile",
+        "windows.vhdfile",
+        "applications",
+        "directory",
+        "drive",
+        "folder",
+        "unknown",
+    ];
+    let lower = prog_id.trim().to_ascii_lowercase();
+    BUILTIN_PROGIDS.contains(&lower.as_str())
+}
+
+/// 判断给定文件扩展名（含前导 `.`）是否属于 Windows 系统执行/脚本/注册表核心扩展名，禁止删除其 `(Default)` 关联值。
+pub(crate) fn is_protected_system_extension(dot_ext: &str) -> bool {
+    const PROTECTED_EXTS: &[&str] = &[
+        ".exe", ".com", ".bat", ".cmd", ".lnk", ".pif", ".scr", ".reg", ".inf", ".msc", ".msi",
+        ".msp", ".hta", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".ps1", ".dll", ".sys",
+        ".cpl", ".drv", ".ocx", ".zip", ".cab",
+    ];
+    let lower = dot_ext.trim().to_ascii_lowercase();
+    PROTECTED_EXTS.contains(&lower.as_str())
+}
+
+pub(crate) fn is_protected_system_path_segment(cleaned: &str) -> bool {
     if cleaned.is_empty() {
         return true;
     }

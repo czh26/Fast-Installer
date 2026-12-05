@@ -288,12 +288,44 @@ fn names_share_meaningful_identity(a: &str, b: &str) -> bool {
     if na.is_empty() || nb.is_empty() {
         return false;
     }
-    if na == nb || na.contains(&nb) || nb.contains(&na) {
+    if na == nb {
         return true;
     }
     let ca: String = na.chars().filter(|c| c.is_alphanumeric()).collect();
     let cb: String = nb.chars().filter(|c| c.is_alphanumeric()).collect();
-    ca.len() >= 3 && cb.len() >= 3 && (ca.contains(&cb) || cb.contains(&ca))
+    if ca.len() >= 3 && ca == cb {
+        return true;
+    }
+    // 严格要求词边界匹配（如 "Git" 与 "Git for Windows" 匹配，但 "git" 绝不误匹配 "lazygit"）
+    let ta = tokenize_name_for_merge(&na);
+    let tb = tokenize_name_for_merge(&nb);
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    let (shorter, longer) = if ta.len() <= tb.len() {
+        (&ta, &tb)
+    } else {
+        (&tb, &ta)
+    };
+    let shorter_chars: usize = shorter.iter().map(|t| t.chars().count()).sum();
+    if shorter_chars < 3 {
+        return false;
+    }
+    longer
+        .windows(shorter.len())
+        .any(|w| w == shorter.as_slice())
+}
+
+fn tokenize_name_for_merge(name_lc: &str) -> Vec<&str> {
+    name_lc
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn is_isolated_pkg_manager_dir(path: &Path) -> bool {
+    let lc = path.to_string_lossy().to_ascii_lowercase();
+    lc.contains(r"\scoop\apps\") || lc.contains(r"\chocolatey\lib\")
 }
 
 /// 纯函数：判断两条记录是否通过 `ProductCode`（`{GUID}`）或包 ID 精确匹配。
@@ -355,14 +387,20 @@ pub fn match_name_and_publisher(primary: &InstalledApp, secondary: &InstalledApp
         return false;
     }
 
-    // 若双方都有明确且不相交的安装目录，说明是两份独立安装（如 x64 vs 便携版），不可误合并
-    if let (Some(la), Some(lb)) = (
+    // 若双方都有明确且不相交的安装目录，说明是两份独立安装（如 x64 vs 便携版），不可误合并；
+    // 若一方缺少 InstallLocation 而另一方位于独立包管理器隔离目录（scoop\apps / chocolatey\lib），同样不可贸然归并。
+    match (
         normalize_app_install_location(&primary.install_location),
         normalize_app_install_location(&secondary.install_location),
-    ) && !path_is_equal_or_parent(&la, &lb)
-        && !path_is_equal_or_parent(&lb, &la)
-    {
-        return false;
+    ) {
+        (Some(la), Some(lb))
+            if !path_is_equal_or_parent(&la, &lb) && !path_is_equal_or_parent(&lb, &la) =>
+        {
+            return false;
+        }
+        (None, Some(lb)) if is_isolated_pkg_manager_dir(&lb) => return false,
+        (Some(la), None) if is_isolated_pkg_manager_dir(&la) => return false,
+        _ => {}
     }
 
     true

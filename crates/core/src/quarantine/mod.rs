@@ -390,8 +390,7 @@ pub fn worker_exec_backup_reg_hive(
     if hive == crate::ipc::RegistryHive::Hkcu {
         crate::ipc::pipe::validate_sid_str(&user_ctx.user_sid)?;
     }
-    let out_norm = crate::safety::normalize_path(Path::new(output_hive_path))
-        .map_err(|e| crate::ipc::IpcError::InvalidArgument(format!("输出 Hive 路径非法：{e}")))?;
+    let out_norm = crate::ipc::validate_quarantine_managed_path(user_ctx, output_hive_path)?;
 
     if dry_run {
         let exists = crate::ipc::check_registry_key_exists(user_ctx, hive, view, &norm_key)?;
@@ -437,8 +436,7 @@ pub fn worker_exec_restore_reg_hive(
     if hive == crate::ipc::RegistryHive::Hkcu {
         crate::ipc::pipe::validate_sid_str(&user_ctx.user_sid)?;
     }
-    let in_norm = crate::safety::normalize_path(Path::new(input_hive_path))
-        .map_err(|e| crate::ipc::IpcError::InvalidArgument(format!("输入 Hive 路径非法：{e}")))?;
+    let in_norm = crate::ipc::validate_quarantine_managed_path(user_ctx, input_hive_path)?;
 
     if dry_run {
         let file_exists = in_norm.as_path().is_file();
@@ -547,7 +545,16 @@ pub fn worker_exec_reg_write(
     let norm_key = if clear_existing_tree {
         crate::ipc::validate_and_normalize_reg_path(hive, raw_key_path)?
     } else {
-        crate::ipc::validate_and_normalize_reg_value_parent(hive, raw_key_path)?
+        let validated = crate::ipc::validate_and_normalize_reg_value_parent(hive, raw_key_path)?;
+        // 若父键本身是受保护容器键（如 Run / SharedDLLs / `.ext`），仅允许单值写回，严禁借 `subkey_rel` 在其下创建子键。
+        if crate::ipc::validate_and_normalize_reg_path(hive, &validated).is_err()
+            && entries.iter().any(|e| !e.subkey_rel.trim().is_empty())
+        {
+            return Err(crate::ipc::IpcError::ProtectedTarget(format!(
+                "禁止在受保护注册表容器键下写入子键：{validated}"
+            )));
+        }
+        validated
     };
     if hive == crate::ipc::RegistryHive::Hkcu {
         crate::ipc::pipe::validate_sid_str(&user_ctx.user_sid)?;
@@ -594,13 +601,24 @@ pub fn worker_exec_schedule_delete_on_reboot(
     raw_path: &str,
     dry_run: bool,
 ) -> Result<crate::ipc::Response, crate::ipc::IpcError> {
-    let norm = crate::safety::normalize_path(Path::new(raw_path))
-        .map_err(|e| crate::ipc::IpcError::InvalidArgument(e.to_string()))?;
     let blacklist = crate::safety::KnownFoldersBlacklist::from_user_context(user_ctx);
-    if let Some(hit) = blacklist.check_path(&norm) {
-        return Err(crate::ipc::IpcError::ProtectedTarget(format!(
-            "禁止对受保护目录安排重启删除（{}）：{}",
-            hit.label,
+    let whitelist = crate::safety::CoreWhitelist::new_builtin();
+    let norm =
+        crate::safety::verify_path_against_guards(Path::new(raw_path), &blacklist, &whitelist)
+            .map_err(|e| {
+                crate::ipc::IpcError::ProtectedTarget(format!("禁止对受保护路径安排重启删除：{e}"))
+            })?;
+
+    // 非空目录直接登记 MoveFileExW(dir, NULL, MOVEFILE_DELAY_UNTIL_REBOOT) 在开机时无法安全删除，且存在破坏风险。
+    if let Ok(meta) = std::fs::symlink_metadata(norm.as_path())
+        && meta.is_dir()
+        && !meta.file_type().is_symlink()
+        && std::fs::read_dir(norm.as_path())
+            .map(|mut rd| rd.next().is_some())
+            .unwrap_or(true)
+    {
+        return Err(crate::ipc::IpcError::InvalidArgument(format!(
+            "禁止直接对非空目录登记重启后删除（请逐个锁定文件处理）：{}",
             norm.as_str()
         )));
     }
@@ -636,37 +654,46 @@ pub fn worker_exec_quarantine_file_op(
     mode: crate::ipc::IpcFileOpMode,
     dry_run: bool,
 ) -> Result<crate::ipc::Response, crate::ipc::IpcError> {
-    let src_norm = crate::safety::normalize_path(Path::new(source_path))
-        .map_err(|e| crate::ipc::IpcError::InvalidArgument(e.to_string()))?;
     let blacklist = crate::safety::KnownFoldersBlacklist::from_user_context(user_ctx);
+    let whitelist = crate::safety::CoreWhitelist::new_builtin();
 
-    if !matches!(
+    let src_norm = if matches!(
         mode,
         crate::ipc::IpcFileOpMode::RestoreFromQuarantine { .. }
-    ) && let Some(hit) = blacklist.check_path(&src_norm)
-    {
-        return Err(crate::ipc::IpcError::ProtectedTarget(format!(
-            "禁止提权清理受保护目录（{}）：{}",
-            hit.label,
-            src_norm.as_str()
-        )));
-    }
+    ) {
+        crate::ipc::validate_quarantine_managed_path(user_ctx, source_path)?
+    } else {
+        crate::safety::verify_path_against_guards(Path::new(source_path), &blacklist, &whitelist)
+            .map_err(|e| {
+                crate::ipc::IpcError::ProtectedTarget(format!("禁止提权清理受保护路径：{e}"))
+            })?
+    };
 
     let dst_norm = match dest_path {
         Some(raw_dst) => {
-            let n = crate::safety::normalize_path(Path::new(raw_dst))
-                .map_err(|e| crate::ipc::IpcError::InvalidArgument(e.to_string()))?;
-            if matches!(
-                mode,
-                crate::ipc::IpcFileOpMode::RestoreFromQuarantine { .. }
-            ) && let Some(hit) = blacklist.check_path(&n)
-            {
-                return Err(crate::ipc::IpcError::ProtectedTarget(format!(
-                    "禁止还原覆盖受保护系统目录（{}）：{}",
-                    hit.label,
-                    n.as_str()
-                )));
-            }
+            let n = match mode {
+                crate::ipc::IpcFileOpMode::MoveToQuarantine => {
+                    crate::ipc::validate_quarantine_managed_path(user_ctx, raw_dst)?
+                }
+                crate::ipc::IpcFileOpMode::RestoreFromQuarantine { .. } => {
+                    crate::safety::verify_path_against_guards(
+                        Path::new(raw_dst),
+                        &blacklist,
+                        &whitelist,
+                    )
+                    .map_err(|e| {
+                        crate::ipc::IpcError::ProtectedTarget(format!(
+                            "禁止还原覆盖受保护系统路径：{e}"
+                        ))
+                    })?
+                }
+                _ => crate::safety::verify_path_against_guards(
+                    Path::new(raw_dst),
+                    &blacklist,
+                    &whitelist,
+                )
+                .map_err(|e| crate::ipc::IpcError::ProtectedTarget(e.to_string()))?,
+            };
             Some(n)
         }
         None => None,
@@ -824,7 +851,7 @@ pub fn worker_exec_delete_service(
     stop_timeout_ms: u64,
     dry_run: bool,
 ) -> Result<crate::ipc::Response, crate::ipc::IpcError> {
-    let (clean_name, _) = crate::ipc::validate_and_normalize_service_name(service_name)?;
+    let (clean_name, _) = crate::ipc::validate_service_mutation_allowed(service_name, true)?;
     if dry_run {
         let exists = crate::leftovers::services::check_service_exists(&clean_name).unwrap_or(false);
         return Ok(crate::ipc::Response::ServiceOpResult {
@@ -856,30 +883,34 @@ pub fn worker_exec_backup_and_delete_task(
     task_path: &str,
     dry_run: bool,
 ) -> Result<crate::ipc::Response, crate::ipc::IpcError> {
-    let (_folder, _name) = crate::leftovers::tasks::split_task_path(task_path)
+    let (norm_folder, norm_name) = crate::leftovers::tasks::split_task_path(task_path)
         .map_err(|e| crate::ipc::IpcError::InvalidArgument(e.to_string()))?;
-    if task_path
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with(r"\microsoft\windows\")
-    {
+    if crate::leftovers::tasks::is_protected_system_task_folder(&norm_folder) {
         return Err(crate::ipc::IpcError::ProtectedTarget(format!(
             "禁止删除受保护 Windows 系统计划任务：{task_path}"
         )));
     }
+    let clean_task_path = if norm_folder == "\\" {
+        format!("\\{norm_name}")
+    } else {
+        format!("{norm_folder}\\{norm_name}")
+    };
     if dry_run {
-        let exists = crate::leftovers::tasks::check_task_exists_local(task_path).unwrap_or(false);
+        let exists =
+            crate::leftovers::tasks::check_task_exists_local(&clean_task_path).unwrap_or(false);
         return Ok(crate::ipc::Response::TaskOpResult {
             succeeded: true,
             task_xml: None,
-            message: format!("[演练模式] 将备份并删除计划任务 {task_path}（当前存在={exists}）"),
+            message: format!(
+                "[演练模式] 将备份并删除计划任务 {clean_task_path}（当前存在={exists}）"
+            ),
         });
     }
-    match crate::leftovers::tasks::backup_and_delete_task_local(task_path, true) {
+    match crate::leftovers::tasks::backup_and_delete_task_local(&clean_task_path, true) {
         Ok(xml) => Ok(crate::ipc::Response::TaskOpResult {
             succeeded: true,
             task_xml: xml,
-            message: format!("已备份并删除计划任务：{task_path}"),
+            message: format!("已备份并删除计划任务：{clean_task_path}"),
         }),
         Err(err) => Ok(crate::ipc::Response::TaskOpResult {
             succeeded: false,
@@ -896,28 +927,41 @@ pub fn worker_exec_restore_task(
     overwrite: bool,
     dry_run: bool,
 ) -> Result<crate::ipc::Response, crate::ipc::IpcError> {
-    let _ = crate::leftovers::tasks::split_task_path(task_path)
+    let (norm_folder, norm_name) = crate::leftovers::tasks::split_task_path(task_path)
         .map_err(|e| crate::ipc::IpcError::InvalidArgument(e.to_string()))?;
-    let exists = crate::leftovers::tasks::check_task_exists_local(task_path).unwrap_or(false);
+    if crate::leftovers::tasks::is_protected_system_task_folder(&norm_folder) {
+        return Err(crate::ipc::IpcError::ProtectedTarget(format!(
+            "禁止向受保护 Windows 系统计划任务目录写入或覆盖任务：{task_path}"
+        )));
+    }
+    let clean_task_path = if norm_folder == "\\" {
+        format!("\\{norm_name}")
+    } else {
+        format!("{norm_folder}\\{norm_name}")
+    };
+    let exists =
+        crate::leftovers::tasks::check_task_exists_local(&clean_task_path).unwrap_or(false);
     if dry_run {
         return Ok(crate::ipc::Response::TaskOpResult {
             succeeded: true,
             task_xml: None,
-            message: format!("[演练模式] 将重新注册计划任务 {task_path}（当前存在={exists}）"),
+            message: format!(
+                "[演练模式] 将重新注册计划任务 {clean_task_path}（当前存在={exists}）"
+            ),
         });
     }
     if exists && !overwrite {
         return Ok(crate::ipc::Response::TaskOpResult {
             succeeded: false,
             task_xml: None,
-            message: format!("计划任务已存在且未授权覆盖：{task_path}"),
+            message: format!("计划任务已存在且未授权覆盖：{clean_task_path}"),
         });
     }
-    match crate::leftovers::tasks::restore_task_local(task_path, xml, overwrite) {
+    match crate::leftovers::tasks::restore_task_local(&clean_task_path, xml, overwrite) {
         Ok(()) => Ok(crate::ipc::Response::TaskOpResult {
             succeeded: true,
             task_xml: None,
-            message: format!("已恢复计划任务：{task_path}"),
+            message: format!("已恢复计划任务：{clean_task_path}"),
         }),
         Err(err) => Ok(crate::ipc::Response::TaskOpResult {
             succeeded: false,
@@ -932,6 +976,7 @@ pub fn worker_exec_backup_and_delete_firewall_rule(
     rule_name: &str,
     application_name: &str,
     direction: &str,
+    protocol: Option<i32>,
     dry_run: bool,
 ) -> Result<crate::ipc::Response, crate::ipc::IpcError> {
     if rule_name.trim().is_empty() {
@@ -939,10 +984,27 @@ pub fn worker_exec_backup_and_delete_firewall_rule(
             "防火墙规则名称不能为空".to_owned(),
         ));
     }
-    if application_name.trim().eq_ignore_ascii_case("system") {
+    let app_clean = application_name.trim().trim_matches('"').trim();
+    if app_clean.eq_ignore_ascii_case("system") {
         return Err(crate::ipc::IpcError::ProtectedTarget(format!(
             "禁止删除 System 防火墙规则：{rule_name}"
         )));
+    }
+    if !app_clean.is_empty() {
+        let expanded = crate::uninstall::expand_env(app_clean);
+        let blacklist = crate::safety::KnownFoldersBlacklist::capture_current();
+        let whitelist = crate::safety::CoreWhitelist::new_builtin();
+        if Path::new(&expanded).is_absolute()
+            && let Err(err) = crate::safety::verify_path_against_guards(
+                Path::new(&expanded),
+                &blacklist,
+                &whitelist,
+            )
+        {
+            return Err(crate::ipc::IpcError::ProtectedTarget(format!(
+                "禁止删除受保护系统组件对应的防火墙规则（{err}）：{rule_name}"
+            )));
+        }
     }
     if dry_run {
         let exists = crate::leftovers::firewall::check_firewall_rule_exists_local(rule_name)
@@ -959,6 +1021,7 @@ pub fn worker_exec_backup_and_delete_firewall_rule(
         rule_name,
         application_name,
         direction,
+        protocol,
         true,
     ) {
         Ok(opt_snap) => {
@@ -1042,6 +1105,26 @@ pub fn worker_exec_modify_env_path(
     }
 
     if let Some(seg) = remove_segment {
+        let cleaned = seg.trim().trim_matches('"').trim();
+        if crate::safety::whitelist::is_protected_system_path_segment(cleaned) {
+            return Err(crate::ipc::IpcError::ProtectedTarget(format!(
+                "禁止从 PATH 中移除受保护系统核心路径段：{seg}"
+            )));
+        }
+        let expanded = crate::uninstall::expand_env(cleaned);
+        if Path::new(&expanded).is_absolute() {
+            let blacklist = crate::safety::KnownFoldersBlacklist::from_user_context(user_ctx);
+            let whitelist = crate::safety::CoreWhitelist::new_builtin();
+            if let Err(err) = crate::safety::verify_path_against_guards(
+                Path::new(&expanded),
+                &blacklist,
+                &whitelist,
+            ) {
+                return Err(crate::ipc::IpcError::ProtectedTarget(format!(
+                    "禁止从 PATH 中移除系统核心路径（{err}）：{seg}"
+                )));
+            }
+        }
         match crate::leftovers::env_path::remove_env_path_segment_local(
             user_ctx, hive, &norm_key, value_name, seg, broadcast,
         ) {

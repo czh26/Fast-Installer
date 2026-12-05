@@ -138,7 +138,7 @@ pub fn scan_scoop_apps_in_roots(roots: &[ScoopRoot]) -> ScoopScanResult {
             let Some(app_name) = app_dir.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if app_name.eq_ignore_ascii_case("scoop") {
+            if app_name.eq_ignore_ascii_case("scoop") || !is_valid_scoop_package_name(app_name) {
                 continue;
             }
 
@@ -178,6 +178,36 @@ pub fn scan_scoop_apps_in_roots(roots: &[ScoopRoot]) -> ScoopScanResult {
     }
 }
 
+/// 严格校验 Scoop 包名字符集（仅允许 `[A-Za-z0-9][A-Za-z0-9._+-]*`），彻底阻断 PowerShell 命令注入。
+pub fn is_valid_scoop_package_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return false;
+    }
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+}
+
+fn resolve_powershell_exe() -> String {
+    if let Some(sys_root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("windir")) {
+        let candidate = PathBuf::from(sys_root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if candidate.is_file() {
+            return format!("\"{}\"", candidate.display());
+        }
+    }
+    "powershell.exe".to_owned()
+}
+
 /// 解析单个 Scoop `current\manifest.json` 为 [`InstalledApp`]。
 pub fn parse_scoop_manifest(
     json_text: &str,
@@ -185,14 +215,20 @@ pub fn parse_scoop_manifest(
     install_dir: &Path,
     scope: Scope,
 ) -> Result<InstalledApp, serde_json::Error> {
-    let manifest: ScoopManifestJson = serde_json::from_str(json_text)?;
     let trimmed_name = app_name.trim();
+    if !is_valid_scoop_package_name(trimmed_name) {
+        return Err(serde::de::Error::custom(format!(
+            "非法的 Scoop 包名（拒绝潜在命令注入字符）：{trimmed_name}"
+        )));
+    }
+    let manifest: ScoopManifestJson = serde_json::from_str(json_text)?;
     let install_loc = fs::canonicalize(install_dir)
         .map(strip_extended_prefix)
         .unwrap_or_else(|_| install_dir.to_path_buf());
     let display_icon = pick_scoop_bin_icon(&manifest.bin, &install_loc)
         .map(|p| p.display().to_string())
         .unwrap_or_default();
+    let ps_exe = resolve_powershell_exe();
 
     Ok(InstalledApp {
         key_name: format!("scoop:{trimmed_name}"),
@@ -204,7 +240,7 @@ pub fn parse_scoop_manifest(
         install_location: install_loc.display().to_string(),
         display_icon,
         uninstall_string: format!(
-            r#"powershell -NoProfile -Command "scoop uninstall {trimmed_name}""#
+            r#"{ps_exe} -NoProfile -Command "& scoop uninstall -- '{trimmed_name}'""#
         ),
         url_info_about: manifest.homepage.trim().to_owned(),
         comments: manifest.description.trim().to_owned(),
@@ -343,9 +379,11 @@ mod tests {
             "Recursively searches directories for a regex pattern"
         );
         assert_eq!(app.url_info_about, "https://github.com/BurntSushi/ripgrep");
-        assert_eq!(
-            app.uninstall_string,
-            r#"powershell -NoProfile -Command "scoop uninstall ripgrep""#
+        assert!(
+            app.uninstall_string
+                .contains(r#"-NoProfile -Command "& scoop uninstall -- 'ripgrep'""#),
+            "卸载命令应锚定 PowerShell 并单引号包裹合法包名：{}",
+            app.uninstall_string
         );
         assert_eq!(app.source_kind, SourceKind::Scoop);
         assert_eq!(app.source_badges, vec!["scoop".to_owned()]);

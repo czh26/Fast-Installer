@@ -25,13 +25,17 @@ use thiserror::Error;
 use crate::enrich::parse_display_icon;
 use crate::leftovers::files::enumerate_dir;
 use crate::leftovers::{
-    COMMON_STOPWORDS, ScanContext, clean_display_name, collapse_whitespace, is_generic_exe_name,
-    is_valid_match_term, looks_like_version_token, resolve_lnk_target,
+    COMMON_STOPWORDS, MatchTerms, ScanContext, clean_display_name, collapse_whitespace,
+    is_generic_exe_name, is_valid_match_term, looks_like_version_token, resolve_lnk_target,
+    scan_leftovers,
 };
-use crate::model::{AppCategory, InstalledApp, Scope, SourceKind};
+use crate::model::{
+    AppCategory, Confidence, DataNature, Evidence, InstalledApp, LeftoverItem, LeftoverKind,
+    LeftoverLocation, Scope, SourceKind,
+};
 use crate::safety::{
-    KnownFoldersBlacklist, NormalizedPath, SafetyContext, detect_mixed_install_dir, normalize_path,
-    ordinal_eq,
+    CoreWhitelist, KnownFoldersBlacklist, NormalizedPath, SafetyContext, detect_mixed_install_dir,
+    evaluate_leftovers, normalize_path, ordinal_eq,
 };
 use crate::uninstall::{
     PeFingerprint, expand_env, extract_pe_fingerprint, extract_pe_fingerprint_from_bytes,
@@ -97,9 +101,14 @@ const GENERIC_CONTAINER_NAMES: &[&str] = &[
     "bin",
     "opt",
     "data",
+    "download",
     "downloads",
     "desktop",
     "documents",
+    "pictures",
+    "music",
+    "videos",
+    "images",
     "work",
     "workspace",
     "workspaces",
@@ -109,6 +118,27 @@ const GENERIC_CONTAINER_NAMES: &[&str] = &[
     "temp",
     "tmp",
     "root",
+    "files",
+    "scripts",
+    "backup",
+    "backups",
+    "archive",
+    "archives",
+    "public",
+    "new folder",
+    "下载",
+    "桌面",
+    "文档",
+    "图片",
+    "音乐",
+    "视频",
+    "工作",
+    "工具",
+    "软件",
+    "便携",
+    "绿色软件",
+    "游戏",
+    "新建文件夹",
 ];
 
 /// PE `ProductName` / `FileDescription` 中的常见无效占位词（全小写）。
@@ -551,7 +581,63 @@ pub fn validate_force_clean_target(
             ));
         }
     };
+    if is_single_file_exe_in_non_dedicated_dir(&resolved.resolved_norm, Some(&ctx.blacklist)) {
+        return validate_single_file_target(&resolved, ctx);
+    }
     validate_resolved_target(&resolved, ctx)
+}
+
+fn validate_single_file_target(
+    resolved: &ResolvedInput,
+    ctx: &SafetyContext,
+) -> Result<PathBuf, ForceCleanBlockedReason> {
+    let norm_input = &resolved.resolved_norm;
+
+    // 1) 硬黑名单与系统核心目录树（单文件模式绝不允许删除 Windows / System32 / Program Files 等系统目录下的文件）
+    if let Some(hit) = ctx.blacklist.check_path(norm_input) {
+        return Err(ForceCleanBlockedReason::new(
+            ForceCleanBlockKind::Blacklist,
+            format!(
+                "命中受保护目录硬黑名单（{}）：{}，禁止强制清理",
+                hit.label,
+                norm_input.as_str()
+            ),
+        ));
+    }
+    if let Some(sys_label) = protected_system_tree_for_single_file(norm_input) {
+        return Err(ForceCleanBlockedReason::new(
+            ForceCleanBlockKind::Blacklist,
+            format!(
+                "目标文件位于受保护系统核心目录（{sys_label}）：{}，禁止强制清理",
+                norm_input.as_str()
+            ),
+        ));
+    }
+
+    // 2) 核心白名单（文件路径与虚拟应用元数据）
+    if let Some(hit) = ctx.whitelist.check_path(norm_input) {
+        return Err(ForceCleanBlockedReason::new(
+            ForceCleanBlockKind::Whitelist,
+            hit.reason,
+        ));
+    }
+    if let Some(hit) = ctx.whitelist.check_app_metadata(&ctx.target_app) {
+        return Err(ForceCleanBlockedReason::new(
+            ForceCleanBlockKind::Whitelist,
+            hit.reason,
+        ));
+    }
+
+    // 3) 跨软件路径前缀树排他校验（禁止强制清理已注册软件目录内的可执行文件）
+    if let Some(conflict) = ctx.trie.conflicts(norm_input.as_path()) {
+        return Err(ForceCleanBlockedReason {
+            kind: ForceCleanBlockKind::ConflictWithInstalledApps,
+            message: conflict.describe(),
+            conflicting_apps: conflict.conflicting_apps,
+        });
+    }
+
+    Ok(norm_input.to_path_buf())
 }
 
 fn validate_resolved_target(
@@ -718,57 +804,88 @@ fn inspect_force_clean_impl(
     merge_scan_ctx_roots_into_blacklist(&mut locate_bl, &effective_scan_ctx);
     let located_match = locate_with_resolved(&resolved, locate_apps, &locate_bl);
 
-    let early_dir = match resolve_target_dir_norm(&resolved.resolved_norm) {
-        Ok(d) => d,
-        Err(reason) => {
+    // 判断是否为位于非专属/混装/通用容器目录（例如 D:\下载\rufus.exe、D:\Work\tool.exe）的单文件 .exe：
+    // 此类目标绝不将父目录提升为 InstallLocation，仅校验与清理该单文件本体及其专属 AppData/注册表残留。
+    let single_file_candidate =
+        is_single_file_exe_in_non_dedicated_dir(&resolved.resolved_norm, Some(&locate_bl));
+
+    if !single_file_candidate {
+        let early_dir = match resolve_target_dir_norm(&resolved.resolved_norm) {
+            Ok(d) => d,
+            Err(reason) => {
+                return ForceCleanInspectResult {
+                    raw_target: raw_target.to_path_buf(),
+                    resolved_target: Some(resolved.resolved_norm.to_path_buf()),
+                    shortcut_path: resolved.shortcut_path,
+                    target_dir: None,
+                    located_match,
+                    main_exe: None,
+                    pe_version_info: None,
+                    virtual_app: None,
+                    precheck: Err(reason),
+                    session: None,
+                };
+            }
+        };
+
+        // 先做 O(1) 词汇层面黑名单/白名单/前缀树预检，命中受保护根目录时直接阻断而不扫描其内容。
+        let prelim_app = InstalledApp {
+            key_name: format!("{FORCE_CLEAN_KEY_PREFIX}prelim"),
+            install_location: early_dir.as_str().to_owned(),
+            source_kind: SourceKind::Portable,
+            source_badges: vec!["强制清理".to_owned()],
+            ..Default::default()
+        };
+        let prelim_safety = SafetyContext::from_scan_context(&prelim_app, &effective_scan_ctx);
+        if let Err(blocked) = prelim_hard_gates(&resolved.resolved_norm, &early_dir, &prelim_safety)
+        {
+            return ForceCleanInspectResult {
+                raw_target: raw_target.to_path_buf(),
+                resolved_target: Some(resolved.resolved_norm.to_path_buf()),
+                shortcut_path: resolved.shortcut_path,
+                target_dir: Some(early_dir.to_path_buf()),
+                located_match,
+                main_exe: None,
+                pe_version_info: None,
+                virtual_app: None,
+                precheck: Err(blocked),
+                session: None,
+            };
+        }
+    } else {
+        // 单文件模式仍先对文件自身执行白名单/系统目录/跨软件前缀树硬拦截，防止读取受保护系统二进制。
+        let prelim_app = InstalledApp {
+            key_name: format!("{FORCE_CLEAN_KEY_PREFIX}prelim_single"),
+            source_kind: SourceKind::Portable,
+            source_badges: vec!["强制清理".to_owned()],
+            ..Default::default()
+        };
+        let prelim_safety = SafetyContext::from_scan_context(&prelim_app, &effective_scan_ctx);
+        if let Err(blocked) = validate_single_file_target(&resolved, &prelim_safety) {
             return ForceCleanInspectResult {
                 raw_target: raw_target.to_path_buf(),
                 resolved_target: Some(resolved.resolved_norm.to_path_buf()),
                 shortcut_path: resolved.shortcut_path,
                 target_dir: None,
                 located_match,
-                main_exe: None,
+                main_exe: Some(resolved.resolved_norm.to_path_buf()),
                 pe_version_info: None,
                 virtual_app: None,
-                precheck: Err(reason),
+                precheck: Err(blocked),
                 session: None,
             };
         }
-    };
-
-    // 先做 O(1) 词汇层面黑名单/白名单/前缀树预检，命中受保护根目录时直接阻断而不扫描其内容。
-    let prelim_app = InstalledApp {
-        key_name: format!("{FORCE_CLEAN_KEY_PREFIX}prelim"),
-        install_location: early_dir.as_str().to_owned(),
-        source_kind: SourceKind::Portable,
-        source_badges: vec!["强制清理".to_owned()],
-        ..Default::default()
-    };
-    let prelim_safety = SafetyContext::from_scan_context(&prelim_app, &effective_scan_ctx);
-    if let Err(blocked) = prelim_hard_gates(&resolved.resolved_norm, &early_dir, &prelim_safety) {
-        return ForceCleanInspectResult {
-            raw_target: raw_target.to_path_buf(),
-            resolved_target: Some(resolved.resolved_norm.to_path_buf()),
-            shortcut_path: resolved.shortcut_path,
-            target_dir: Some(early_dir.to_path_buf()),
-            located_match,
-            main_exe: None,
-            pe_version_info: None,
-            virtual_app: None,
-            precheck: Err(blocked),
-            session: None,
-        };
     }
 
     // 构造虚拟 InstalledApp（提取 PE VersionInfo 与主 exe）
-    let built = match build_virtual_app_from_resolved(&resolved) {
+    let built = match build_virtual_app_from_resolved_with_blacklist(&resolved, Some(&locate_bl)) {
         Ok(b) => b,
         Err(err) => {
             return ForceCleanInspectResult {
                 raw_target: raw_target.to_path_buf(),
                 resolved_target: Some(resolved.resolved_norm.to_path_buf()),
                 shortcut_path: resolved.shortcut_path,
-                target_dir: Some(early_dir.to_path_buf()),
+                target_dir: None,
                 located_match,
                 main_exe: None,
                 pe_version_info: None,
@@ -783,13 +900,17 @@ fn inspect_force_clean_impl(
     };
 
     let safety_ctx = SafetyContext::from_scan_context(&built.virtual_app, &effective_scan_ctx);
-    let precheck = validate_resolved_target(&resolved, &safety_ctx);
+    let precheck = if built.single_file_mode {
+        validate_single_file_target(&resolved, &safety_ctx)
+    } else {
+        validate_resolved_target(&resolved, &safety_ctx)
+    };
     if precheck.is_err() || !run_scan {
         return ForceCleanInspectResult {
             raw_target: raw_target.to_path_buf(),
             resolved_target: Some(resolved.resolved_norm.to_path_buf()),
             shortcut_path: resolved.shortcut_path,
-            target_dir: Some(built.target_dir),
+            target_dir: built.target_dir,
             located_match,
             main_exe: built.main_exe,
             pe_version_info: built.pe_version_info,
@@ -799,13 +920,59 @@ fn inspect_force_clean_impl(
         };
     }
 
-    let session = scan_and_evaluate(&built.virtual_app, &effective_scan_ctx, &safety_ctx, None);
+    let session = if built.single_file_mode {
+        let mut report = scan_leftovers(&built.virtual_app, &effective_scan_ctx);
+        if let Some(ref exe_path) = built.main_exe {
+            let exe_norm = normalize_path(exe_path).ok();
+            let already_listed = report.items.iter().any(|it| match &it.location {
+                LeftoverLocation::Path(p) => {
+                    exe_norm
+                        .as_ref()
+                        .is_some_and(|en| normalize_path(p).is_ok_and(|pn| pn == *en))
+                        || ordinal_eq(&p.to_string_lossy(), &exe_path.to_string_lossy())
+                }
+                _ => false,
+            });
+            if !already_listed && exe_path.is_file() {
+                let exe_name = exe_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("target.exe")
+                    .to_owned();
+                let size_bytes = fs::metadata(exe_path).map_or(0, |m| m.len());
+                report.items.insert(
+                    0,
+                    LeftoverItem {
+                        id: format!(
+                            "fc_single_{}",
+                            exe_path.to_string_lossy().to_ascii_lowercase()
+                        ),
+                        kind: LeftoverKind::File,
+                        location: LeftoverLocation::Path(exe_path.clone()),
+                        size_bytes,
+                        confidence: Confidence::Unknown,
+                        data_nature: DataNature::Unknown,
+                        evidence: vec![Evidence::ExecutableNameMatch { exe_name }],
+                    },
+                );
+            }
+        }
+        let evaluated = evaluate_leftovers(report.items, &safety_ctx);
+        LeftoverSession::new(
+            built.virtual_app.clone(),
+            evaluated,
+            report.elapsed,
+            report.skipped_reasons,
+        )
+    } else {
+        scan_and_evaluate(&built.virtual_app, &effective_scan_ctx, &safety_ctx, None)
+    };
 
     ForceCleanInspectResult {
         raw_target: raw_target.to_path_buf(),
         resolved_target: Some(resolved.resolved_norm.to_path_buf()),
         shortcut_path: resolved.shortcut_path,
-        target_dir: Some(built.target_dir),
+        target_dir: built.target_dir,
         located_match,
         main_exe: built.main_exe,
         pe_version_info: built.pe_version_info,
@@ -826,9 +993,10 @@ struct ResolvedInput {
 
 struct BuiltVirtualApp {
     virtual_app: InstalledApp,
-    target_dir: PathBuf,
+    target_dir: Option<PathBuf>,
     main_exe: Option<PathBuf>,
     pe_version_info: Option<PeVersionInfo>,
+    single_file_mode: bool,
 }
 
 struct LocateCandidate {
@@ -1010,55 +1178,264 @@ fn prelim_hard_gates(
 
 fn build_virtual_app_details(target_path: &Path) -> Result<BuiltVirtualApp, ForceCleanError> {
     let resolved = resolve_input_target(target_path)?;
-    build_virtual_app_from_resolved(&resolved)
+    build_virtual_app_from_resolved_with_blacklist(&resolved, None)
 }
 
-fn build_virtual_app_from_resolved(
+fn protected_system_tree_for_single_file(norm_file: &NormalizedPath) -> Option<&'static str> {
+    let comps = norm_file.components();
+    let lower_first = comps.get(1).map(|c| c.to_ascii_lowercase());
+    match lower_first.as_deref() {
+        Some("windows") => Some("Windows 系统目录"),
+        Some("system volume information") => Some("System Volume Information"),
+        Some("recovery") => Some("Windows Recovery"),
+        Some("boot") => Some("系统启动目录"),
+        Some("efi") => Some("EFI 系统分区目录"),
+        Some("programdata") => {
+            if comps.len() <= 3 {
+                Some("ProgramData 根目录")
+            } else {
+                None
+            }
+        }
+        Some("program files" | "program files (x86)") => {
+            if comps.len() <= 3 {
+                Some("Program Files 根目录")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn compact_alnum_lower(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(c))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn dir_identity_matches_exe(parent: &Path, exe: &Path, pe_info: Option<&PeVersionInfo>) -> bool {
+    let mut dir_candidates = Vec::new();
+    if let Some(inferred) = infer_app_name_from_dir_name(parent) {
+        dir_candidates.push(inferred);
+    }
+    if let Some(leaf) = parent.file_name().and_then(|n| n.to_str()) {
+        let stripped = strip_portable_and_version_tokens(leaf);
+        if !stripped.is_empty() {
+            dir_candidates.push(stripped);
+        }
+        dir_candidates.push(leaf.to_owned());
+    }
+
+    let mut exe_candidates = Vec::new();
+    if let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) {
+        let stripped = strip_portable_and_version_tokens(stem);
+        if !stripped.is_empty() {
+            exe_candidates.push(stripped);
+        }
+        exe_candidates.push(stem.to_owned());
+    }
+    if let Some(vi) = pe_info {
+        if let Some(p) = vi.product_name.as_deref().and_then(clean_pe_text_candidate) {
+            exe_candidates.push(p);
+        }
+        if let Some(d) = vi
+            .file_description
+            .as_deref()
+            .and_then(clean_pe_text_candidate)
+        {
+            exe_candidates.push(d);
+        }
+    }
+
+    for dc in &dir_candidates {
+        let dc_compact = compact_alnum_lower(dc);
+        if dc_compact.len() < 3 {
+            continue;
+        }
+        for ec in &exe_candidates {
+            let ec_compact = compact_alnum_lower(ec);
+            if ec_compact.len() < 3 {
+                continue;
+            }
+            if dc_compact == ec_compact
+                || dc_compact.contains(&ec_compact)
+                || ec_compact.contains(&dc_compact)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 判断给定 `parent` 目录是否是该 `.exe` 的专属安装/便携应用目录。
+///
+/// 只要父目录属于系统/已知目录、通用容器目录（如 `Downloads`/`下载`/`Work`/`Tools`）、
+/// 多软件混装目录、或者目录名与 `.exe`/PE 产品名毫无关联，一律返回 `false`，
+/// 禁止将父目录提升为 `InstallLocation`。
+fn is_dedicated_app_dir_for_exe(
+    parent: &Path,
+    exe: &Path,
+    pe_info: Option<&PeVersionInfo>,
+    blacklist: Option<&KnownFoldersBlacklist>,
+) -> bool {
+    let Ok(parent_norm) = normalize_path(parent) else {
+        return false;
+    };
+    if structural_system_root_label(&parent_norm).is_some() {
+        return false;
+    }
+    let default_bl;
+    let bl = match blacklist {
+        Some(b) => b,
+        None => {
+            default_bl = KnownFoldersBlacklist::capture_current();
+            &default_bl
+        }
+    };
+    if bl.check_path(&parent_norm).is_some() {
+        return false;
+    }
+    let whitelist = CoreWhitelist::new_builtin();
+    if whitelist.check_path(&parent_norm).is_some() {
+        return false;
+    }
+    let leaf_lower = parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if leaf_lower.is_empty()
+        || GENERIC_CONTAINER_NAMES.contains(&leaf_lower.as_str())
+        || COMMON_STOPWORDS.contains(&leaf_lower.as_str())
+    {
+        return false;
+    }
+    if infer_app_name_from_dir_name(parent).is_none() {
+        return false;
+    }
+    if !dir_identity_matches_exe(parent, exe, pe_info) {
+        return false;
+    }
+
+    // 用基于 .exe 和 PE 信息的临时 MatchTerms 检测该父目录是否为多软件混装目录。
+    let mut provisional_terms = MatchTerms::default();
+    if let Some(fname) = exe.file_name().and_then(|n| n.to_str()) {
+        provisional_terms.exe_names.push(fname.to_ascii_lowercase());
+    }
+    if let Some(stem) = exe.file_stem().and_then(|s| s.to_str())
+        && is_valid_match_term(stem)
+    {
+        provisional_terms.app_terms.push(stem.to_owned());
+    }
+    if let Some(vi) = pe_info {
+        if let Some(p) = vi.product_name.as_deref().and_then(clean_pe_text_candidate) {
+            provisional_terms.app_terms.push(p);
+        }
+        if let Some(c) = vi.company_name.as_deref().map(str::trim)
+            && is_valid_match_term(c)
+        {
+            provisional_terms.publisher_terms.push(c.to_owned());
+        }
+    }
+    detect_mixed_install_dir(parent, &provisional_terms).is_none()
+}
+
+fn is_single_file_exe_in_non_dedicated_dir(
+    norm_input: &NormalizedPath,
+    blacklist: Option<&KnownFoldersBlacklist>,
+) -> bool {
+    let p = norm_input.as_path();
+    let Ok(meta) = fs::symlink_metadata(p) else {
+        return false;
+    };
+    if meta.is_dir() {
+        return false;
+    }
+    let is_exe = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    if !is_exe {
+        return false;
+    }
+    let Some(parent) = p.parent() else {
+        return true;
+    };
+    let pe_info = extract_pe_version_info(p);
+    !is_dedicated_app_dir_for_exe(parent, p, pe_info.as_ref(), blacklist)
+}
+
+fn build_virtual_app_from_resolved_with_blacklist(
     resolved: &ResolvedInput,
+    blacklist: Option<&KnownFoldersBlacklist>,
 ) -> Result<BuiltVirtualApp, ForceCleanError> {
     let norm = &resolved.resolved_norm;
     let p = norm.as_path();
 
-    let (target_dir, main_exe) = match fs::symlink_metadata(p) {
-        Ok(meta) if meta.is_dir() => {
-            let exe = select_primary_exe_in_dir(p);
-            (p.to_path_buf(), exe)
-        }
-        Ok(_) => {
-            let is_exe = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
-            if !is_exe {
-                return Err(ForceCleanError::UnsupportedTargetType(
-                    norm.as_str().to_owned(),
-                ));
+    let (target_dir, main_exe, single_file_mode, missing_target_stem) =
+        match fs::symlink_metadata(p) {
+            Ok(meta) if meta.is_dir() => {
+                let exe = select_primary_exe_in_dir(p);
+                (Some(p.to_path_buf()), exe, false, None)
             }
-            let parent = p
-                .parent()
-                .ok_or_else(|| ForceCleanError::InvalidPath(norm.as_str().to_owned()))?;
-            (parent.to_path_buf(), Some(p.to_path_buf()))
-        }
-        Err(_) => {
-            // 若原输入为 .lnk，且其指向的 .exe 已丢失但所在安装目录仍存在，可降级以所在目录构建锚点。
-            if resolved.shortcut_path.is_some()
-                && let Some(parent) = p.parent()
-                && parent.is_dir()
-            {
-                let exe = select_primary_exe_in_dir(parent);
-                (parent.to_path_buf(), exe)
-            } else {
-                return Err(ForceCleanError::TargetNotFound(norm.as_str().to_owned()));
+            Ok(_) => {
+                let is_exe = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+                if !is_exe {
+                    return Err(ForceCleanError::UnsupportedTargetType(
+                        norm.as_str().to_owned(),
+                    ));
+                }
+                let parent = p
+                    .parent()
+                    .ok_or_else(|| ForceCleanError::InvalidPath(norm.as_str().to_owned()))?;
+                let pe_probe = extract_pe_version_info(p);
+                if is_dedicated_app_dir_for_exe(parent, p, pe_probe.as_ref(), blacklist) {
+                    (
+                        Some(parent.to_path_buf()),
+                        Some(p.to_path_buf()),
+                        false,
+                        None,
+                    )
+                } else {
+                    // 非专属/通用容器/混装目录下的单文件 .exe：绝不提升父目录为 InstallLocation，仅以单文件锚定。
+                    (None, Some(p.to_path_buf()), true, None)
+                }
             }
-        }
-    };
+            Err(_) => {
+                // 失效 .lnk 指向的 .exe 已不存在：严禁在父目录调用 `select_primary_exe_in_dir` 错抓其他兄弟 .exe；
+                // 仅当父目录经校验确为该缺失目标的专属应用目录时，才以目录锚点继续（且不挑选兄弟 .exe）。
+                if resolved.shortcut_path.is_some()
+                    && let Some(parent) = p.parent()
+                    && parent.is_dir()
+                    && is_dedicated_app_dir_for_exe(parent, p, None, blacklist)
+                {
+                    let stem = p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    (Some(parent.to_path_buf()), None, false, stem)
+                } else {
+                    return Err(ForceCleanError::TargetNotFound(norm.as_str().to_owned()));
+                }
+            }
+        };
 
     let pe_version_info = main_exe.as_deref().and_then(extract_pe_version_info);
-    let dir_inferred = infer_app_name_from_dir_name(&target_dir);
+    let dir_inferred = target_dir.as_deref().and_then(infer_app_name_from_dir_name);
     let exe_stem = main_exe
         .as_deref()
         .and_then(|ep| ep.file_stem())
         .and_then(|s| s.to_str())
+        .or(missing_target_stem.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .filter(|s| {
@@ -1093,7 +1470,9 @@ fn build_virtual_app_from_resolved(
         .unwrap_or_default();
 
     let raw_leaf = target_dir
-        .file_name()
+        .as_deref()
+        .and_then(|d| d.file_name())
+        .or_else(|| main_exe.as_deref().and_then(|e| e.file_stem()))
         .and_then(|n| n.to_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1113,7 +1492,16 @@ fn build_virtual_app_from_resolved(
         .map(|ep| format!("{},0", ep.display()))
         .unwrap_or_default();
 
-    let mut comment_parts = vec![format!("强制清理锚点目录：{}", target_dir.display())];
+    let mut comment_parts = if let Some(ref td) = target_dir {
+        vec![format!("强制清理锚点目录：{}", td.display())]
+    } else if let Some(ref ep) = main_exe {
+        vec![format!(
+            "单文件强制清理目标（不涉及父目录）：{}",
+            ep.display()
+        )]
+    } else {
+        vec!["强制清理目标".to_owned()]
+    };
     if let Some(desc) = &file_description {
         comment_parts.push(format!("PE 描述：{desc}"));
     }
@@ -1144,7 +1532,10 @@ fn build_virtual_app_from_resolved(
         version,
         install_date: String::new(),
         install_date_inferred: false,
-        install_location: target_dir.display().to_string(),
+        install_location: target_dir
+            .as_ref()
+            .map(|d| d.display().to_string())
+            .unwrap_or_default(),
         display_icon,
         size_kb: 0,
         uninstall_string: String::new(),
@@ -1157,7 +1548,11 @@ fn build_virtual_app_from_resolved(
         is_msi: false,
         flags: Default::default(),
         source_kind: SourceKind::Portable,
-        source_badges: vec!["强制清理".to_owned()],
+        source_badges: vec![if single_file_mode {
+            "单文件强制清理".to_owned()
+        } else {
+            "强制清理".to_owned()
+        }],
         package_id: String::new(),
         signature_status: Default::default(),
         signature_signer: String::new(),
@@ -1171,6 +1566,7 @@ fn build_virtual_app_from_resolved(
         target_dir,
         main_exe,
         pe_version_info,
+        single_file_mode,
     })
 }
 

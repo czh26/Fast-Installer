@@ -88,6 +88,8 @@ pub enum NoiseCategory {
     OneDrive,
     /// Windows Search 索引数据库。
     WindowsSearch,
+    /// 用户个人数据目录（下载/图片/音乐/视频以及桌面/开始菜单中的非快捷方式文件）。
+    UserPersonalDir,
     /// 用户自定义的噪音过滤规则。
     Custom,
 }
@@ -106,6 +108,7 @@ impl NoiseCategory {
             Self::Defender => "Windows Defender",
             Self::OneDrive => "OneDrive 缓存",
             Self::WindowsSearch => "Windows Search 索引",
+            Self::UserPersonalDir => "用户个人目录文件",
             Self::Custom => "自定义噪音规则",
         }
     }
@@ -420,6 +423,40 @@ fn default_noise_rules() -> Vec<NoiseRule> {
             enabled: true,
             description: "过滤用户 LocalAppData\\Temp 临时文件".to_owned(),
         },
+        NoiseRule {
+            id: "builtin.user_downloads".to_owned(),
+            category: NoiseCategory::UserPersonalDir,
+            matcher: NoiseMatcher::PathSubstring(r"\downloads\".to_owned()),
+            is_temp: false,
+            enabled: true,
+            description: "排除用户 Downloads 下载目录，避免安装期间浏览器下载文件混入追踪日志"
+                .to_owned(),
+        },
+        NoiseRule {
+            id: "builtin.user_pictures".to_owned(),
+            category: NoiseCategory::UserPersonalDir,
+            matcher: NoiseMatcher::PathSubstring(r"\pictures\".to_owned()),
+            is_temp: false,
+            enabled: true,
+            description: "排除用户 Pictures 图片目录，避免安装期间截图/图片写入混入追踪日志"
+                .to_owned(),
+        },
+        NoiseRule {
+            id: "builtin.user_music".to_owned(),
+            category: NoiseCategory::UserPersonalDir,
+            matcher: NoiseMatcher::PathSubstring(r"\music\".to_owned()),
+            is_temp: false,
+            enabled: true,
+            description: "排除用户 Music 音乐目录".to_owned(),
+        },
+        NoiseRule {
+            id: "builtin.user_videos".to_owned(),
+            category: NoiseCategory::UserPersonalDir,
+            matcher: NoiseMatcher::PathSubstring(r"\videos\".to_owned()),
+            is_temp: false,
+            enabled: true,
+            description: "排除用户 Videos 视频目录".to_owned(),
+        },
     ]
 }
 
@@ -492,7 +529,23 @@ pub fn classify_path_noise(path: &Path, cfg: &NoiseFilterConfig) -> Option<Noise
         }
     }
 
-    // 3) 检查显式规则表。
+    // 3) 桌面与开始菜单中仅保留 `.lnk` / `.url` 快捷方式（及菜单文件夹），排除安装窗口期用户顺手保存到桌面的普通个人文件。
+    if cfg.filter_system_and_browser_noise
+        && (norm.contains(r"\desktop\") || norm.contains(r"\start menu\"))
+        && let Some(leaf) = norm.rsplit('\\').next()
+        && leaf.contains('.')
+        && !leaf.ends_with(".lnk")
+        && !leaf.ends_with(".url")
+    {
+        return Some(NoiseMatch {
+            rule_id: "builtin.desktop_or_startmenu_non_shortcut".to_owned(),
+            category: NoiseCategory::UserPersonalDir,
+            is_temp: false,
+            filtered: true,
+        });
+    }
+
+    // 4) 检查显式规则表。
     for rule in &cfg.rules {
         if !rule.enabled {
             continue;
@@ -1238,7 +1291,7 @@ pub fn finish_trace(
         .map(|d| d.drive.to_ascii_uppercase())
         .collect();
 
-    let (file_changes, filtered_noise_count, unresolved_deleted_count) =
+    let (file_changes, mut filtered_noise_count, unresolved_deleted_count) =
         merge_and_filter_file_changes(
             &usn_deltas,
             watch_report.as_ref(),
@@ -1248,10 +1301,15 @@ pub fn finish_trace(
             &opts.noise_filter,
         );
 
-    let reg_changes: Vec<TraceRegChange> = reg_diff
-        .changes
-        .iter()
-        .map(|c| TraceRegChange {
+    let mut reg_changes = Vec::with_capacity(reg_diff.changes.len());
+    for c in &reg_diff.changes {
+        if opts.noise_filter.filter_system_and_browser_noise
+            && is_noisy_trace_registry_path(&c.key_path)
+        {
+            filtered_noise_count += 1;
+            continue;
+        }
+        reg_changes.push(TraceRegChange {
             hive: c.hive,
             view: c.view,
             key_path: c.key_path.clone(),
@@ -1259,8 +1317,8 @@ pub fn finish_trace(
             action: c.action,
             is_hotspot: c.is_hotspot,
             full_path: c.full_path.clone(),
-        })
-        .collect();
+        });
+    }
 
     // 5) 评估分卷状态与整次追踪完整性等级
     let mut volume_statuses = Vec::with_capacity(usn_deltas.len());
@@ -1436,7 +1494,7 @@ fn build_installer_command_spec(opts: &TraceOptions) -> CommandSpec {
         } else {
             format!("/i \"{path_str}\" {extra}")
         };
-        ("msiexec.exe".to_owned(), msi_params)
+        (resolve_system32_msiexec(), msi_params)
     } else {
         (
             opts.installer_path.to_string_lossy().into_owned(),
@@ -1856,31 +1914,101 @@ fn resolve_app_metadata(
             meta.app_name = fallback_app_name(opts, Some(&meta.uninstall_key_name));
         }
         if meta.install_location.trim().is_empty() {
-            meta.install_location = infer_install_location_from_files(file_changes);
+            meta.install_location = infer_install_location_from_files(
+                file_changes,
+                opts,
+                pre_apps,
+                Some(&meta.app_name),
+            );
         }
         return meta;
     }
 
     // 1b) 若未捕获到 Uninstall 注册表新增（例如 MSIX/Store/便携注册），比对安装前后软件列表差量。
+    //     排除安装前已存在相同 `key_name` / `install_location` 的已有软件（防止后台自动更新误归因）。
     if let Some(after_apps) = post_apps {
         let pre_ids: HashSet<String> = pre_apps
             .iter()
             .filter(|a| !a.registry_path.trim().is_empty())
             .map(|a| a.registry_path.to_ascii_lowercase())
             .collect();
+        let pre_keys: HashSet<String> = pre_apps
+            .iter()
+            .filter(|a| !a.key_name.trim().is_empty())
+            .map(|a| a.key_name.trim().to_ascii_lowercase())
+            .collect();
         let pre_names: HashSet<String> = pre_apps
             .iter()
+            .filter(|a| !a.name.trim().is_empty())
             .map(|a| a.name.trim().to_ascii_lowercase())
             .collect();
+        let pre_locs: HashSet<String> = pre_apps
+            .iter()
+            .filter(|a| !a.install_location.trim().is_empty())
+            .map(|a| normalize_str_lower(&a.install_location))
+            .collect();
 
-        if let Some(new_app) = after_apps.iter().find(|a| {
-            (!a.registry_path.trim().is_empty()
-                && !pre_ids.contains(&a.registry_path.to_ascii_lowercase()))
-                || (!a.name.trim().is_empty()
-                    && !pre_names.contains(&a.name.trim().to_ascii_lowercase()))
-        }) {
+        let stem_hint = opts
+            .installer_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let app_hint_lower = opts
+            .app_name_hint
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+
+        let mut best_new: Option<(i32, &InstalledApp)> = None;
+        for a in after_apps {
+            let reg_lower = a.registry_path.trim().to_ascii_lowercase();
+            let key_lower = a.key_name.trim().to_ascii_lowercase();
+            let name_lower = a.name.trim().to_ascii_lowercase();
+            let loc_lower = normalize_str_lower(&a.install_location);
+
+            // 若 registry_path / key_name / name / install_location 任一已在安装前存在，视为既有软件版本变更而非本次新装。
+            if (!reg_lower.is_empty() && pre_ids.contains(&reg_lower))
+                || (!key_lower.is_empty() && pre_keys.contains(&key_lower))
+                || (!name_lower.is_empty() && pre_names.contains(&name_lower))
+                || (!loc_lower.is_empty() && pre_locs.contains(&loc_lower))
+            {
+                continue;
+            }
+            if reg_lower.is_empty() && name_lower.is_empty() {
+                continue;
+            }
+
+            let mut score = 0i32;
+            if !loc_lower.is_empty()
+                && file_changes.iter().any(|ch| {
+                    ch.action == TraceFileAction::Created
+                        && is_equal_or_under_lower(&normalize_path_lower(&ch.path), &loc_lower)
+                })
+            {
+                score += 100;
+            }
+            if !app_hint_lower.is_empty()
+                && (name_lower.contains(&app_hint_lower) || app_hint_lower.contains(&name_lower))
+            {
+                score += 50;
+            }
+            if !stem_hint.is_empty()
+                && name_lower
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|tok| tok.len() >= 3 && stem_hint.contains(tok))
+            {
+                score += 30;
+            }
+            if best_new.is_none_or(|(best_score, _)| score > best_score) {
+                best_new = Some((score, a));
+            }
+        }
+
+        if let Some((_, new_app)) = best_new {
             let install_location = if new_app.install_location.trim().is_empty() {
-                infer_install_location_from_files(file_changes)
+                infer_install_location_from_files(file_changes, opts, pre_apps, Some(&new_app.name))
             } else {
                 new_app.install_location.clone()
             };
@@ -1908,12 +2036,14 @@ fn resolve_app_metadata(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "installer".to_owned());
 
+    let inferred_loc =
+        infer_install_location_from_files(file_changes, opts, pre_apps, Some(&fallback_name));
     ResolvedAppMeta {
         app_id: format!("installer::{stem}"),
         app_name: fallback_name,
         publisher: String::new(),
         version: String::new(),
-        install_location: infer_install_location_from_files(file_changes),
+        install_location: inferred_loc,
         uninstall_key_name: String::new(),
     }
 }
@@ -1983,8 +2113,137 @@ fn fallback_app_name(opts: &TraceOptions, key_name: Option<&str>) -> String {
         .unwrap_or_else(|| "已追踪安装应用".to_owned())
 }
 
-fn infer_install_location_from_files(file_changes: &[TraceFileChange]) -> String {
-    // 优先寻找位于 Program Files / AppData / ProgramData 且新建了 `.exe` 的目录。
+fn is_noisy_trace_registry_path(key_path: &str) -> bool {
+    let lower = key_path.trim().replace('/', "\\").to_ascii_lowercase();
+    const NOISY_SUBSTRINGS: &[&str] = &[
+        r"\muicache",
+        r"\explorer\recentdocs",
+        r"\bagmru",
+        r"\shell\bags",
+        r"\windows search",
+        r"\sessioninfo\",
+        r"\explorer\userassist",
+        r"\explorer\typedpaths",
+        r"\explorer\comdlg32\",
+        r"\explorer\featureusage",
+        r"\cloudstore\",
+        r"\bam\state\usersettings",
+        r"\dam\state\usersettings",
+    ];
+    NOISY_SUBSTRINGS.iter().any(|pat| lower.contains(pat))
+}
+
+fn resolve_system32_msiexec() -> String {
+    if let Some(sys_root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("windir")) {
+        let candidate = PathBuf::from(sys_root).join("System32").join("msiexec.exe");
+        if candidate.is_file() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    "msiexec.exe".to_owned()
+}
+
+fn infer_install_location_from_files(
+    file_changes: &[TraceFileChange],
+    opts: &TraceOptions,
+    pre_apps: &[InstalledApp],
+    app_name_hint: Option<&str>,
+) -> String {
+    let blacklist = crate::safety::KnownFoldersBlacklist::capture_current();
+    let whitelist = crate::safety::CoreWhitelist::new_builtin();
+    let pre_locs: HashSet<String> = pre_apps
+        .iter()
+        .filter(|a| !a.install_location.trim().is_empty())
+        .map(|a| normalize_str_lower(&a.install_location))
+        .collect();
+
+    let mut hint_tokens: Vec<String> = Vec::new();
+    if let Some(stem) = opts.installer_path.file_stem().and_then(|s| s.to_str()) {
+        for tok in stem.split(|c: char| !c.is_alphanumeric()) {
+            let t = tok.to_ascii_lowercase();
+            if t.len() >= 3
+                && !matches!(
+                    t.as_str(),
+                    "setup" | "install" | "installer" | "win64" | "win32" | "x64" | "x86"
+                )
+            {
+                hint_tokens.push(t);
+            }
+        }
+    }
+    if let Some(h) = app_name_hint {
+        for tok in h.split(|c: char| !c.is_alphanumeric()) {
+            let t = tok.to_ascii_lowercase();
+            if t.len() >= 3 {
+                hint_tokens.push(t);
+            }
+        }
+    }
+
+    let is_candidate_dir_safe = |dir: &Path| -> bool {
+        let norm_lower = normalize_path_lower(dir);
+        if norm_lower.is_empty() || pre_locs.contains(&norm_lower) {
+            return false;
+        }
+        if crate::leftovers::is_unsafe_substring_anchor(dir) {
+            return false;
+        }
+        if crate::safety::verify_path_against_guards(dir, &blacklist, &whitelist).is_err() {
+            return false;
+        }
+        let leaf = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        !matches!(
+            leaf.as_str(),
+            "downloads"
+                | "download"
+                | "下载"
+                | "desktop"
+                | "桌面"
+                | "documents"
+                | "文档"
+                | "pictures"
+                | "music"
+                | "videos"
+                | "temp"
+                | "tmp"
+                | "work"
+                | "tools"
+                | "software"
+                | "programs"
+                | "start menu"
+                | "windows"
+                | "system32"
+        )
+    };
+
+    let score_dir = |dir: &Path, has_exe: bool| -> i32 {
+        let lower = normalize_path_lower(dir);
+        let mut score = if has_exe { 50 } else { 10 };
+        if lower.contains(r"\program files\")
+            || lower.contains(r"\program files (x86)\")
+            || lower.contains(r"\appdata\local\programs\")
+            || lower.contains(r"\programdata\")
+        {
+            score += 40;
+        }
+        let leaf = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if hint_tokens.iter().any(|t| leaf.contains(t.as_str())) {
+            score += 60;
+        }
+        score
+    };
+
+    // 优先寻找位于标准安装根或命中安装器名称特征、且新建了 `.exe` 的安全目录。
+    let mut best: Option<(i32, String)> = None;
     for ch in file_changes {
         if !ch.is_dir
             && ch.action == TraceFileAction::Created
@@ -1994,17 +2253,32 @@ fn infer_install_location_from_files(file_changes: &[TraceFileChange]) -> String
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
             && let Some(parent) = ch.path.parent()
+            && is_candidate_dir_safe(parent)
         {
-            return parent.to_string_lossy().into_owned();
+            let sc = score_dir(parent, true);
+            if best.as_ref().is_none_or(|(b, _)| sc > *b) {
+                best = Some((sc, parent.to_string_lossy().into_owned()));
+            }
         }
     }
-    // 次优：找最先新建的目录。
+    if let Some((_, dir)) = best {
+        return dir;
+    }
+
+    // 次优：找最匹配新建的安全目录（仅接受位于标准安装根或命中特征词的目录，绝不误认任意无关目录）。
     for ch in file_changes {
-        if ch.is_dir && ch.action == TraceFileAction::Created && ch.exists_after_trace {
-            return ch.path.to_string_lossy().into_owned();
+        if ch.is_dir
+            && ch.action == TraceFileAction::Created
+            && ch.exists_after_trace
+            && is_candidate_dir_safe(&ch.path)
+        {
+            let sc = score_dir(&ch.path, false);
+            if sc >= 50 && best.as_ref().is_none_or(|(b, _)| sc > *b) {
+                best = Some((sc, ch.path.to_string_lossy().into_owned()));
+            }
         }
     }
-    String::new()
+    best.map(|(_, dir)| dir).unwrap_or_default()
 }
 
 /// 将任意 `app_id`（例如含反斜杠与大括号的注册表路径）转义为无碰撞的安全文件名主干。
@@ -2243,9 +2517,31 @@ fn trace_matches_app(log: &TraceLog, app: &InstalledApp) -> bool {
             return true;
         }
     }
+    // 若双方都带有明确的注册表 Uninstall 键名或路径且明确冲突，禁止仅凭相同 install_location 误关联到其它软件。
+    if !app.key_name.trim().is_empty()
+        && !log.uninstall_key_name.trim().is_empty()
+        && !log
+            .uninstall_key_name
+            .eq_ignore_ascii_case(app.key_name.trim())
+    {
+        return false;
+    }
+    let log_has_real_reg_id = !log.app_id.trim().is_empty()
+        && !log.app_id.starts_with("installer::")
+        && !log.app_id.starts_with("app::");
+    if !app.registry_path.trim().is_empty()
+        && log_has_real_reg_id
+        && !log.app_id.eq_ignore_ascii_case(app.registry_path.trim())
+    {
+        return false;
+    }
+
     let app_loc = normalize_str_lower(&app.install_location);
     let log_loc = normalize_str_lower(&log.install_location);
-    !app_loc.is_empty() && !log_loc.is_empty() && app_loc == log_loc
+    !app_loc.is_empty()
+        && !log_loc.is_empty()
+        && app_loc == log_loc
+        && !crate::leftovers::is_unsafe_substring_anchor(Path::new(&app.install_location))
 }
 
 fn read_trace_log_file(path: &Path) -> Option<TraceLog> {

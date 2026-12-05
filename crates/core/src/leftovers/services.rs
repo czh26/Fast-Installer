@@ -8,6 +8,7 @@
 //!   `ControlService(SERVICE_CONTROL_STOP)` 并等待停止 → `DeleteService`（支持提权 Worker）；
 //! - 还原：从备份恢复服务注册表键并提示需要重启系统后生效。
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,12 +21,14 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::DELETE;
 use windows::Win32::System::Services::{
-    CloseServiceHandle, ControlService, DeleteService, ENUM_SERVICE_STATUS_PROCESSW,
-    ENUM_SERVICE_TYPE, EnumServicesStatusExW, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW,
-    QueryServiceConfig2W, QueryServiceConfigW, QueryServiceStatusEx, SC_ENUM_PROCESS_INFO,
-    SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SC_STATUS_PROCESS_INFO,
-    SERVICE_CONFIG_DESCRIPTION, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_DRIVER,
-    SERVICE_FILE_SYSTEM_DRIVER, SERVICE_KERNEL_DRIVER, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS,
+    CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
+    ENUM_SERVICE_STATUS_PROCESSW, ENUM_SERVICE_TYPE, EnumServicesStatusExW, OpenSCManagerW,
+    OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfig2W, QueryServiceConfigW,
+    QueryServiceStatusEx, SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_CONNECT,
+    SC_MANAGER_CREATE_SERVICE, SC_MANAGER_ENUMERATE_SERVICE, SC_STATUS_PROCESS_INFO,
+    SERVICE_ALL_ACCESS, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW,
+    SERVICE_DRIVER, SERVICE_ERROR, SERVICE_ERROR_NORMAL, SERVICE_FILE_SYSTEM_DRIVER,
+    SERVICE_KERNEL_DRIVER, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_START_TYPE,
     SERVICE_STATE_ALL, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED,
     SERVICE_WIN32,
 };
@@ -86,6 +89,12 @@ pub struct ServiceBackupSnapshot {
     pub is_driver: bool,
     /// 原二进制路径。
     pub binary_path: String,
+    /// 原启动类型（`SERVICE_AUTO_START` / `SERVICE_DEMAND_START` 等，供 `CreateServiceW` 实时重建 SCM 条目）。
+    #[serde(default)]
+    pub start_type: Option<u32>,
+    /// 原错误控制级别（`SERVICE_ERROR_NORMAL` 等）。
+    #[serde(default)]
+    pub error_control: Option<u32>,
     /// 关联的 `HKLM\SYSTEM\CurrentControlSet\Services\<name>` 注册表备份索引。
     pub reg_backup: RegBackupArtifact,
 }
@@ -345,7 +354,7 @@ pub(crate) fn scan_services(
             continue;
         };
 
-        let Some((cfg_type, raw_binary_path, cfg_display_name)) =
+        let Some((cfg_type, _start_type, _error_control, raw_binary_path, cfg_display_name)) =
             query_service_config_readonly(svc_guard.raw())
         else {
             continue;
@@ -508,7 +517,7 @@ pub(crate) fn enum_all_services(scm: SC_HANDLE) -> Result<Vec<EnumeratedService>
     Ok(out)
 }
 
-fn query_service_config_readonly(svc: SC_HANDLE) -> Option<(u32, String, String)> {
+fn query_service_config_readonly(svc: SC_HANDLE) -> Option<(u32, u32, u32, String, String)> {
     let mut bytes_needed = 0u32;
     // SAFETY: 首次传入 `None` 与 `0` 仅探测所需字节长度。
     let first = unsafe { QueryServiceConfigW(svc, None, 0, &mut bytes_needed) };
@@ -531,9 +540,145 @@ fn query_service_config_readonly(svc: SC_HANDLE) -> Option<(u32, String, String)
     // SAFETY: `QueryServiceConfigW` 成功填充了 `QUERY_SERVICE_CONFIGW` 及尾部字符串池。
     let cfg = unsafe { &*cfg_ptr };
     let service_type = cfg.dwServiceType.0;
+    let start_type = cfg.dwStartType.0;
+    let error_control = cfg.dwErrorControl.0;
     let binary_path = pwstr_to_string(cfg.lpBinaryPathName);
     let display_name = pwstr_to_string(cfg.lpDisplayName);
-    Some((service_type, binary_path, display_name))
+    Some((
+        service_type,
+        start_type,
+        error_control,
+        binary_path,
+        display_name,
+    ))
+}
+
+/// 实时只读查询单个服务的 `(dwStartType, dwErrorControl)`，用于安全引擎阻断 Boot/System/Severe/Critical 驱动服务。
+pub(crate) fn query_service_boot_risk(service_name: &str) -> Option<(u32, u32)> {
+    let clean = service_name.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    // SAFETY: 仅请求只读连接权限。
+    let raw_scm =
+        unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }.ok()?;
+    let scm = ScHandleGuard::from_handle(raw_scm)?;
+    let svc_h = HSTRING::from(clean);
+    // SAFETY: 仅请求只读配置查询权限。
+    let raw_svc = unsafe { OpenServiceW(scm.raw(), &svc_h, SERVICE_QUERY_CONFIG) }.ok()?;
+    let svc = ScHandleGuard::from_handle(raw_svc)?;
+    let (_, start_type, error_control, _, _) = query_service_config_readonly(svc.raw())?;
+    Some((start_type, error_control))
+}
+
+/// 收集注册表 `HKLM\SYSTEM\CurrentControlSet\Control\Class\*` 下所有注册为 `UpperFilters` / `LowerFilters` 的驱动名（全小写）。
+pub(crate) fn collect_pnp_class_filter_drivers() -> HashSet<String> {
+    let mut filters = HashSet::new();
+    let Ok(class_root) = LOCAL_MACHINE
+        .options()
+        .read()
+        .open(r"SYSTEM\CurrentControlSet\Control\Class")
+    else {
+        return filters;
+    };
+    let Ok(subkeys) = class_root.keys() else {
+        return filters;
+    };
+    for sub in subkeys.take(1024) {
+        let Ok(sub_key) = class_root.options().read().open(&sub) else {
+            continue;
+        };
+        for val_name in ["UpperFilters", "LowerFilters"] {
+            for drv in read_multi_sz_strings(&sub_key, val_name) {
+                let lower = drv.trim().to_ascii_lowercase();
+                if !lower.is_empty() {
+                    filters.insert(lower);
+                }
+            }
+        }
+    }
+    filters
+}
+
+fn read_multi_sz_strings(key: &Key, value_name: &str) -> Vec<String> {
+    let Ok(val) = key.get_value(value_name) else {
+        return Vec::new();
+    };
+    let raw = val.to_vec();
+    if raw.len() < 2 {
+        return Vec::new();
+    }
+    let (chunks, _) = raw.as_chunks::<2>();
+    let units: Vec<u16> = chunks.iter().map(|c| u16::from_le_bytes(*c)).collect();
+    let mut out = Vec::new();
+    for slice in units.split(|&u| u == 0) {
+        if !slice.is_empty() {
+            let s = String::from_utf16_lossy(slice).trim().to_owned();
+            if !s.is_empty() {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+/// 收集当前 SCM 中全部已注册内核/文件系统驱动服务（`Type == 1 || Type == 2`）的 `.sys` 规范化路径（小写）-> 服务名映射，
+/// 防止安全引擎放行删除仍被活动驱动服务引用的 `.sys` 文件或所在目录。
+pub(crate) fn collect_all_registered_driver_binaries() -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let system_root = default_system_root();
+
+    // SAFETY: 仅请求只读枚举权限 `SC_MANAGER_ENUMERATE_SERVICE`。
+    let Ok(raw_scm) =
+        (unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ENUMERATE_SERVICE) })
+    else {
+        return out;
+    };
+    let Some(scm) = ScHandleGuard::from_handle(raw_scm) else {
+        return out;
+    };
+    let Ok(services) = enum_all_services(scm.raw()) else {
+        return out;
+    };
+
+    for svc_entry in services {
+        if !is_driver_service_type(svc_entry.service_type) {
+            continue;
+        }
+        let svc_h = HSTRING::from(svc_entry.service_name.as_str());
+        // SAFETY: 仅请求只读配置查询权限。
+        let Ok(raw_svc) = (unsafe { OpenServiceW(scm.raw(), &svc_h, SERVICE_QUERY_CONFIG) }) else {
+            continue;
+        };
+        let Some(svc_guard) = ScHandleGuard::from_handle(raw_svc) else {
+            continue;
+        };
+        let Some((cfg_type, _, _, raw_binary_path, _)) =
+            query_service_config_readonly(svc_guard.raw())
+        else {
+            continue;
+        };
+        let effective_type = if cfg_type != 0 {
+            cfg_type
+        } else {
+            svc_entry.service_type
+        };
+        if !is_driver_service_type(effective_type) {
+            continue;
+        }
+        if let Some(parsed) = parse_service_image_path(&raw_binary_path, &system_root) {
+            let norm_lc = parsed
+                .executable_path
+                .to_string_lossy()
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            if !norm_lc.is_empty() {
+                out.entry(norm_lc).or_insert(svc_entry.service_name);
+            }
+        }
+    }
+
+    out
 }
 
 fn query_service_description_readonly(svc: SC_HANDLE) -> String {
@@ -621,12 +766,16 @@ pub(crate) fn backup_and_delete_service(
         if should_backup {
             // 优先经由 Worker 备份服务注册表键树（Worker 持有 SeBackupPrivilege 可同时导出 .hiv 与可读 .reg）
             let art = backup_service_registry_key(user_ctx, clean_name, backup_dir, stem, Some(c))?;
+            let (captured_start, captured_err_ctrl) =
+                query_service_start_and_error_control(clean_name);
             let snap = ServiceBackupSnapshot {
                 service_name: clean_name.to_owned(),
                 display_name: display_name.to_owned(),
                 service_type,
                 is_driver,
                 binary_path: binary_path.to_owned(),
+                start_type: captured_start,
+                error_control: captured_err_ctrl,
                 reg_backup: art.clone(),
             };
             let svc_snap_path = backup_dir.join(format!("{stem}.svc.json"));
@@ -669,12 +818,15 @@ pub(crate) fn backup_and_delete_service(
     let mut snap_path_out: Option<PathBuf> = None;
     if should_backup {
         let art = backup_service_registry_key(user_ctx, clean_name, backup_dir, stem, None)?;
+        let (captured_start, captured_err_ctrl) = query_service_start_and_error_control(clean_name);
         let snap = ServiceBackupSnapshot {
             service_name: clean_name.to_owned(),
             display_name: display_name.to_owned(),
             service_type,
             is_driver,
             binary_path: binary_path.to_owned(),
+            start_type: captured_start,
+            error_control: captured_err_ctrl,
             reg_backup: art.clone(),
         };
         let svc_snap_path = backup_dir.join(format!("{stem}.svc.json"));
@@ -776,7 +928,8 @@ pub fn stop_and_delete_service_local(
     }
 }
 
-/// 从隔离区 `.svc.json` 快照还原服务注册表键（并明确告知需重启生效）。
+/// 从隔离区 `.svc.json` 快照还原服务（已提权且服务未在 SCM 注册时优先通过 `CreateServiceW` 实时重建，
+/// 再非破坏性合并写回扩展子键；无权限或无法实时创建时回退注册表写回并提示重启生效）。
 pub(crate) fn restore_service_from_snapshot(
     user_ctx: &UserContext,
     snapshot_path: &Path,
@@ -785,47 +938,121 @@ pub(crate) fn restore_service_from_snapshot(
 ) -> Result<crate::quarantine::RegRestoreOutcome, QuarantineError> {
     let bytes = std::fs::read(crate::quarantine::to_win32_long_path(snapshot_path))?;
     let snap: ServiceBackupSnapshot = serde_json::from_slice(&bytes)?;
-    restore_service_registry_key(
+
+    // 若当前进程已提权且 SCM 中尚无此服务，先经由 CreateServiceW 在内存中实时注册，再合并写回 Parameters 等扩展子键。
+    let created_live = if is_current_process_elevated()
+        && !check_service_exists(&snap.service_name).unwrap_or(true)
+        && !snap.binary_path.trim().is_empty()
+    {
+        try_create_service_in_scm_local(&snap).is_ok()
+    } else {
+        false
+    };
+
+    let effective_policy = if created_live {
+        ConflictPolicy::Overwrite
+    } else {
+        conflict_policy
+    };
+    let res = restore_service_registry_key(
         user_ctx,
         &snap.service_name,
         &snap.reg_backup,
-        conflict_policy,
+        effective_policy,
         client,
-    )
+    )?;
+    if created_live && let crate::quarantine::RegRestoreOutcome::Restored { .. } = res {
+        return Ok(crate::quarantine::RegRestoreOutcome::Restored {
+            method: format!(
+                "CreateServiceW 实时重建服务 {} 并合并恢复扩展配置键（无需重启即可识别）",
+                snap.service_name
+            ),
+        });
+    }
+    Ok(res)
 }
 
-/// 供提权 Worker 执行 [`Request::DeleteService`]。
+fn query_service_start_and_error_control(service_name: &str) -> (Option<u32>, Option<u32>) {
+    // SAFETY: 只读连接本地 SCM 查询启动类型与错误控制位。
+    let Ok(raw_scm) =
+        (unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) })
+    else {
+        return (None, None);
+    };
+    let Some(scm) = ScHandleGuard::from_handle(raw_scm) else {
+        return (None, None);
+    };
+    let svc_h = HSTRING::from(service_name);
+    // SAFETY: 只读查询配置。
+    let Ok(raw_svc) = (unsafe { OpenServiceW(scm.raw(), &svc_h, SERVICE_QUERY_CONFIG) }) else {
+        return (None, None);
+    };
+    let Some(svc) = ScHandleGuard::from_handle(raw_svc) else {
+        return (None, None);
+    };
+    query_service_config_readonly(svc.raw())
+        .map(|(_, start_type, error_control, _, _)| (Some(start_type), Some(error_control)))
+        .unwrap_or((None, None))
+}
+
+fn try_create_service_in_scm_local(snap: &ServiceBackupSnapshot) -> Result<(), QuarantineError> {
+    let clean_name = validate_service_name(&snap.service_name)?;
+    // SAFETY: 连接本地 SCM 请求创建服务权限。
+    let raw_scm =
+        unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CREATE_SERVICE) }
+            .map_err(|e| QuarantineError::from_win32_error("OpenSCManagerW(CREATE)", e))?;
+    let scm = ScHandleGuard::from_handle(raw_scm).ok_or_else(|| QuarantineError::Win32 {
+        context: "OpenSCManagerW(CREATE)",
+        code: 0,
+        message: "返回无效 SCM 句柄".to_owned(),
+    })?;
+
+    let svc_name_h = HSTRING::from(clean_name);
+    let disp_h = HSTRING::from(if snap.display_name.trim().is_empty() {
+        clean_name
+    } else {
+        snap.display_name.as_str()
+    });
+    let bin_h = HSTRING::from(snap.binary_path.as_str());
+    let svc_type = if snap.service_type == 0 {
+        0x0000_0010 // SERVICE_WIN32_OWN_PROCESS
+    } else {
+        snap.service_type
+    };
+    // 还原时默认采用需求启动（3）或原启动类型（仅限非 Boot/System 危险类型），避免刚还原就引发启动异常。
+    let start_type = snap.start_type.unwrap_or(3).max(2);
+    let error_control = snap.error_control.unwrap_or(SERVICE_ERROR_NORMAL.0);
+
+    // SAFETY: 所有宽字符串句柄在本调用期间保持存活，返回的句柄立即交由 ScHandleGuard 释放。
+    let raw_svc = unsafe {
+        CreateServiceW(
+            scm.raw(),
+            &svc_name_h,
+            &disp_h,
+            SERVICE_ALL_ACCESS,
+            ENUM_SERVICE_TYPE(svc_type),
+            SERVICE_START_TYPE(start_type),
+            SERVICE_ERROR(error_control),
+            &bin_h,
+            PCWSTR::null(),
+            None,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            PCWSTR::null(),
+        )
+    }
+    .map_err(|e| QuarantineError::from_win32_error("CreateServiceW", e))?;
+    let _guard = ScHandleGuard::from_handle(raw_svc);
+    Ok(())
+}
+
+/// 供提权 Worker 执行 [`Request::DeleteService`]（统一委托至带完整 SCM 纵深校验的 `quarantine::worker_exec_delete_service`）。
 pub fn worker_exec_delete_service(
     service_name: &str,
     stop_timeout_ms: u64,
     dry_run: bool,
 ) -> Result<Response, crate::ipc::IpcError> {
-    let clean_name = validate_service_name(service_name)
-        .map_err(|e| crate::ipc::IpcError::InvalidArgument(format!("服务名称非法：{e}")))?;
-    if dry_run {
-        let exists = check_service_exists(clean_name).unwrap_or(false);
-        return Ok(Response::ServiceOpResult {
-            succeeded: true,
-            marked_for_reboot: false,
-            message: format!("[演练模式] 将停止并删除服务 \"{clean_name}\"（当前存在={exists}）"),
-        });
-    }
-    match stop_and_delete_service_local(clean_name, stop_timeout_ms) {
-        Ok(marked_for_reboot) => Ok(Response::ServiceOpResult {
-            succeeded: true,
-            marked_for_reboot,
-            message: if marked_for_reboot {
-                format!("服务 \"{clean_name}\" 已停止并标记删除（需重启后彻底释放）")
-            } else {
-                format!("服务 \"{clean_name}\" 已停止并删除")
-            },
-        }),
-        Err(err) => Ok(Response::ServiceOpResult {
-            succeeded: false,
-            marked_for_reboot: false,
-            message: err.to_string(),
-        }),
-    }
+    crate::quarantine::worker_exec_delete_service(service_name, stop_timeout_ms, dry_run)
 }
 
 /// 检测服务当前在系统中是否仍然存在（用于还原前冲突检查）。

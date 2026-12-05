@@ -21,7 +21,8 @@ pub use classifier::{
 pub use path_guard::{
     BlacklistHit, KnownFoldersBlacklist, MIXED_UNRELATED_EXES_THRESHOLD,
     MIXED_UNRELATED_SUBDIRS_THRESHOLD, MixedDirReason, NormalizedPath, detect_mixed_install_dir,
-    normalize_for_compare, normalize_path, ordinal_eq, ordinal_starts_with_components,
+    is_generic_container_name, normalize_for_compare, normalize_path, ordinal_eq,
+    ordinal_starts_with_components, resolve_final_target_path, verify_path_against_guards,
 };
 pub use path_trie::{ConflictInfo, PathPrefixTrie};
 pub use whitelist::{CoreWhitelist, WhitelistMatch, WhitelistRuleKind};

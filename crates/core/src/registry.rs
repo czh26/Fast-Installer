@@ -334,17 +334,64 @@ pub fn deduplicate_apps(apps: Vec<InstalledApp>) -> Vec<InstalledApp> {
     deduped
 }
 
-/// 判断非 MSI 卸载命令是否已失效（主卸载程序不存在）。
+/// 判断非 MSI 卸载命令是否已失效（仅当全部非空卸载命令均失效时才视为失效）。
 fn is_uninstaller_broken(uninstall_string: &str, quiet_uninstall_string: &str) -> bool {
-    let raw = if !uninstall_string.trim().is_empty() {
-        uninstall_string
-    } else {
-        quiet_uninstall_string
-    };
-    if raw.trim().is_empty() {
+    let u = uninstall_string.trim();
+    let q = quiet_uninstall_string.trim();
+    if u.is_empty() && q.is_empty() {
         return false;
     }
-    !command_target_exists(raw)
+    let u_ok = !u.is_empty() && command_target_exists(u);
+    let q_ok = !q.is_empty() && command_target_exists(q);
+    !u_ok && !q_ok
+}
+
+fn is_on_unmounted_drive(raw_path: &str) -> bool {
+    let clean = raw_path.trim().trim_matches('"').replace('/', "\\");
+    let stripped = clean.strip_prefix(r"\\?\").unwrap_or(&clean);
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let root = format!("{}:\\", bytes[0] as char);
+        return !Path::new(&root).exists();
+    }
+    false
+}
+
+fn extract_rundll32_dll_arg(params: &str) -> String {
+    let trimmed = params.trim_start();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return rest[..end].trim().to_owned();
+        }
+        return rest.trim().to_owned();
+    }
+    // 支持逗号分隔（`C:\Path\foo.dll,EntryPoint`）与空格分隔（`C:\Path\foo.dll EntryPoint`）
+    if let Some((before_comma, _)) = trimmed.split_once(',') {
+        let cand = before_comma.trim().trim_matches('"');
+        if !cand.is_empty() {
+            return cand.to_owned();
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for ext in [".dll", ".ocx", ".cpl", ".exe"] {
+        if let Some(pos) = lower.find(ext) {
+            let end = pos + ext.len();
+            if end == trimmed.len()
+                || trimmed[end..].starts_with(|c: char| c.is_whitespace() || c == ',')
+            {
+                return trimmed[..end].trim().trim_matches('"').to_owned();
+            }
+        }
+    }
+    trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .trim_matches('"')
+        .to_owned()
 }
 
 fn command_target_exists(raw_cmd: &str) -> bool {
@@ -353,6 +400,11 @@ fn command_target_exists(raw_cmd: &str) -> bool {
     let exe = exe_raw.trim().trim_matches('"');
     if exe.is_empty() {
         return false;
+    }
+
+    // 脱机外接磁盘 / BitLocker 未解锁卷上的卸载器不可误判为失效条目
+    if is_on_unmounted_drive(exe) {
+        return true;
     }
 
     let Some(resolved_exe) = resolve_executable_path(exe) else {
@@ -367,14 +419,12 @@ fn command_target_exists(raw_cmd: &str) -> bool {
 
     // rundll32 作为系统宿主程序本身总是存在，需进一步校验其显式绝对路径 DLL 目标。
     if exe_name == "rundll32.exe" {
-        let dll_arg = params
-            .split(',')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .trim_matches('"');
-        if !dll_arg.is_empty() && has_path_or_drive_prefix(dll_arg) {
-            return Path::new(dll_arg).is_file();
+        let dll_arg = extract_rundll32_dll_arg(&params);
+        if !dll_arg.is_empty() && has_path_or_drive_prefix(&dll_arg) {
+            if is_on_unmounted_drive(&dll_arg) {
+                return true;
+            }
+            return Path::new(&dll_arg).is_file();
         }
         return true;
     }

@@ -270,18 +270,22 @@ fn collect_subtree_entries(
 
 fn is_app_excluded_by_instances(app: &InstalledApp, excluded_apps: &[&InstalledApp]) -> bool {
     excluded_apps.iter().any(|excl| {
+        if app.source_kind != excl.source_kind {
+            return false;
+        }
         let app_reg = app.registry_path.trim();
         let excl_reg = excl.registry_path.trim();
         if !app_reg.is_empty() && !excl_reg.is_empty() {
             return ordinal_eq(app_reg, excl_reg);
         }
+        // 一方拥有正式注册表卸载路径而另一方为空（例如注册表版软件 vs 便携/Scoop 独立安装）绝不视为同一实例。
+        if app_reg.is_empty() != excl_reg.is_empty() {
+            return false;
+        }
         let app_key = app.key_name.trim();
         let excl_key = excl.key_name.trim();
         if !app_key.is_empty() && !excl_key.is_empty() && ordinal_eq(app_key, excl_key) {
-            return match (app.scope, excl.scope) {
-                (Some(a), Some(b)) => a == b,
-                _ => true,
-            };
+            return app.scope == excl.scope;
         }
         false
     })

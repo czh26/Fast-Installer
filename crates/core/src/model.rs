@@ -442,6 +442,9 @@ pub enum LeftoverLocation {
         action: String,
         /// 关联的应用程序路径（`INetFwRule::ApplicationName`）。
         application_name: String,
+        /// 协议编号（如 `6 = TCP`、`17 = UDP`、`256 = ANY`），用于精确区分同应用同名的多条规则。
+        #[serde(default)]
+        protocol: Option<i32>,
     },
     /// 环境变量 `PATH` 中的单个目录段。
     EnvPathSegment {
@@ -518,6 +521,7 @@ impl LeftoverLocation {
                 direction,
                 action,
                 application_name,
+                ..
             } => {
                 if application_name.trim().is_empty() {
                     format!("防火墙规则 ({direction}/{action}): {name}")

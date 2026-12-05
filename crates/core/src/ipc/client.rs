@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{ERROR_CANCELLED, WAIT_TIMEOUT};
-use windows::Win32::System::Threading::{GetProcessId, WaitForSingleObject};
+use windows::Win32::System::Threading::{GetProcessId, TerminateProcess, WaitForSingleObject};
 use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{HSTRING, PCWSTR};
@@ -355,12 +355,21 @@ fn launch_elevated_worker(user_ctx: &UserContext) -> Result<WorkerSession, IpcEr
 
     let exe_path = std::env::current_exe()?;
     let parent_pid = std::process::id();
-    let params =
-        format!("--elevated-worker --pipe={pipe_name} --parent-pid={parent_pid} --token={token}");
+    let parent_ctime = crate::unlock::rm::query_process_creation_time(parent_pid).unwrap_or(0);
+    let params = format!(
+        "--elevated-worker --pipe={pipe_name} --parent-pid={parent_pid} --parent-ctime={parent_ctime} --token={token}"
+    );
 
+    // 固定将提权 Worker 初始工作目录锚定到 `%SystemRoot%\System32`，防止便携版在 Downloads 等目录下
+    // 触发当前目录 DLL/EXE 劫持。
+    let sys32_dir = format!(
+        r"{}\System32",
+        std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned())
+    );
     let verb_h = HSTRING::from("runas");
     let file_h = HSTRING::from(exe_path.as_os_str());
     let params_h = HSTRING::from(params.as_str());
+    let dir_h = HSTRING::from(sys32_dir.as_str());
 
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -368,6 +377,7 @@ fn launch_elevated_worker(user_ctx: &UserContext) -> Result<WorkerSession, IpcEr
         lpVerb: PCWSTR(verb_h.as_ptr()),
         lpFile: PCWSTR(file_h.as_ptr()),
         lpParameters: PCWSTR(params_h.as_ptr()),
+        lpDirectory: PCWSTR(dir_h.as_ptr()),
         nShow: SW_HIDE.0,
         ..Default::default()
     };
@@ -387,6 +397,26 @@ fn launch_elevated_worker(user_ctx: &UserContext) -> Result<WorkerSession, IpcEr
         message: "ShellExecuteExW 未返回有效的子进程句柄".to_owned(),
     })?;
 
+    // 若握手或 PID 校验失败，提前释放服务端管道前主动终止已拉起的 Worker 子进程，防止管道释放后被抢注接管。
+    struct TerminateOnAbort<'a> {
+        handle: &'a OwnedHandle,
+        armed: bool,
+    }
+    impl Drop for TerminateOnAbort<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                // SAFETY: 仅在握手异常终止路径尝试结束刚拉起的未握手子进程（忽略权限不足）。
+                unsafe {
+                    let _ = TerminateProcess(self.handle.raw(), 1);
+                }
+            }
+        }
+    }
+    let mut abort_guard = TerminateOnAbort {
+        handle: &proc_handle,
+        armed: true,
+    };
+
     // SAFETY: `proc_handle` 为有效的进程内核句柄。
     let expected_pid = unsafe { GetProcessId(proc_handle.raw()) };
     if expected_pid == 0 {
@@ -395,6 +425,8 @@ fn launch_elevated_worker(user_ctx: &UserContext) -> Result<WorkerSession, IpcEr
 
     let mut pipe = server.accept_with_process(expected_pid, &proc_handle, CONNECT_TIMEOUT)?;
     server_verify_handshake(&mut pipe, &token, HANDSHAKE_TIMEOUT)?;
+    abort_guard.armed = false;
+    drop(abort_guard);
 
     Ok(WorkerSession {
         pipe,

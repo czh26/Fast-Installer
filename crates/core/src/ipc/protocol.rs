@@ -14,8 +14,9 @@ use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, Tok
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_LocalAppData, FOLDERID_LocalAppDataLow,
-    FOLDERID_Profile, FOLDERID_RoamingAppData, FOLDERID_StartMenu, KF_FLAG_DEFAULT,
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData,
+    FOLDERID_LocalAppDataLow, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile,
+    FOLDERID_RoamingAppData, FOLDERID_StartMenu, FOLDERID_Videos, KF_FLAG_DEFAULT,
     SHGetKnownFolderPath,
 };
 use windows::core::{GUID, PWSTR};
@@ -55,6 +56,18 @@ pub struct UserContext {
     pub desktop: String,
     /// 当前用户「开始菜单」目录路径
     pub start_menu: String,
+    /// 当前用户「下载」目录路径
+    #[serde(default)]
+    pub downloads: String,
+    /// 当前用户「图片」目录路径
+    #[serde(default)]
+    pub pictures: String,
+    /// 当前用户「音乐」目录路径
+    #[serde(default)]
+    pub music: String,
+    /// 当前用户「视频」目录路径
+    #[serde(default)]
+    pub videos: String,
 }
 
 impl UserContext {
@@ -72,6 +85,10 @@ impl UserContext {
             documents: known_folder_path(&FOLDERID_Documents, "Documents")?,
             desktop: known_folder_path(&FOLDERID_Desktop, "Desktop")?,
             start_menu: known_folder_path(&FOLDERID_StartMenu, "StartMenu")?,
+            downloads: known_folder_path(&FOLDERID_Downloads, "Downloads").unwrap_or_default(),
+            pictures: known_folder_path(&FOLDERID_Pictures, "Pictures").unwrap_or_default(),
+            music: known_folder_path(&FOLDERID_Music, "Music").unwrap_or_default(),
+            videos: known_folder_path(&FOLDERID_Videos, "Videos").unwrap_or_default(),
         })
     }
 }
@@ -383,6 +400,7 @@ pub enum Request {
         rule_name: String,
         application_name: String,
         direction: String,
+        protocol: Option<i32>,
         dry_run: bool,
     },
     /// 按快照重新添加 Windows 防火墙规则
@@ -414,16 +432,20 @@ pub enum Request {
         paths: Vec<String>,
         skip_pids: Vec<u32>,
     },
-    /// 提权远程关闭指定进程的单个内核句柄（先强制核验关键系统进程禁区）
+    /// 提权远程关闭指定进程的单个内核句柄（先强制核验关键系统进程禁区、进程创建时间与句柄目标路径）
     UnlockCloseHandle {
         pid: u32,
+        creation_time: u64,
         handle_value: u64,
+        expected_path: Option<String>,
         dry_run: bool,
     },
     /// 提权结束指定进程（先平滑关闭等待 3 秒，仅在 `force_kill=true` 时强杀，禁止触碰关键系统进程）
     UnlockEndProcess {
         pid: u32,
         creation_time: u64,
+        app_type: crate::unlock::LockerAppType,
+        service_short_name: Option<String>,
         force_kill: bool,
         dry_run: bool,
     },
@@ -844,6 +866,10 @@ mod tests {
             documents: r"C:\Users\Test\Documents".to_owned(),
             desktop: r"C:\Users\Test\Desktop".to_owned(),
             start_menu: r"C:\Users\Test\AppData\Roaming\Microsoft\Windows\Start Menu".to_owned(),
+            downloads: r"C:\Users\Test\Downloads".to_owned(),
+            pictures: r"C:\Users\Test\Pictures".to_owned(),
+            music: r"C:\Users\Test\Music".to_owned(),
+            videos: r"C:\Users\Test\Videos".to_owned(),
         }
     }
 
@@ -948,6 +974,7 @@ mod tests {
                 rule_name: "DemoRule".to_owned(),
                 application_name: r"C:\App\demo.exe".to_owned(),
                 direction: "出站".to_owned(),
+                protocol: Some(6),
                 dry_run: true,
             },
             Request::RestoreFirewallRule {
@@ -985,12 +1012,16 @@ mod tests {
             },
             Request::UnlockCloseHandle {
                 pid: 4321,
+                creation_time: 123_456_789,
                 handle_value: 0x44,
+                expected_path: Some(r"C:\Temp\locked.dll".to_owned()),
                 dry_run: true,
             },
             Request::UnlockEndProcess {
                 pid: 4321,
                 creation_time: 123_456_789,
+                app_type: crate::unlock::LockerAppType::MainWindow,
+                service_short_name: None,
                 force_kill: false,
                 dry_run: true,
             },

@@ -362,9 +362,11 @@ fn stability_1_child_file_handle_detect_close_and_unlock_then_delete() {
         .iter()
         .map(|h| HandleCloseTarget {
             pid: h.pid,
+            creation_time: h.creation_time,
             handle_value: h.handle_value,
             process_name: Some(h.process_name.clone()),
             exe_path: h.exe_path.clone(),
+            expected_path: Some(h.opened_path.clone()),
         })
         .collect();
 
