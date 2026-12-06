@@ -6552,9 +6552,13 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     ui.on_window_system_menu_requested(move |lx, ly| {
-        if let Some(chrome) = with_state(|st| st.window_chrome_reg.clone()) {
-            chrome.show_system_menu(lx, ly);
-        }
+        // 延后到当前 `process_mouse_input` 返回后再弹出原生模态菜单，
+        // 避免 `TrackPopupMenu` 模态循环重入覆盖 Slint `mouse_input_state`。
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(chrome) = with_state(|st| st.window_chrome_reg.clone()) {
+                chrome.show_system_menu(lx, ly);
+            }
+        });
     });
 
     ui.on_window_minimize_requested(move || {

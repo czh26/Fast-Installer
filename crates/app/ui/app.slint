@@ -407,6 +407,8 @@ component WindowCaptionButton inherits Rectangle {
         : (touch.pressed ? Theme.border : (touch.has-hover ? Theme.surface-hover : transparent));
 
     touch := TouchArea {
+        width: 100%;
+        height: 100%;
         mouse-cursor: pointer;
         clicked => {
             root.clicked();
@@ -433,10 +435,16 @@ component TitlebarDragArea inherits TouchArea {
     callback system-menu(length, length);
 
     private property <bool> drag-armed: false;
+    private property <bool> drag-started: false;
     private property <length> press-x: 0px;
     private property <length> press-y: 0px;
 
     double-clicked => {
+        if (self.drag-started) {
+            self.drag-started = false;
+            self.drag-armed = false;
+            return;
+        }
         self.drag-armed = false;
         root.interaction-started();
         root.toggle-maximize();
@@ -446,17 +454,22 @@ component TitlebarDragArea inherits TouchArea {
         if (pe.kind == PointerEventKind.down && pe.button == PointerEventButton.left) {
             root.interaction-started();
             self.drag-armed = true;
+            self.drag-started = false;
             self.press-x = self.mouse-x;
             self.press-y = self.mouse-y;
         } else if (pe.kind == PointerEventKind.up && pe.button == PointerEventButton.right) {
             self.drag-armed = false;
-            root.interaction-started();
-            root.system-menu(
-                self.absolute-position.x + self.mouse-x,
-                self.absolute-position.y + self.mouse-y
-            );
+            self.drag-started = false;
+            if (self.mouse-x >= 0px && self.mouse-x <= self.width && self.mouse-y >= 0px && self.mouse-y <= self.height) {
+                root.interaction-started();
+                root.system-menu(
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y
+                );
+            }
         } else if (pe.kind == PointerEventKind.up || pe.kind == PointerEventKind.cancel) {
             self.drag-armed = false;
+            self.drag-started = false;
         }
     }
 
@@ -464,6 +477,7 @@ component TitlebarDragArea inherits TouchArea {
         if (self.drag-armed && self.pressed) {
             if (abs(self.mouse-x - self.press-x) >= 3px || abs(self.mouse-y - self.press-y) >= 3px) {
                 self.drag-armed = false;
+                self.drag-started = true;
                 root.drag-start();
             }
         }

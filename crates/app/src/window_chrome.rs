@@ -8,8 +8,9 @@
 //!    最大化（`IsZoomed`）时按当前窗口 DPI 的系统框架厚度精准内缩，绝不裁切内容或遮挡任务栏。
 //! 3. **边缘缩放 + 拖拽 + 双击最大化 + 右键系统菜单**：
 //!    - `WM_NCHITTEST` 在非最大化态为四边与四角保留 DPI 自适应缩放热区；
-//!    - 标题栏空白区按住拖动 >= 3px 触发 `ReleaseCapture + SendMessageW(WM_NCLBUTTONDOWN, HTCAPTION)` 原生拖拽，
-//!      双击直接切换最大化/还原（零模态阻塞），右键弹出原生系统窗口菜单，绝不与 Slint 搜索框和顶部按钮冲突；
+//!    - 标题栏空白区按住拖动 >= 3px 通过 `ReleaseCapture + PostMessageW(WM_NCLBUTTONDOWN, HTCAPTION)` 异步移交原生拖拽，
+//!      拖拽结束后自动向 winit/Slint 离屏补发释放并同步指针悬停状态，彻底杜绝 `TouchArea` 捕获残留导致的按钮无 hover 问题；
+//!      双击直接切换最大化/还原（异步 `WM_SYSCOMMAND` 零重入），右键弹出原生系统窗口菜单，绝不与 Slint 搜索框和顶部按钮冲突；
 //!    - `WM_NCACTIVATE` 透传 `LPARAM(-1)` 避免失焦/聚焦时闪烁旧版系统标题框。
 
 use std::cell::RefCell;
@@ -17,29 +18,34 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicUsize, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::ClientToScreen;
-use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
-use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnableMenuItem, GWL_STYLE, GetSystemMenu, GetWindowLongPtrW, GetWindowRect, HTBOTTOM,
-    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    IsWindow, IsZoomed, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, NCCALCSIZE_PARAMS, PostMessageW,
-    SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SIZE_MAXIMIZED,
-    SIZE_RESTORED, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE,
-    SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu, WM_CLOSE, WM_NCACTIVATE,
-    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SIZE, WM_SYSCOMMAND,
-    WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+    EnableMenuItem, GWL_STYLE, GetClientRect, GetCursorPos, GetSystemMenu, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsWindow, IsZoomed, MF_BYCOMMAND, MF_ENABLED,
+    MF_GRAYED, MSG, NCCALCSIZE_PARAMS, PM_NOREMOVE, PeekMessageW, PostMessageW, SC_CLOSE,
+    SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SIZE_MAXIMIZED, SIZE_MINIMIZED,
+    SIZE_RESTORED, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME, SM_SWAPBUTTON,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
+    TrackPopupMenu, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_EXITSIZEMOVE, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCCALCSIZE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE,
+    WM_SYSCOMMAND, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+    WindowFromPoint,
 };
 use windows::core::BOOL;
 
@@ -48,6 +54,30 @@ static NEXT_CHROME_SUBCLASS_UID: AtomicUsize = AtomicUsize::new(0x5035_0001);
 
 /// 当前已挂载一体化标题栏的主窗口原始 `HWND`（供主题切换时无锁同步 DWM 沉浸边框，避免 `RefCell` 重入）。
 static ACTIVE_CHROME_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// 客户端鼠标按键跟踪位掩码（用于识别原生拖拽或捕获丢失后遗漏 `*BUTTONUP` 的卡死状态）。
+const BTN_LEFT: u8 = 1 << 0;
+const BTN_RIGHT: u8 = 1 << 1;
+const BTN_MIDDLE: u8 = 1 << 2;
+
+/// Win32 `WM_MOUSEMOVE` `wParam` 按键标志位。
+const MK_LBUTTON_MASK: usize = 0x0001;
+const MK_RBUTTON_MASK: usize = 0x0002;
+const MK_MBUTTON_MASK: usize = 0x0010;
+
+/// 离屏客户区坐标：合成取消按下/释放捕获消息时将指针置于窗口几何外，
+/// 确保 Slint `TouchArea` 清理 `grabbed`/`pressed` 而绝不误触发 `clicked`/`double-clicked`。
+const OFFSCREEN_CLIENT_COORD: i16 = -10_000;
+
+struct ChromeInputState {
+    active: AtomicBool,
+    /// 已投递给 winit/Slint 但尚未收到对应 `*BUTTONUP` 的鼠标按键位掩码。
+    pressed_buttons: AtomicU8,
+    /// 是否正处于由 `begin_drag()` 移交给原生 `WM_NCLBUTTONDOWN(HTCAPTION)` 的窗口拖拽中。
+    client_drag_active: AtomicBool,
+    /// 最近一次 `WM_SIZE` 的 `wParam`（用于仅在最大化/还原/最小化状态切换时主动刷新 hover）。
+    last_size_type: AtomicUsize,
+}
 
 /// 从 Slint 顶层窗口精确提取底层 Win32 `HWND`（借助 `raw-window-handle-06`，
 /// 避免在 winit 事件循环尚未 `resumed` 创建主窗口前误命中 `Winit Thread Event Target`）。
@@ -77,7 +107,7 @@ pub fn sync_active_window_dark_mode(use_dark: bool) {
 
 struct ChromeSubclassState {
     on_maximized_changed: RefCell<Box<dyn FnMut(bool) + 'static>>,
-    active: Arc<AtomicBool>,
+    input: Arc<ChromeInputState>,
 }
 
 /// 一体化主题标题栏子类注册凭证（RAII）：生命周期由 `State` 持有，退出时自动卸载。
@@ -85,7 +115,7 @@ pub struct WindowChromeRegistration {
     hwnd_raw: isize,
     uid_subclass: usize,
     state_ptr: usize,
-    active: Arc<AtomicBool>,
+    input: Arc<ChromeInputState>,
 }
 
 impl WindowChromeRegistration {
@@ -94,7 +124,7 @@ impl WindowChromeRegistration {
     }
 
     fn is_valid_window(&self) -> bool {
-        if !self.active.load(Ordering::Acquire) || self.hwnd_raw == 0 {
+        if !self.input.active.load(Ordering::Acquire) || self.hwnd_raw == 0 {
             return false;
         }
         // SAFETY: 校验当前 `HWND` 仍为有效窗口句柄。
@@ -110,31 +140,36 @@ impl WindowChromeRegistration {
         unsafe { IsZoomed(self.hwnd()).as_bool() }
     }
 
-    /// 最小化主窗口。
+    /// 最小化主窗口（异步 `WM_SYSCOMMAND`，避免在 Slint `TouchArea::clicked` 栈内同步重入）。
     pub fn minimize(&self) {
         if !self.is_valid_window() {
             return;
         }
-        // SAFETY: `self.hwnd()` 已经过 `IsWindow` 校验。
+        // SAFETY: `self.hwnd()` 已经过 `IsWindow` 校验，投递标准原生最小化命令。
         unsafe {
-            let _ = ShowWindow(self.hwnd(), SW_MINIMIZE);
+            let _ = PostMessageW(
+                Some(self.hwnd()),
+                WM_SYSCOMMAND,
+                WPARAM(SC_MINIMIZE as usize),
+                LPARAM(0),
+            );
         }
     }
 
-    /// 切换最大化 / 还原主窗口。
+    /// 切换最大化 / 还原主窗口（异步 `WM_SYSCOMMAND`，避免在 Slint 回调栈内同步重入）。
     pub fn toggle_maximize(&self) {
         if !self.is_valid_window() {
             return;
         }
         let hwnd = self.hwnd();
-        // SAFETY: `hwnd` 为有效顶层窗口句柄。
+        // SAFETY: `hwnd` 为有效顶层窗口句柄，异步投递原生最大化/还原命令。
         unsafe {
             let cmd = if IsZoomed(hwnd).as_bool() {
-                SW_RESTORE
+                SC_RESTORE
             } else {
-                SW_MAXIMIZE
+                SC_MAXIMIZE
             };
-            let _ = ShowWindow(hwnd, cmd);
+            let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(cmd as usize), LPARAM(0));
         }
     }
 
@@ -150,21 +185,43 @@ impl WindowChromeRegistration {
     }
 
     /// 启动 Win32 原生 `HTCAPTION` 窗口拖拽（在用户按住标题栏空白区移动 >= 3px 时触发，
-    /// 原生支持 Windows 11 Aero Snap 边缘贴靠、顶部 Snap Bar 分屏以及最大化态拖离自动还原，
-    /// 同时不会阻塞单击或干扰标题栏双击最大化）。
+    /// 原生支持 Windows 11 Aero Snap 边缘贴靠、顶部 Snap Bar 分屏以及最大化态拖离自动还原）。
+    ///
+    /// 使用异步 `PostMessageW(WM_NCLBUTTONDOWN, HTCAPTION)` 让 Slint `process_mouse_input` 先安全返回，
+    /// 并在原生拖拽循环结束后由子类补发离屏 `WM_LBUTTONUP` + 当前指针 hover 同步，
+    /// 避免 winit `pressed` 与 Slint `TouchArea` 捕获锁死导致顶部控制按钮悬停失效。
     pub fn begin_drag(&self) {
         if !self.is_valid_window() {
             return;
         }
         let hwnd = self.hwnd();
-        // SAFETY: 释放 Slint `TouchArea` 捕获并将拖动交还给 Win32 窗口管理器（原生 Aero Snap）。
+        if !is_logical_mouse_button_down(BTN_LEFT) {
+            self.input.client_drag_active.store(false, Ordering::Release);
+            let stuck = self.input.pressed_buttons.swap(0, Ordering::AcqRel);
+            if stuck != 0 {
+                post_cancel_pressed_buttons_and_sync_hover(hwnd, stuck);
+            }
+            return;
+        }
+
+        self.input.client_drag_active.store(true, Ordering::Release);
+
+        let mut pt = POINT::default();
+        // SAFETY: `pt` 为栈上有效可写 `POINT`。
+        let screen_lparam = if unsafe { GetCursorPos(&mut pt).is_ok() } {
+            pack_i16_lparam(pt.x as i16, pt.y as i16)
+        } else {
+            LPARAM(0)
+        };
+
+        // SAFETY: 先释放客户区鼠标捕获，再异步投递 `WM_NCLBUTTONDOWN(HTCAPTION)` 启动原生拖拽。
         unsafe {
             let _ = ReleaseCapture();
-            let _ = SendMessageW(
-                hwnd,
+            let _ = PostMessageW(
+                Some(hwnd),
                 WM_NCLBUTTONDOWN,
-                Some(WPARAM(HTCAPTION as usize)),
-                Some(LPARAM(0)),
+                WPARAM(HTCAPTION as usize),
+                screen_lparam,
             );
         }
     }
@@ -228,12 +285,16 @@ impl WindowChromeRegistration {
                 let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(cmd.0 as usize), LPARAM(0));
             }
         }
+        // 系统菜单关闭后刷新当前指针下的 hover 状态，防止菜单吞掉鼠标移动事件。
+        if self.is_valid_window() && self.input.pressed_buttons.load(Ordering::Acquire) == 0 {
+            post_sync_cursor_hover(hwnd, true);
+        }
     }
 }
 
 impl Drop for WindowChromeRegistration {
     fn drop(&mut self) {
-        if self.active.swap(false, Ordering::AcqRel) {
+        if self.input.active.swap(false, Ordering::AcqRel) {
             let _ = ACTIVE_CHROME_HWND.compare_exchange(
                 self.hwnd_raw,
                 0,
@@ -254,6 +315,157 @@ impl Drop for WindowChromeRegistration {
             }
         }
     }
+}
+
+fn pack_i16_lparam(x: i16, y: i16) -> LPARAM {
+    let lo = (x as u16) as usize;
+    let hi = ((y as u16) as usize) << 16;
+    LPARAM((hi | lo) as isize)
+}
+
+fn is_logical_mouse_button_down(btn: u8) -> bool {
+    // SAFETY: `GetSystemMetrics` 与 `GetAsyncKeyState` 无指针参数与前置条件。
+    unsafe {
+        let swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+        let vkey = match btn {
+            BTN_LEFT => {
+                if swapped {
+                    VK_RBUTTON
+                } else {
+                    VK_LBUTTON
+                }
+            }
+            BTN_RIGHT => {
+                if swapped {
+                    VK_LBUTTON
+                } else {
+                    VK_RBUTTON
+                }
+            }
+            BTN_MIDDLE => VK_MBUTTON,
+            _ => return false,
+        };
+        (GetAsyncKeyState(vkey.0 as i32) as u16 & 0x8000) != 0
+    }
+}
+
+fn has_queued_message(hwnd: HWND, msg_id: u32) -> bool {
+    let mut msg = MSG::default();
+    // SAFETY: `msg` 为栈上有效可写 `MSG`，`PM_NOREMOVE` 仅只读窥探消息队列。
+    unsafe { PeekMessageW(&mut msg, Some(hwnd), msg_id, msg_id, PM_NOREMOVE).as_bool() }
+}
+
+/// 根据跟踪到的按下位掩码、`WM_MOUSEMOVE` 的 `wParam` 标志、硬件按键状态与队列中待处理的抬起消息，
+/// 计算已经失步（丢失 `*BUTTONUP`）的按键掩码。
+#[allow(clippy::too_many_arguments)]
+fn detect_stale_buttons_on_mousemove(
+    tracked: u8,
+    wparam_flags: usize,
+    phys_left_down: bool,
+    phys_right_down: bool,
+    phys_middle_down: bool,
+    queued_left_up: bool,
+    queued_right_up: bool,
+    queued_middle_up: bool,
+) -> u8 {
+    let mut stale = 0u8;
+    if (tracked & BTN_LEFT) != 0
+        && (wparam_flags & MK_LBUTTON_MASK) == 0
+        && !phys_left_down
+        && !queued_left_up
+    {
+        stale |= BTN_LEFT;
+    }
+    if (tracked & BTN_RIGHT) != 0
+        && (wparam_flags & MK_RBUTTON_MASK) == 0
+        && !phys_right_down
+        && !queued_right_up
+    {
+        stale |= BTN_RIGHT;
+    }
+    if (tracked & BTN_MIDDLE) != 0
+        && (wparam_flags & MK_MBUTTON_MASK) == 0
+        && !phys_middle_down
+        && !queued_middle_up
+    {
+        stale |= BTN_MIDDLE;
+    }
+    stale
+}
+
+/// 向窗口异步投递离屏坐标下的 `*BUTTONUP` 释放卡死的 winit/Slint 抓取，并紧接着同步真实指针 hover。
+fn post_cancel_pressed_buttons_and_sync_hover(hwnd: HWND, buttons: u8) {
+    let offscreen = pack_i16_lparam(OFFSCREEN_CLIENT_COORD, OFFSCREEN_CLIENT_COORD);
+    // SAFETY: 异步投递离屏坐标 `WM_MOUSEMOVE` 与对应 `*BUTTONUP`，
+    // 使 winit 复位 `pressed`、Slint `TouchArea` 释放 `grabbed` 且绝不触发任何按钮的 `clicked`。
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), offscreen);
+        if (buttons & BTN_LEFT) != 0 {
+            let _ = PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), offscreen);
+        }
+        if (buttons & BTN_RIGHT) != 0 {
+            let _ = PostMessageW(Some(hwnd), WM_RBUTTONUP, WPARAM(0), offscreen);
+        }
+        if (buttons & BTN_MIDDLE) != 0 {
+            let _ = PostMessageW(Some(hwnd), WM_MBUTTONUP, WPARAM(0), offscreen);
+        }
+    }
+    // 刚刚投递过离屏 `WM_MOUSEMOVE` 已击穿 winit `last_position` 缓存，此处无需重复离屏消息。
+    post_sync_cursor_hover(hwnd, false);
+}
+
+/// 根据当前屏幕光标实际位置，向窗口异步投递 `WM_MOUSEMOVE`（或 `WM_MOUSELEAVE`）以立即刷新 hover 样式。
+/// 当 `bust_position_cache` 为 `true` 时先投递离屏坐标，确保即使客户区坐标与 winit 缓存相同也能触发重算并重挂 `TME_LEAVE`。
+fn post_sync_cursor_hover(hwnd: HWND, bust_position_cache: bool) {
+    let mut screen_pt = POINT::default();
+    // SAFETY: `screen_pt` 为栈上有效可写 `POINT`。
+    if unsafe { GetCursorPos(&mut screen_pt).is_err() } {
+        return;
+    }
+    // SAFETY: 仅当光标正下方窗口仍为本主窗口且落入客户区矩形内时才投递客户区 `WM_MOUSEMOVE`。
+    let under_cursor = unsafe { WindowFromPoint(screen_pt) };
+    if under_cursor == hwnd {
+        let mut client_pt = screen_pt;
+        let mut client_rect = RECT::default();
+        let in_client = unsafe {
+            ScreenToClient(hwnd, &mut client_pt).as_bool()
+                && GetClientRect(hwnd, &mut client_rect).is_ok()
+                && client_pt.x >= client_rect.left
+                && client_pt.x < client_rect.right
+                && client_pt.y >= client_rect.top
+                && client_pt.y < client_rect.bottom
+        };
+        if in_client {
+            let lparam = pack_i16_lparam(client_pt.x as i16, client_pt.y as i16);
+            unsafe {
+                if bust_position_cache {
+                    let offscreen =
+                        pack_i16_lparam(OFFSCREEN_CLIENT_COORD, OFFSCREEN_CLIENT_COORD);
+                    let _ = PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), offscreen);
+                }
+                let _ = PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), lparam);
+            }
+            return;
+        }
+    }
+    // SAFETY: 光标已离开客户区或被其他窗口覆盖，通知 winit/Slint 清理残留 hover。
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// 从 `dwrefdata` 安全克隆一份 `Rc<ChromeSubclassState>`，防止消息透传期间窗口销毁导致悬垂访问。
+fn clone_subclass_state(dwrefdata: usize) -> Option<Rc<ChromeSubclassState>> {
+    if dwrefdata == 0 {
+        return None;
+    }
+    let raw_ptr = dwrefdata as *const ChromeSubclassState;
+    // SAFETY: 仅在子类尚未释放初始强引用前调用，先递增计数再构造拥有所有权的 `Rc`。
+    let state = unsafe {
+        Rc::increment_strong_count(raw_ptr);
+        Rc::from_raw(raw_ptr)
+    };
+    Some(state)
 }
 
 fn safe_dpi_for_window(hwnd: HWND) -> u32 {
@@ -366,10 +578,20 @@ where
     }
 
     let uid_subclass = NEXT_CHROME_SUBCLASS_UID.fetch_add(1, Ordering::Relaxed);
-    let active = Arc::new(AtomicBool::new(true));
+    let initial_size_type = if unsafe { IsZoomed(hwnd).as_bool() } {
+        SIZE_MAXIMIZED as usize
+    } else {
+        SIZE_RESTORED as usize
+    };
+    let input = Arc::new(ChromeInputState {
+        active: AtomicBool::new(true),
+        pressed_buttons: AtomicU8::new(0),
+        client_drag_active: AtomicBool::new(false),
+        last_size_type: AtomicUsize::new(initial_size_type),
+    });
     let state = Rc::new(ChromeSubclassState {
         on_maximized_changed: RefCell::new(Box::new(on_maximized_changed)),
-        active: Arc::clone(&active),
+        input: Arc::clone(&input),
     });
     let state_ptr = Rc::into_raw(state) as usize;
 
@@ -383,7 +605,7 @@ where
         )
     };
     if !ok.as_bool() {
-        active.store(false, Ordering::Release);
+        input.active.store(false, Ordering::Release);
         // SAFETY: 注册失败时收回刚刚转出的强引用。
         unsafe {
             let _ = Rc::from_raw(state_ptr as *const ChromeSubclassState);
@@ -415,7 +637,7 @@ where
         hwnd_raw: hwnd.0 as isize,
         uid_subclass,
         state_ptr,
-        active,
+        input,
     })
 }
 
@@ -472,23 +694,218 @@ unsafe extern "system" fn window_chrome_subclass_proc(
             return unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) };
         }
 
+        if umsg == WM_LBUTTONDOWN {
+            if let Some(state) = clone_subclass_state(dwrefdata) {
+                state.input.pressed_buttons.fetch_or(BTN_LEFT, Ordering::AcqRel);
+            }
+            return unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) };
+        }
+        if umsg == WM_LBUTTONUP {
+            if let Some(state) = clone_subclass_state(dwrefdata) {
+                state.input.pressed_buttons.fetch_and(!BTN_LEFT, Ordering::AcqRel);
+            }
+            return unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) };
+        }
+        if umsg == WM_RBUTTONDOWN {
+            if let Some(state) = clone_subclass_state(dwrefdata) {
+                state.input.pressed_buttons.fetch_or(BTN_RIGHT, Ordering::AcqRel);
+            }
+            return unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) };
+        }
+        if umsg == WM_RBUTTONUP {
+            if let Some(state) = clone_subclass_state(dwrefdata) {
+                state.input.pressed_buttons.fetch_and(!BTN_RIGHT, Ordering::AcqRel);
+            }
+            return unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) };
+        }
+        if umsg == WM_MBUTTONDOWN {
+            if let Some(state) = clone_subclass_state(dwrefdata) {
+                state.input.pressed_buttons.fetch_or(BTN_MIDDLE, Ordering::AcqRel);
+            }
+            return unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) };
+        }
+        if umsg == WM_MBUTTONUP {
+            if let Some(state) = clone_subclass_state(dwrefdata) {
+                state.input.pressed_buttons.fetch_and(!BTN_MIDDLE, Ordering::AcqRel);
+            }
+            return unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) };
+        }
+
+        if umsg == WM_NCLBUTTONDOWN && wparam.0 == HTCAPTION as usize {
+            if let Some(state) = clone_subclass_state(dwrefdata) {
+                let from_client_drag = state.input.client_drag_active.load(Ordering::Acquire);
+                let ret = if from_client_drag && !is_logical_mouse_button_down(BTN_LEFT) {
+                    LRESULT(0)
+                } else {
+                    // SAFETY: 透传给 winit / DefWindowProcW 执行原生标题栏 Aero Snap 拖拽循环。
+                    unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) }
+                };
+                if state.input.client_drag_active.swap(false, Ordering::AcqRel)
+                    && state.input.active.load(Ordering::Acquire)
+                {
+                    let stuck = state.input.pressed_buttons.swap(0, Ordering::AcqRel);
+                    if stuck != 0 {
+                        post_cancel_pressed_buttons_and_sync_hover(hwnd, stuck);
+                    } else {
+                        post_sync_cursor_hover(hwnd, true);
+                    }
+                }
+                return ret;
+            }
+            return unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) };
+        }
+
+        if umsg == WM_EXITSIZEMOVE {
+            let state = clone_subclass_state(dwrefdata);
+            // SAFETY: 先透传给 winit 结束尺寸/移动状态标记。
+            let ret = unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) };
+            if let Some(state) = state
+                && state.input.active.load(Ordering::Acquire)
+                && !state.input.client_drag_active.load(Ordering::Acquire)
+                && state.input.pressed_buttons.load(Ordering::Acquire) == 0
+            {
+                post_sync_cursor_hover(hwnd, true);
+            }
+            return ret;
+        }
+
+        if umsg == WM_CAPTURECHANGED {
+            let state = clone_subclass_state(dwrefdata);
+            // SAFETY: 先透传给 winit 复位其内部 `capture_count`。
+            let ret = unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) };
+            // 若捕获意外丢失给其他窗口/系统（且非主动移交 HTCAPTION 拖拽），向 winit/Slint
+            // 补发离屏抬起消息以解除残留的 `pressed` / `TouchArea` 抓取，避免后续无 hover。
+            if lparam.0 != hwnd.0 as isize
+                && let Some(state) = state
+                && state.input.active.load(Ordering::Acquire)
+                && !state.input.client_drag_active.load(Ordering::Acquire)
+            {
+                let stuck = state.input.pressed_buttons.swap(0, Ordering::AcqRel);
+                if stuck != 0 {
+                    post_cancel_pressed_buttons_and_sync_hover(hwnd, stuck);
+                }
+            }
+            return ret;
+        }
+
+        if umsg == WM_CANCELMODE {
+            let state = clone_subclass_state(dwrefdata);
+            let ret = unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) };
+            if let Some(state) = state
+                && state.input.active.load(Ordering::Acquire)
+                && !state.input.client_drag_active.load(Ordering::Acquire)
+            {
+                let stuck = state.input.pressed_buttons.swap(0, Ordering::AcqRel);
+                if stuck != 0 {
+                    post_cancel_pressed_buttons_and_sync_hover(hwnd, stuck);
+                }
+            }
+            return ret;
+        }
+
+        if umsg == WM_MOUSEMOVE {
+            if let Some(state) = clone_subclass_state(dwrefdata)
+                && !state.input.client_drag_active.load(Ordering::Acquire)
+            {
+                let tracked = state.input.pressed_buttons.load(Ordering::Acquire);
+                if tracked != 0 {
+                    let check_left =
+                        (tracked & BTN_LEFT) != 0 && (wparam.0 & MK_LBUTTON_MASK) == 0;
+                    let check_right =
+                        (tracked & BTN_RIGHT) != 0 && (wparam.0 & MK_RBUTTON_MASK) == 0;
+                    let check_middle =
+                        (tracked & BTN_MIDDLE) != 0 && (wparam.0 & MK_MBUTTON_MASK) == 0;
+                    if check_left || check_right || check_middle {
+                        let stale = detect_stale_buttons_on_mousemove(
+                            tracked,
+                            wparam.0,
+                            if check_left {
+                                is_logical_mouse_button_down(BTN_LEFT)
+                            } else {
+                                true
+                            },
+                            if check_right {
+                                is_logical_mouse_button_down(BTN_RIGHT)
+                            } else {
+                                true
+                            },
+                            if check_middle {
+                                is_logical_mouse_button_down(BTN_MIDDLE)
+                            } else {
+                                true
+                            },
+                            if check_left {
+                                has_queued_message(hwnd, WM_LBUTTONUP)
+                            } else {
+                                true
+                            },
+                            if check_right {
+                                has_queued_message(hwnd, WM_RBUTTONUP)
+                            } else {
+                                true
+                            },
+                            if check_middle {
+                                has_queued_message(hwnd, WM_MBUTTONUP)
+                            } else {
+                                true
+                            },
+                        );
+                        if stale != 0 {
+                            state.input.pressed_buttons.fetch_and(!stale, Ordering::AcqRel);
+                            let offscreen =
+                                pack_i16_lparam(OFFSCREEN_CLIENT_COORD, OFFSCREEN_CLIENT_COORD);
+                            // SAFETY: 仅在确认遗漏 `*BUTTONUP` 时同步先离屏释放卡死抓取，
+                            // 再将本次真实 `WM_MOUSEMOVE` 透传给 winit/Slint 立即恢复 hover。
+                            unsafe {
+                                let _ = DefSubclassProc(hwnd, WM_MOUSEMOVE, WPARAM(0), offscreen);
+                                if (stale & BTN_LEFT) != 0 {
+                                    let _ =
+                                        DefSubclassProc(hwnd, WM_LBUTTONUP, WPARAM(0), offscreen);
+                                }
+                                if (stale & BTN_RIGHT) != 0 {
+                                    let _ =
+                                        DefSubclassProc(hwnd, WM_RBUTTONUP, WPARAM(0), offscreen);
+                                }
+                                if (stale & BTN_MIDDLE) != 0 {
+                                    let _ =
+                                        DefSubclassProc(hwnd, WM_MBUTTONUP, WPARAM(0), offscreen);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) };
+        }
+
         if umsg == WM_SIZE {
             // SAFETY: 先透传给 Slint/winit 完成尺寸同步。
             let ret = unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) };
-            if (wparam.0 == SIZE_MAXIMIZED as usize || wparam.0 == SIZE_RESTORED as usize)
-                && dwrefdata != 0
+            if let Some(state) = clone_subclass_state(dwrefdata)
+                && state.input.active.load(Ordering::Acquire)
             {
-                let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
-                let raw_ptr = dwrefdata as *const ChromeSubclassState;
-                // SAFETY: 参照 `drag_drop` 模式递增引用计数防止回调重入释放凭证。
-                let state = unsafe {
-                    Rc::increment_strong_count(raw_ptr);
-                    Rc::from_raw(raw_ptr)
-                };
-                if state.active.load(Ordering::Acquire)
-                    && let Ok(mut cb) = state.on_maximized_changed.try_borrow_mut()
+                let prev_size_type = state.input.last_size_type.swap(wparam.0, Ordering::AcqRel);
+                if wparam.0 == SIZE_MINIMIZED as usize {
+                    if !state.input.client_drag_active.load(Ordering::Acquire)
+                        && state.input.pressed_buttons.load(Ordering::Acquire) == 0
+                    {
+                        // SAFETY: 最小化时清理最小化按钮上可能残留的 hover 样式。
+                        unsafe {
+                            let _ = PostMessageW(Some(hwnd), WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                } else if wparam.0 == SIZE_MAXIMIZED as usize || wparam.0 == SIZE_RESTORED as usize
                 {
-                    (cb)(zoomed);
+                    let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
+                    if let Ok(mut cb) = state.on_maximized_changed.try_borrow_mut() {
+                        (cb)(zoomed);
+                    }
+                    if prev_size_type != wparam.0
+                        && !state.input.client_drag_active.load(Ordering::Acquire)
+                        && state.input.pressed_buttons.load(Ordering::Acquire) == 0
+                    {
+                        post_sync_cursor_hover(hwnd, true);
+                    }
                 }
             }
             return ret;
@@ -504,7 +921,7 @@ unsafe extern "system" fn window_chrome_subclass_proc(
             if dwrefdata != 0 {
                 let raw_ptr = dwrefdata as *const ChromeSubclassState;
                 // SAFETY: 窗口销毁阶段原子标记失效，先移除子类并透传，最后收回唯一初始引用。
-                let should_free = unsafe { (&*raw_ptr).active.swap(false, Ordering::AcqRel) };
+                let should_free = unsafe { (&*raw_ptr).input.active.swap(false, Ordering::AcqRel) };
                 // SAFETY: `SetWindowSubclass` 契约要求在 `WM_NCDESTROY` 移除自身。
                 let _ = unsafe {
                     RemoveWindowSubclass(hwnd, Some(window_chrome_subclass_proc), uidsubclass)
@@ -584,5 +1001,64 @@ mod tests {
         assert_eq!(r.top, 0);
         assert_eq!(r.right, 1920);
         assert_eq!(r.bottom, 1040);
+    }
+
+    #[test]
+    fn pack_i16_lparam_roundtrips_negative_and_positive_coords() {
+        let off = pack_i16_lparam(OFFSCREEN_CLIENT_COORD, OFFSCREEN_CLIENT_COORD);
+        let x = (off.0 & 0xFFFF) as u16 as i16;
+        let y = ((off.0 >> 16) & 0xFFFF) as u16 as i16;
+        assert_eq!(x, OFFSCREEN_CLIENT_COORD);
+        assert_eq!(y, OFFSCREEN_CLIENT_COORD);
+
+        let pos = pack_i16_lparam(1350, 28);
+        assert_eq!((pos.0 & 0xFFFF) as u16 as i16, 1350);
+        assert_eq!(((pos.0 >> 16) & 0xFFFF) as u16 as i16, 28);
+    }
+
+    #[test]
+    fn detect_stale_buttons_only_flags_truly_dropped_releases() {
+        // 1. 左键仍按住（wParam 含 MK_LBUTTON）-> 不误判
+        assert_eq!(
+            detect_stale_buttons_on_mousemove(
+                BTN_LEFT,
+                MK_LBUTTON_MASK,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            0
+        );
+        // 2. wParam 无 MK_LBUTTON 但队列中已有真实 WM_LBUTTONUP -> 不误判
+        assert_eq!(
+            detect_stale_buttons_on_mousemove(
+                BTN_LEFT, 0, false, false, false, true, false, false,
+            ),
+            0
+        );
+        // 3. wParam 无 MK_LBUTTON、物理按键已松开、队列无待处理抬起 -> 精准识别左键卡死
+        assert_eq!(
+            detect_stale_buttons_on_mousemove(
+                BTN_LEFT, 0, false, false, false, false, false, false,
+            ),
+            BTN_LEFT
+        );
+        // 4. 多键同时跟踪时仅释放已经松开的键
+        assert_eq!(
+            detect_stale_buttons_on_mousemove(
+                BTN_LEFT | BTN_RIGHT,
+                MK_RBUTTON_MASK,
+                false,
+                true,
+                false,
+                false,
+                false,
+                false,
+            ),
+            BTN_LEFT
+        );
     }
 }
