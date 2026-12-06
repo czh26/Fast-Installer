@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Fast-Installer 统一编译与自动瘦身入口脚本。
+    Fast-Uninstaller 统一编译与自动瘦身入口脚本。
 
 .DESCRIPTION
     直接调用原生 cargo.exe（完整保留终端颜色与进度条），在编译或测试成功后自动执行

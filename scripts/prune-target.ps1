@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Fast-Installer 智能编译产物清理脚本（适配 Cargo 1.100+ 新版 build-dir 布局）。
+    Fast-Uninstaller 智能编译产物清理脚本（适配 Cargo 1.100+ 新版 build-dir 布局）。
 
 .DESCRIPTION
     在不降低 Cargo.toml 中 debug = 2 调试能力、且不误删热依赖缓存的前提下：
