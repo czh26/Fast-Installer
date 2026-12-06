@@ -1,0 +1,188 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.1.0). Leave empty when running on a tag ref.'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  release:
+    name: Build & Publish Windows x64 Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:INPUT_TAG
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            if ($env:REF_TYPE -ne "tag") {
+              throw "请通过推送 v* Tag 触发，或在手动触发时填写 tag 参数（例如 v0.1.0）。"
+            }
+            $tag = $env:REF_NAME
+          }
+
+          if ($tag -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "无效的 Tag 格式: $tag（期望格式如 v0.1.0 或 v0.1.0-beta.1）"
+          }
+
+          $version = $tag.TrimStart('v')
+          $cargoToml = Get-Content -Raw -Encoding UTF8 Cargo.toml
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $cargoVersion = $Matches[1]
+            $baseVersion = $version.Split('-')[0]
+            if ($cargoVersion -ne $baseVersion) {
+              Write-Warning "Tag 版本 ($version) 与 Cargo.toml 版本 ($cargoVersion) 不一致。"
+            }
+          }
+
+          $isPrerelease = if ($tag -match '-') { 'true' } else { 'false' }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Release Tag: $tag (version=$version, prerelease=$isPrerelease)"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build uninstaller.exe (release)
+        shell: pwsh
+        run: cargo build --release --locked -p uninstaller
+
+      - name: Build uninstaller_shell.dll (release-shell)
+        shell: pwsh
+        run: cargo build --profile release-shell --locked -p uninstaller-shell
+
+      - name: Package release archives and SHA-256 checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $distDir = Join-Path $PWD "dist"
+          $stdDir = Join-Path $distDir "Fast-Uninstaller-$tag-windows-x64"
+          $portableDir = Join-Path $distDir "Fast-Uninstaller-$tag-windows-x64-portable"
+
+          Remove-Item -Recurse -Force $distDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $stdDir, $portableDir | Out-Null
+
+          $exePath = "target/release/uninstaller.exe"
+          $dllPath = "target/release-shell/uninstaller_shell.dll"
+          if (-not (Test-Path $exePath)) { throw "未找到构建产物: $exePath" }
+          if (-not (Test-Path $dllPath)) { throw "未找到构建产物: $dllPath" }
+
+          foreach ($dir in @($stdDir, $portableDir)) {
+            Copy-Item $exePath -Destination $dir
+            Copy-Item $dllPath -Destination $dir
+            Copy-Item "README.md" -Destination $dir
+            Copy-Item "LICENSE" -Destination $dir
+          }
+          New-Item -ItemType File -Force -Path (Join-Path $portableDir "portable.flag") | Out-Null
+
+          $stdZip = Join-Path $distDir "Fast-Uninstaller-$tag-windows-x64.zip"
+          $portableZip = Join-Path $distDir "Fast-Uninstaller-$tag-windows-x64-portable.zip"
+          Compress-Archive -Path "$stdDir\*" -DestinationPath $stdZip -CompressionLevel Optimal
+          Compress-Archive -Path "$portableDir\*" -DestinationPath $portableZip -CompressionLevel Optimal
+
+          $checksumLines = foreach ($zip in @($stdZip, $portableZip)) {
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path -Leaf $zip)"
+          }
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllLines((Join-Path $distDir "SHA256SUMS.txt"), $checksumLines, $utf8NoBom)
+
+          Get-ChildItem $distDir -File | Select-Object Name, Length | Format-Table -AutoSize
+          Get-Content (Join-Path $distDir "SHA256SUMS.txt")
+
+      - name: Prepare release notes
+        id: notes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $version = "${{ steps.meta.outputs.version }}"
+          $notesPath = Join-Path $PWD "dist/RELEASE_NOTES.md"
+          $section = $null
+
+          if (Test-Path "CHANGELOG.md") {
+            $lines = Get-Content -Path "CHANGELOG.md" -Encoding UTF8
+            $escaped = [regex]::Escape($version)
+            $capturing = $false
+            $buf = [System.Collections.Generic.List[string]]::new()
+            foreach ($line in $lines) {
+              if (-not $capturing) {
+                if ($line -match "^##\s+\[?$escaped\]?(\s|$|-)") {
+                  $capturing = $true
+                  continue
+                }
+              } else {
+                if ($line -match '^##\s+') {
+                  break
+                }
+                $buf.Add($line)
+              }
+            }
+            $joined = ($buf -join "`n").Trim()
+            if (-not [string]::IsNullOrWhiteSpace($joined)) {
+              $section = $joined
+            }
+          }
+
+          $downloadGuide = @(
+            '### 下载说明（Windows x64）'
+            ''
+            '| 文件 | 说明 |'
+            '| --- | --- |'
+            "| ``Fast-Uninstaller-$tag-windows-x64.zip`` | 标准版：解压后直接运行 ``uninstaller.exe``，配置与隔离区保存于 ``%LOCALAPPDATA%\FastUninstaller`` |"
+            "| ``Fast-Uninstaller-$tag-windows-x64-portable.zip`` | 便携版：内置 ``portable.flag``，所有配置、缓存、日志与事务隔离区均保存在程序同级 ``data\`` 目录 |"
+            '| `SHA256SUMS.txt` | 压缩包 SHA-256 完整性校验值 |'
+            ''
+            '> 提示：两个压缩包均已内置 `uninstaller_shell.dll`（Windows 11 一级右键菜单 COM 扩展组件）；未签名二进制在 Windows 首次运行时可能会触发 SmartScreen 提示，选择「更多信息 → 仍要运行」即可。'
+          ) -join "`n"
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          if ($section) {
+            $body = "$section`n`n---`n`n$downloadGuide`n"
+            [System.IO.File]::WriteAllText($notesPath, $body, $utf8NoBom)
+            "has_changelog=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            $body = "$downloadGuide`n"
+            [System.IO.File]::WriteAllText($notesPath, $body, $utf8NoBom)
+            "has_changelog=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Fast Uninstaller ${{ steps.meta.outputs.tag }}
+          body_path: dist/RELEASE_NOTES.md
+          generate_release_notes: ${{ steps.notes.outputs.has_changelog == 'false' }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          files: |
+            dist/Fast-Uninstaller-${{ steps.meta.outputs.tag }}-windows-x64.zip
+            dist/Fast-Uninstaller-${{ steps.meta.outputs.tag }}-windows-x64-portable.zip
+            dist/SHA256SUMS.txt
